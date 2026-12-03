@@ -105,7 +105,10 @@ def test_post_needs_form_token_and_origin(site):
     data = {"csrf_token": token(page, "/switch"), "cert_from": "26", "cert_to": "30", "host": ["1"]}
     assert c.post("/switch", data={**data, "csrf_token": "x"}).status_code == 403
     assert c.post("/switch", data=data, headers={"Origin": "http://evil.example.org"}).status_code == 403
-    assert c.post("/switch", data={**data, "host": ["1", "abc"]}).status_code == 403
+    assert c.post("/switch", data={**data, "host": ["1", "abc"]}).status_code == 400
+    # Starlette parses at most 1000 form fields (measured): a larger form never reaches the handler
+    assert c.post("/switch", data={**data, "host": [str(i) for i in range(1, 1000)]}).status_code == 400
+    assert c.post("/switch", data={**data, "host": [str(i) for i in range(1, 990)]}).status_code == 409
     assert npm.puts == []
 
 
@@ -262,3 +265,21 @@ def test_unfinished_run_can_be_undone(site):
     assert r.status_code == 303 and certs_of(npm)[1] == 26
     with engine.connect() as conn:
         assert runs.get(conn, rid).status == runs.ABORTED
+
+
+def test_failing_start_frees_lock_and_ends_the_run(settings_factory):
+    npm = scenario.npm()
+
+    def no_thread(work):
+        raise RuntimeError("cannot start thread")
+    c = make_client(settings_factory(**ENV), npm_transport=npm.transport(), trust=trust(), spawn=no_thread,
+                    probe=FakeProbe(npm), sleep=lambda s: None)
+    c2 = TestClient(c.app, base_url=ORIGIN, follow_redirects=False, raise_server_exceptions=False)
+    c2.headers["Origin"] = ORIGIN
+    setup_account(c2)
+    assert start(c2).status_code == 500
+    engine = c.app.state.pk.engine
+    with engine.connect() as conn:
+        r = runs.get(conn, 1)
+        assert (r.status, r.message) == (runs.ERROR, "run.msg.internal") and runs.lock_busy(conn) is None
+    assert npm.puts == []

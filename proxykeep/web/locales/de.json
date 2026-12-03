@@ -299,6 +299,7 @@
   "problem.chain_broken": "Die Kette ist unterbrochen: ein Zertifikat mit passendem Namen hat das darunter nicht unterschrieben ({path}).",
   "problem.chain_foreign": "Die Kette enthält Zertifikate, die nicht dazugehören ({path}).",
   "problem.chain_untrusted": "Die Kette endet bei einer CA ohne Vertrauen ({path}): ein Zwischenzertifikat fehlt, oder es ist eine eigene CA – dann per EXTRA_CA_FILE eintragen.",
+  "problem.chain_constraints": "Die Kette verletzt die Pfadlängen-Grenze einer CA ({path}).",
   "problem.chain_expired": "Ein Zertifikat der Kette ist abgelaufen ({path}).",
   "problem.chain_unreadable": "Die Kette ist nicht lesbar.",
   "mark.probe": "Probe",
@@ -375,5 +376,9 @@
   "undo.skip.moved": "steht jetzt auf Zertifikat #{cert}",
   "undo.skip.uncovered": "das alte Zertifikat deckt nicht alle Namen ab",
   "undo.start": "Rückgängig machen",
-  "undo.err.check": "Rückgängig geht gerade nicht (siehe Prüfung unten); nichts wurde geändert."
+  "undo.err.check": "Rückgängig geht gerade nicht (siehe Prüfung unten); nichts wurde geändert.",
+  "host.msg.read_before": "Der Host ließ sich vor dem Umstellen nicht lesen; nichts wurde geschickt.",
+  "host.msg.moved": "Der Host steht jetzt auf Zertifikat #{cert} (seit der Vorschau geändert); bleibt unberührt.",
+  "host.msg.internal": "Interner Fehler ({error}) nach der Anfrage an den NPM.",
+  "probe.name": "(Der Name lässt sich im TLS-Handshake nicht senden.)"
 }

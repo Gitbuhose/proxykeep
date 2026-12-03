@@ -204,8 +204,12 @@ def test_refused_and_not_saved_needs_no_revert(mdb):
 def test_read_back_fails_state_unknown_put_back(mdb):
     f = site()
     f.put_fail[1] = (502, True)
-    f.get_fail.add(1)
-    f.on_put = lambda hid, body: f.put_fail.pop(hid) if body == {"certificate_id": 10} else None
+
+    def on_put(hid, body):
+        f.get_fail.add(hid)                              # reading back fails after the PUT
+        if body == {"certificate_id": 10}:
+            f.put_fail.pop(hid)
+    f.on_put = on_put
     run_id, status, _, _ = start(mdb, f)
     got = rows(mdb, run_id)
     assert got[1].message == "host.msg.unknown" and got[1].params["revert"] == "ok" and cert_of(f, 1) == 10
@@ -213,8 +217,8 @@ def test_read_back_fails_state_unknown_put_back(mdb):
 
 def test_putting_back_fails_is_reported(mdb):
     f = site()
-    f.put_fail[1] = (502, True)                          # every PUT fails, the host cannot be read
-    f.get_fail.add(1)
+    f.put_fail[1] = (502, True)                          # every PUT fails, the host cannot be read back
+    f.on_put = lambda hid, body: f.get_fail.add(hid)
     run_id, status, _, _ = start(mdb, f)
     got = rows(mdb, run_id)
     assert status == runs.ERROR and got[1].params == {"kind": "http", "status": 502, "read": "http",
@@ -394,3 +398,90 @@ def test_clean_rules():
     assert switch._clean(dataclasses.replace(host, nginx_online=None), step, 20) is None
     off = switch.Step(1, ("a",), False, 10, 20)
     assert switch._clean(dataclasses.replace(host, nginx_online=False), off, 20) is True   # no nginx test
+
+
+# --- review round 1 ---------------------------------------------------------------------------
+
+def test_unexpected_error_after_the_put_puts_the_host_back(mdb):
+    """Anything that goes wrong between PUT and result (here the probe raises something
+    that is not a ProbeError) must still put the host back once."""
+    f = site()
+
+    def broken_probe(host, port, name):
+        raise ValueError("odd")
+    run_id, status, _, _ = start(mdb, f, probe=broken_probe)
+    got = rows(mdb, run_id)
+    assert status == runs.ERROR and list(got) == [2]
+    assert got[2].status == "error" and got[2].message == "host.msg.internal"
+    assert got[2].params == {"error": "ValueError", "revert": "ok"}
+    assert cert_of(f, 2) == 10 and f.puts == [(2, {"certificate_id": 20}), (2, {"certificate_id": 10})]
+    assert the_run(mdb, run_id).message == "run.msg.halted"
+
+
+def test_host_changed_before_its_turn_is_left_alone(mdb):
+    """Changed by hand after the preview: no PUT, row `skipped`, the run goes on and the
+    probe moves to the next enabled host."""
+    f = site()
+    plan = switch.build(load(f), 10, 20, set(), trust())
+    f.find(2)["certificate_id"] = 30                     # the probe host, moved away after the preview
+    steps = switch.steps_for(switch.ordered_selection(plan.selectable, plan.target, set()), 10, 20)
+    assert steps[0].host_id == 2 and steps[0].probe
+    holder = runs.acquire(mdb)
+    run_id = runs.start(mdb, kind=runs.SWITCH, cert_from=10, cert_to=20, cert_from_name="o", cert_to_name="n",
+                        actor="admin", hosts_planned=len(steps))
+    p = FakeProbe(f)
+    status = runner(mdb, f, p).execute(run_id, holder, steps, target_sha256=plan.target.info.sha256)
+    got = rows(mdb, run_id)
+    assert status == runs.OK
+    assert (got[2].status, got[2].message, got[2].params) == ("skipped", "host.msg.moved", {"cert": 30})
+    assert 2 not in [h for h, _ in f.puts] and cert_of(f, 2) == 30
+    assert p.calls == [("npm.example.org", 443, "b.example.org")]                  # next enabled host
+    assert the_run(mdb, run_id).hosts_done == len(steps) - 1
+
+
+def test_lock_taken_over_during_a_host(mdb, monkeypatch):
+    """The lock goes stale during a PUT and another run takes it: the first run finishes
+    that host, stops, and keeps the `aborted` the other run gave it."""
+    f = site()
+    state = {}
+
+    def takeover(hid, body):
+        if "other" in state:
+            return
+        with mdb.begin() as conn:
+            conn.execute(update(run_lock).values(heartbeat_at=utcnow() - runs.LOCK_STALE - timedelta(seconds=5)))
+        monkeypatch.setattr(runs, "db_now", lambda conn: utcnow() + runs.LOCK_STALE + timedelta(seconds=5))
+        state["other"] = runs.acquire(mdb)
+        monkeypatch.undo()
+        runs.start(mdb, kind=runs.SWITCH, cert_from=1, cert_to=2, cert_from_name="x", cert_to_name="y",
+                   actor="admin", hosts_planned=0)
+    f.on_put = takeover
+    run_id, status, _, _ = start(mdb, f)
+    assert state["other"]
+    r = the_run(mdb, run_id)
+    assert (r.status, r.hosts_done) == ("aborted", 1)              # not overwritten with "error" or "ok"
+    assert [h for h, _ in f.puts] == [2]                            # nothing after the host in progress
+    assert rows(mdb, run_id)[2].status == "ok"
+
+
+def test_heartbeat_between_the_steps_of_a_host(mdb, monkeypatch):
+    f = site()
+    beats = []
+    real = runs.heartbeat
+    monkeypatch.setattr(runs, "heartbeat", lambda *a, **k: beats.append(len(f.puts)) or real(*a, **k))
+    start(mdb, f, ids={2})                                          # one host, the probe host
+    assert beats == [0, 0, 1]          # before the host, after reading it, after the PUT (before the probe)
+
+
+def test_lock_uses_the_database_clock_on_mysql(mdb, monkeypatch):
+    """Two containers with different clocks: a fresh lock must not look stale to the one
+    whose clock runs ahead."""
+    holder = runs.acquire(mdb)
+    assert holder
+    monkeypatch.setattr(runs, "utcnow", lambda: utcnow() + runs.LOCK_STALE + timedelta(minutes=1))
+    if mdb.dialect.name == "mysql":
+        assert runs.acquire(mdb) is None
+        with mdb.connect() as conn:
+            assert runs.lock_busy(conn) is not None
+    else:                                                            # one file on one machine: local clock
+        assert runs.acquire(mdb) is not None

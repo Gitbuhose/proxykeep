@@ -22,7 +22,7 @@ TIMEOUT = 5.0
 
 class ProbeError(RuntimeError):
     def __init__(self, kind: str):
-        self.kind = kind                   # unreachable, timeout, tls
+        self.kind = kind                   # unreachable, timeout, tls, name
         super().__init__(f"tls probe: {kind}")
 
 
@@ -33,6 +33,8 @@ def fingerprint(der: bytes) -> str:
 
 
 def served_sha256(host: str, port: int, server_name: str, timeout: float = TIMEOUT) -> str:
+    """The timeout holds for each step (connect, handshake), so a probe takes at most a
+    few times TIMEOUT."""
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     ctx.check_hostname = False
     ctx.verify_mode = ssl.CERT_NONE        # pinned by fingerprint below; the chain is checked before the run
@@ -40,6 +42,8 @@ def served_sha256(host: str, port: int, server_name: str, timeout: float = TIMEO
         with socket.create_connection((host, port), timeout=timeout) as raw, \
                 ctx.wrap_socket(raw, server_hostname=server_name) as tls:
             der = tls.getpeercert(binary_form=True)
+    except (UnicodeError, ValueError):
+        raise ProbeError("name") from None     # not a name that can go out as SNI (IDNA)
     except TimeoutError:
         raise ProbeError("timeout") from None
     except ssl.SSLError:

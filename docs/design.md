@@ -293,13 +293,18 @@ live state again under the lock: the certificate is readable (NPM hands out no P
 Let's Encrypt certificates – then it cannot be checked), not the same, valid now, valid
 **longer** than the current one (not for undo), and its **chain** leads by name *and*
 signature (`verify_directly_issued_by`) to a trust anchor. Anchors: the system CAs (the
-bundle OpenSSL uses, `SSL_CERT_FILE`/`SSL_CERT_DIR` honoured) plus `EXTRA_CA_FILE`; a
-configured file without a certificate stops the start. Order and duplicates in the chain
-do not matter; a root at the end is not needed; a certificate that belongs to no step
-("foreign") is an error, except another certificate with the subject of a step (a
-cross-signed root, as Let's Encrypt ships it); intermediates need `CA:TRUE`; an expired
-link is an error. The anchor is looked for before the next intermediate, so a
-cross-signed root in the chain does not lead away to an old root.
+bundle OpenSSL uses, `SSL_CERT_FILE`/`SSL_CERT_DIR` honoured; 148 in the image, measured)
+plus `EXTRA_CA_FILE`; a configured file without a certificate stops the start. Every
+issuer, the anchor included, needs `CA:TRUE` and, if it has key usage, `keyCertSign`;
+`pathLenConstraint` holds; an expired link is an error. The path is searched depth-first
+over every candidate, so the order of the chain never decides (also with cross-signed
+intermediates); at each step the anchor is tried before the next intermediate, so a
+cross-signed root does not lead away to an old root. Duplicates fall away, a root at the
+end is not needed; a certificate that belongs to no step ("foreign") is an error, except
+another certificate with the subject of an issuer (a cross-signed root, as Let's Encrypt
+ships it) – a second certificate with the leaf's subject is foreign. **Not checked:**
+name constraints, certificate policies, revocation. A self-signed certificate listed in
+`EXTRA_CA_FILE` itself is trusted as it is.
 Whether the key fits a certificate already in NPM cannot be checked (NPM never hands
 out keys): the TLS probe covers it.
 
@@ -314,18 +319,25 @@ host is picked among the chosen hosts.
 **Run** (`switch.Runner`): the POST takes the lock, reads NPM again, checks again, and
 refuses if a chosen host is no longer on "from" or not covered ("reload the preview").
 The run then goes on in a background thread with its own NPM client (30 s per call).
-Per host: heartbeat on the lock → row `pending` → PUT with only `certificate_id` → clean
-(right id; for an enabled host `nginx_online` true) or read the host back:
+Per host: heartbeat on the lock → row `pending` → read the host; if it is no longer on
+"from" (changed since the preview) it is `skipped` and left alone, the run goes on → PUT
+with only `certificate_id` → clean (right id; for an enabled host `nginx_online` true) or
+read the host back:
 - back on "to" and nginx fine → `ok` (with a note if NPM had answered with an error);
 - on "to" with `nginx_online` false → error, put back;
 - still on "from" → error "NPM refused", nothing to put back;
 - on a third certificate → error "changed elsewhere";
 - not readable → error "state unknown", put back.
-A disabled host only needs the right id (NPM runs no nginx test for it). After the
-probe host: wait 2 s, TLS probe, must be the SHA-256 of "to"; a second try after 2 more
-seconds. **At the first error** that host is put back once (result in its row), the run
-ends as `error`; hosts switched before stay switched. Messages are translation keys with
-parameters (error kind and HTTP status), never NPM text.
+A disabled host only needs the right id (NPM runs no nginx test for it; measured on
+2.17.1: it stays disabled, `nginx_online` stays true). After the probe host: wait 2 s,
+TLS probe, must be the SHA-256 of "to"; a second try after 2 more seconds (measured on
+2.17.1: the first try already sees the new certificate). If the probe host is skipped,
+the probe moves to the next enabled host. **At the first error** – and after *any*
+unexpected exception once the request may have gone out – that host is put back once
+(result in its row), the run ends as `error`; hosts switched before stay switched.
+Messages are translation keys with parameters (error kind and HTTP status), never NPM
+text. A form with more than 1000 fields never reaches the handler (Starlette's limit,
+measured), which caps one switch at a bit under 1000 hosts.
 
 **Undo** (only for switch runs that are not running): candidates are the rows `ok`,
 `pending` and `error`; back goes only what is **now** on the run's "to" (live), others
@@ -334,13 +346,20 @@ covered). Same order, same probe; checks of the old certificate without "valid l
 The rows of the switch run become `reverted`.
 
 **Lock and unfinished runs:** one row `run_lock`, taken by a conditional UPDATE (works
-across containers on one MySQL), renewed after every host; free again after 180 s
-without a heartbeat (a host takes at most ~75 s). A run in `running` without a live lock
-shows as "not finished"; the next run marks it `aborted`. A `pending` row after that
-means "sent, result unknown"; undo works from the live state anyway.
+across containers on one MySQL), renewed before every host and between its steps (after
+reading it, after the PUT, before the probe, before putting it back – at most two NPM
+calls of 30 s per read in between); free again after 180 s without a heartbeat. Lock
+times come from the database clock on MySQL (`UTC_TIMESTAMP()`), so containers with
+different clocks agree. A run whose lock was taken over finishes the host in progress
+and stops; `finish` only ends a run that is still `running`, so the `aborted` the other
+run gave it stays. A run in `running` without a live lock shows as "not finished"; the
+next run marks it `aborted`; it can be undone like any other. A `pending` row after that
+means "sent, result unknown"; undo works from the live state anyway. If the background
+thread cannot start, the run ends as `error` and the lock is freed at once.
 
 **TLS probe** (`tlsprobe.py`): plain socket (no proxy variables), SNI = the probe host's
-name, no CA check (pinned by fingerprint, so an own CA works too), 5 s. Target
+name, no CA check (pinned by fingerprint, so an own CA works too), 5 s per step
+(connect, handshake); a name that cannot go out as SNI (IDNA) is a probe error. Target
 `NPM_TLS_PROBE` (`host:port`), by default the host of `NPM_URL` on 443; `off` skips the
 probe and says so in the preview and the run. The connection page shows the target and
 how many CAs are trusted.
@@ -348,8 +367,9 @@ how many CAs are trusted.
 **Live test** (CI `npm-live`, `tests_live/test_switch_live.py`): NPM's port 443 is
 published; through the web interface as the non-admin user: preview with the CI CA as
 `EXTRA_CA_FILE`, switch of an enabled and a disabled host, TLS probe, all other host
-fields unchanged, undo, NPM serves the old certificate again. The image smoke test checks
-that the image has the system CAs (> 100).
+fields unchanged, undo, NPM serves the old certificate again; the run pages must not say
+"without TLS probe". The image smoke test checks that the image has the system CAs
+(> 100).
 
 ## Stages (each one is usable on its own)
 

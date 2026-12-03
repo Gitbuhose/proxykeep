@@ -386,6 +386,16 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
                                           transport=state.npm_transport, tokens=state.tokens)
         return switch.Runner(engine, open_npm, state.probe, settings.probe_target, sleep=state.sleep)
 
+    def launch(run_id: int, holder: str, work: Callable[[], object]) -> None:
+        """Hand the run to the background; if that fails, end the run and free the lock
+        at once instead of leaving both for the stale timeout."""
+        try:
+            state.spawn(work)
+        except Exception:
+            runs.finish(engine, run_id, runs.ERROR, done=0, message="run.msg.internal", params={"error": "start"})
+            runs.release(engine, holder)
+            raise
+
     def switch_page(request: Request, sess, from_id: int | None, to_id: int | None, *, error: str | None = None,
                     status: int = 200, chosen: set[int] | None = None) -> HTMLResponse:
         inv = load(with_dns=False)
@@ -419,8 +429,8 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
             return forbidden(request)
         from_id, to_id = as_id(cert_from), as_id(cert_to)
         ids = {as_id(h) for h in host}
-        if from_id is None or to_id is None or None in ids or len(host) > 10000:
-            return forbidden(request)
+        if from_id is None or to_id is None or None in ids:
+            return PlainTextResponse("invalid form", status_code=400)
         if not ids:
             return switch_page(request, sess, from_id, to_id, error="switch.err.none", status=400, chosen=set())
         holder = runs.acquire(engine)
@@ -454,7 +464,7 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
         log.info("switch run %d started by %r: %d proxy hosts from certificate %d to %d", run_id, sess[1].name,
                  len(steps), from_id, to_id)
         sha = plan.target.info.sha256
-        state.spawn(lambda: runner().execute(run_id, holder, steps, target_sha256=sha))
+        launch(run_id, holder, lambda: runner().execute(run_id, holder, steps, target_sha256=sha))
         return redirect(f"/runs/{run_id}")
 
     @app.get("/runs", response_class=HTMLResponse)
@@ -536,7 +546,8 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
             raise
         log.info("undo run %d of run %d started by %r: %d proxy hosts", new_id, run_id, sess[1].name, len(steps))
         sha = undo.plan.target.info.sha256
-        state.spawn(lambda: runner().execute(new_id, holder, steps, target_sha256=sha, undo_of=original.id))
+        launch(new_id, holder, lambda: runner().execute(new_id, holder, steps, target_sha256=sha,
+                                                        undo_of=original.id))
         return redirect(f"/runs/{new_id}")
 
     @app.get("/setup", response_class=HTMLResponse)

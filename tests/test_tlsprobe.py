@@ -96,3 +96,11 @@ def test_silent_server_times_out():
         tlsprobe.served_sha256("127.0.0.1", port, "a.example.org", timeout=0.5)
     assert exc.value.kind == "timeout"
     listener.close()
+
+
+@pytest.mark.parametrize("name", ["a..example.org", "x" * 64 + ".example.org"])
+def test_name_that_cannot_be_sent(server, name):
+    port = server[0]
+    with pytest.raises(tlsprobe.ProbeError) as exc:
+        tlsprobe.served_sha256("127.0.0.1", port, name)
+    assert exc.value.kind == "name"

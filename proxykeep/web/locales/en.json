@@ -299,6 +299,7 @@
   "problem.chain_broken": "The chain is broken: a certificate with the right name did not sign the one below ({path}).",
   "problem.chain_foreign": "The chain holds certificates that do not belong to it ({path}).",
   "problem.chain_untrusted": "The chain ends at a CA nobody trusts here ({path}): an intermediate is missing, or it is an own CA – then add it with EXTRA_CA_FILE.",
+  "problem.chain_constraints": "The chain breaks a CA's path length limit ({path}).",
   "problem.chain_expired": "A certificate of the chain has expired ({path}).",
   "problem.chain_unreadable": "The chain cannot be read.",
   "mark.probe": "probe",
@@ -375,5 +376,9 @@
   "undo.skip.moved": "now on certificate #{cert}",
   "undo.skip.uncovered": "the old certificate does not cover every name",
   "undo.start": "Undo",
-  "undo.err.check": "Undo is not possible right now (see the checks below); nothing was changed."
+  "undo.err.check": "Undo is not possible right now (see the checks below); nothing was changed.",
+  "host.msg.read_before": "Could not read the host before switching it; nothing was sent.",
+  "host.msg.moved": "The host is now on certificate #{cert} (changed since the preview); left alone.",
+  "host.msg.internal": "Internal error ({error}) after the request to NPM.",
+  "probe.name": "(The name cannot be sent in a TLS handshake.)"
 }

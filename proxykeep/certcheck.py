@@ -114,6 +114,25 @@ def _is_ca(cert: x509.Certificate) -> bool:
         return False
 
 
+def _can_sign(cert: x509.Certificate) -> bool:
+    """A CA (basicConstraints CA:TRUE) whose key usage, if given, allows signing certificates."""
+    if not _is_ca(cert):
+        return False
+    try:
+        return bool(cert.extensions.get_extension_for_class(x509.KeyUsage).value.key_cert_sign)
+    except x509.ExtensionNotFound:
+        return True
+    except certs.BROKEN:
+        return False
+
+
+def _path_len(cert: x509.Certificate) -> int | None:
+    try:
+        return cert.extensions.get_extension_for_class(x509.BasicConstraints).value.path_length
+    except (x509.ExtensionNotFound, *certs.BROKEN):
+        return None
+
+
 def _cn(cert: x509.Certificate) -> str:
     try:
         vals = cert.subject.get_attributes_for_oid(x509.NameOID.COMMON_NAME)
@@ -128,54 +147,85 @@ def _expired(cert: x509.Certificate, now: datetime) -> bool:
 
 @dataclass(frozen=True)
 class ChainResult:
-    state: str                       # ok, missing, broken, foreign, untrusted, expired, unreadable
+    state: str           # ok, missing, broken, foreign, untrusted, constraints, expired, unreadable
     path: tuple[str, ...] = ()       # common names from the server certificate up to the anchor
     reordered: bool = False
     root_dropped: bool = False
 
 
+# How good a failed attempt got: the most telling one is reported.
+_RANK = {"missing": 0, "untrusted": 1, "broken": 2, "constraints": 3, "expired": 4, "foreign": 5}
+
+
 def verify_chain(leaf: x509.Certificate, pool: list[x509.Certificate], trust: TrustStore,
                  now: datetime | None = None) -> ChainResult:
-    """Follow leaf → intermediates (from pool) → anchor (from trust)."""
+    """Find a path leaf → intermediates (from pool) → anchor (from trust).
+
+    Every step needs the right name, a valid signature and an issuer that may sign
+    certificates (CA:TRUE, keyCertSign if key usage is given); path length constraints
+    hold. All candidates are tried (depth-first), so the order of the chain never
+    decides. Not checked: name constraints and policies (see docs/design.md)."""
     now = now or datetime.now(UTC)
     leaf_fp = leaf.fingerprint(hashes.SHA256())
     pool = [c for c in _unique(pool) if c.fingerprint(hashes.SHA256()) != leaf_fp]
-    path = [leaf]
-    used: list[x509.Certificate] = []
-    current = leaf
-    anchor = None
-    for _ in range(MAX_DEPTH):
-        if current is leaf and trust.contains(leaf):
-            anchor = leaf                             # a self-signed certificate trusted on purpose
-            break
-        anchors = [r for r in trust.issuers_of(current) if _signed_by(current, r)]
-        if anchors:
-            anchor = min(anchors, key=lambda r: _expired(r, now))
-            break
-        named = [c for c in pool if c not in used and c.subject == current.issuer]
-        good = [c for c in named if _signed_by(current, c) and _is_ca(c)]
-        if not good:
+    if trust.contains(leaf):                          # a self-signed certificate trusted on purpose
+        return _finish(leaf, [leaf], leaf, pool, now)
+    best: list[ChainResult] = []
+
+    def remember(r: ChainResult) -> None:
+        if not best or _RANK[r.state] > _RANK[best[0].state]:
+            best[:] = [r]
+
+    def walk(path: list[x509.Certificate]) -> ChainResult | None:
+        current = path[-1]
+        names = tuple(_cn(c) for c in path)
+        anchors = sorted((r for r in trust.issuers_of(current) if _signed_by(current, r) and _can_sign(r)),
+                         key=lambda r: _expired(r, now))
+        for a in anchors:
+            r = _finish(leaf, path, a, pool, now)
+            if r.state == "ok":
+                return r
+            remember(r)
+        if len(path) > MAX_DEPTH:
+            remember(ChainResult("broken", names))
+            return None
+        named = [c for c in pool if c not in path and c.subject == current.issuer]
+        good = sorted((c for c in named if _signed_by(current, c) and _can_sign(c)), key=lambda c: _expired(c, now))
+        for c in good:
+            r = walk([*path, c])
+            if r is not None:
+                return r
+        if not anchors and not good:
             if named:
-                return ChainResult("broken", tuple(_cn(c) for c in path))
-            if current.issuer == current.subject:
-                return ChainResult("untrusted", tuple(_cn(c) for c in path))
-            return ChainResult("missing" if len(path) == 1 else "untrusted", tuple(_cn(c) for c in path))
-        nxt = min(good, key=lambda c: _expired(c, now))
-        used.append(nxt)
-        path.append(nxt)
-        current = nxt
-    else:
-        return ChainResult("broken", tuple(_cn(c) for c in path))
-    names = [_cn(c) for c in path] + ([_cn(anchor)] if anchor is not leaf else [])
-    allowed = {c.subject for c in path} | {anchor.subject}
+                remember(ChainResult("broken", names))
+            elif current.issuer == current.subject or len(path) > 1 or trust.issuers_of(current):
+                remember(ChainResult("untrusted", names))
+            else:
+                remember(ChainResult("missing", names))
+        return None
+
+    found = walk([leaf])
+    return found or best[0]
+
+
+def _finish(leaf, path: list[x509.Certificate], anchor, pool, now: datetime) -> ChainResult:
+    """Judge one complete path: constraints, expiry, certificates that belong nowhere."""
+    issuers = path[1:] + ([anchor] if anchor is not leaf else [])
+    names = tuple(_cn(c) for c in path) + ((_cn(anchor),) if anchor is not leaf else ())
+    for below, ca in enumerate(issuers):              # `below` intermediates sit under this CA
+        limit = _path_len(ca)
+        if limit is not None and below > limit:
+            return ChainResult("constraints", names)
+    if any(_expired(c, now) for c in issuers):
+        return ChainResult("expired", names)
+    used = path[1:]
+    allowed = {c.subject for c in issuers}            # the leaf's own subject is not part of a chain
     unused = [c for c in pool if c not in used]
     if any(c.subject not in allowed for c in unused):
-        return ChainResult("foreign", tuple(names))
-    if any(_expired(c, now) for c in path[1:]) or (anchor is not leaf and _expired(anchor, now)):
-        return ChainResult("expired", tuple(names))
-    reordered = [c.fingerprint(hashes.SHA256()) for c in pool if c in used] != \
-                [c.fingerprint(hashes.SHA256()) for c in used]
-    return ChainResult("ok", tuple(names), reordered=reordered, root_dropped=bool(unused))
+        return ChainResult("foreign", names)
+    order = [c.fingerprint(hashes.SHA256()) for c in pool if c in used]
+    return ChainResult("ok", names, reordered=order != [c.fingerprint(hashes.SHA256()) for c in used],
+                       root_dropped=bool(unused))
 
 
 @dataclass(frozen=True)

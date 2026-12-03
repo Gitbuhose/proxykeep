@@ -251,7 +251,16 @@ def _clean(h: ProxyHost, step: Step, cert: int) -> bool | None:
     return h.nginx_online
 
 
-def switch_one(npm: NpmClient, step: Step) -> Outcome:
+def switch_one(npm: NpmClient, step: Step, beat: Callable[[], object] = lambda: None) -> Outcome:
+    """One host: read it, PUT the new certificate, read back if the answer is not clean.
+    `beat` renews the lock between the calls."""
+    try:
+        before = npm.proxy_host(step.host_id)
+    except ProviderError as exc:
+        return Outcome(runs.ERROR, None, "host.msg.read_before", _err(exc))
+    if before.certificate_id != step.cert_from:       # changed since the plan: leave it alone
+        return Outcome(runs.SKIPPED, before.nginx_online, "host.msg.moved", {"cert": before.certificate_id})
+    beat()
     put_error = None
     try:
         h = npm.set_certificate(step.host_id, step.cert_to)
@@ -259,6 +268,7 @@ def switch_one(npm: NpmClient, step: Step) -> Outcome:
             return Outcome(runs.OK, h.nginx_online if step.enabled else None)
     except ProviderError as exc:
         put_error = exc
+    beat()
     try:
         h = npm.proxy_host(step.host_id)                  # the id may be saved despite an error
     except ProviderError as exc:
@@ -280,13 +290,13 @@ def switch_one(npm: NpmClient, step: Step) -> Outcome:
 
 
 def revert_one(npm: NpmClient, step: Step) -> str:
-    """Put one host back on its old certificate: ok, nginx_error or failed."""
+    """Put one host back on its old certificate: ok, nginx_error or failed. Never raises."""
     try:
         h = npm.set_certificate(step.host_id, step.cert_from)
-    except ProviderError:
+    except Exception:  # noqa: BLE001 - whatever went wrong, look at the host
         try:
             h = npm.proxy_host(step.host_id)
-        except ProviderError:
+        except Exception:  # noqa: BLE001
             return "failed"
     if h.certificate_id != step.cert_from:
         return "failed"
@@ -319,43 +329,77 @@ class Runner:
             log.info("tls probe attempt %d for host name: NPM serves a different certificate", attempt + 1)
         return False, last
 
+    def _one(self, npm: NpmClient, step: Step, probe: str | None, target_sha256: str | None,
+             beat: Callable[[], object]) -> Outcome:
+        """Switch one host and, if `probe` is a name, probe it. Any failure after the
+        request may have gone out puts the host back once."""
+        try:
+            out = switch_one(npm, step, beat)
+            if out.status == runs.OK and probe:
+                beat()
+                ok, probe_params = self._probe(probe, target_sha256)
+                if not ok:
+                    out = Outcome(runs.ERROR, out.online, "host.msg.probe_failed", {**probe_params, "name": probe},
+                                  revert=True)
+        except Exception as exc:  # noqa: BLE001 - e.g. a name that cannot go out as SNI
+            log.error("proxy host %d: %s during the switch", step.host_id, type(exc).__name__)
+            out = Outcome(runs.ERROR, None, "host.msg.internal", {"error": type(exc).__name__}, revert=True)
+        if out.revert:
+            try:
+                beat()
+            except Exception:  # noqa: BLE001 - putting the host back comes first
+                log.error("proxy host %d: could not renew the lock before putting it back", step.host_id)
+            out.params["revert"] = revert_one(npm, step)
+        return out
+
     def execute(self, run_id: int, holder: str, steps: list[Step], *, target_sha256: str | None,
                 undo_of: int | None = None) -> str:
         done = 0
         status, message, params = runs.OK, None, {}
+        probing = bool(self.probe and self.probe_target and target_sha256)
+        probe_due = any(s.probe for s in steps)          # moves on if the probe host is skipped
+        probed = False
+        lost = []
+
+        def beat():
+            if not runs.heartbeat(self.engine, holder, run_id):
+                lost.append(True)
+
         try:
             with self.open_npm() as npm:
                 for step in steps:
-                    if not runs.heartbeat(self.engine, holder, run_id):
+                    beat()
+                    if lost:
                         status, message = runs.ERROR, "run.msg.lock_lost"
                         break
                     row = runs.host_pending(self.engine, run_id, step.host_id, step.domains, step.cert_from,
                                             step.cert_to)
                     start = time.monotonic()
-                    out = switch_one(npm, step)
-                    if out.status == runs.OK and step.probe and self.probe and self.probe_target and target_sha256:
-                        ok, probe_params = self._probe(step.probe, target_sha256)
-                        if not ok:
-                            out = Outcome(runs.ERROR, out.online, "host.msg.probe_failed",
-                                          {**probe_params, "name": step.probe}, revert=True)
-                    if out.revert:
-                        out.params["revert"] = revert_one(npm, step)
+                    name = None
+                    if probe_due and probing and step.enabled:
+                        name = step.probe or next((d for d in step.domains if not d.startswith("*.")), None)
+                    out = self._one(npm, step, name, target_sha256, beat)
                     ms = int((time.monotonic() - start) * 1000)
                     runs.host_result(self.engine, row, out.status, nginx_online=out.online, duration_ms=ms,
                                      message=out.message, params=out.params or None)
+                    if out.status == runs.SKIPPED:
+                        continue
                     if out.status != runs.OK:
                         status, message = runs.ERROR, "run.msg.halted"
                         params = {"host": step.domains[0] if step.domains else f"#{step.host_id}"}
                         log.warning("switch run %d stopped at proxy host %d", run_id, step.host_id)
                         break
+                    if name:
+                        probe_due, probed = False, True
                     done += 1
                     runs.progress(self.engine, run_id, done)
                     if undo_of is not None:
                         runs.mark_reverted(self.engine, undo_of, step.host_id)
-            if status == runs.OK and any(s.probe for s in steps) and not (self.probe and self.probe_target):
-                message = "run.msg.no_probe"
-            elif status == runs.OK and steps and not any(s.probe for s in steps):
-                message = "run.msg.no_probe_host"
+                    if lost:
+                        status, message = runs.ERROR, "run.msg.lock_lost"
+                        break
+            if status == runs.OK and done and not probed:
+                message = "run.msg.no_probe" if probe_due and not probing else "run.msg.no_probe_host"
         except Exception as exc:  # noqa: BLE001 - the run must end in the log, whatever happened
             log.error("switch run %d failed: %s", run_id, type(exc).__name__)
             status, message, params = runs.ERROR, "run.msg.internal", {"error": type(exc).__name__}

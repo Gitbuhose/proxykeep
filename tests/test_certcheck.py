@@ -26,14 +26,21 @@ def _name(cn):
     return x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, cn)])
 
 
-def make_ca(cn, issuer=None, issuer_key=None, *, days_left=3000, key=None, ca_flag=True, subject=None):
+def make_ca(cn, issuer=None, issuer_key=None, *, days_left=3000, key=None, ca_flag=True, subject=None,
+            path_length=None, cert_sign=None):
     key = key or ec.generate_private_key(ec.SECP256R1())
     subj = subject or _name(cn)
     b = (x509.CertificateBuilder().subject_name(subj).issuer_name(issuer.subject if issuer else subj)
          .public_key(key.public_key()).serial_number(x509.random_serial_number())
          .not_valid_before(NOW - timedelta(days=10)).not_valid_after(NOW + timedelta(days=days_left)))
     if ca_flag is not None:
-        b = b.add_extension(x509.BasicConstraints(ca=ca_flag, path_length=None), critical=True)
+        b = b.add_extension(x509.BasicConstraints(ca=ca_flag, path_length=path_length if ca_flag else None),
+                            critical=True)
+    if cert_sign is not None:
+        b = b.add_extension(x509.KeyUsage(digital_signature=True, content_commitment=False, key_encipherment=False,
+                                          data_encipherment=False, key_agreement=False, key_cert_sign=cert_sign,
+                                          crl_sign=cert_sign, encipher_only=False, decipher_only=False),
+                            critical=True)
     return b.sign(issuer_key or key, hashes.SHA256()), key
 
 
@@ -130,6 +137,47 @@ def test_cross_signed_root_in_chain_is_fine(pki):
     cross, _ = make_ca("Root A", pki["other_root"], pki["other_key"], key=pki["root_key"], subject=pki["root"].subject)
     r = verify_chain(pki["leaf"], [pki["inter"], cross], store(pki["root"]), NOW)
     assert r.state == "ok" and r.root_dropped
+
+
+def test_path_length_constraint(pki):
+    """pathLen = how many intermediates may follow (RFC 5280): 0 lets the CA sign only leaves."""
+    root0, root0_key = make_ca("Root 0", path_length=0)
+    assert verify_chain(make_leaf(root0, root0_key), [], store(root0), NOW).state == "ok"
+    inter0, inter0_key = make_ca("Inter below 0", root0, root0_key)
+    assert verify_chain(make_leaf(inter0, inter0_key), [inter0], store(root0), NOW).state == "constraints"
+    root1, root1_key = make_ca("Root 1", path_length=1)
+    inter, inter_key = make_ca("Inter below 1", root1, root1_key)
+    assert verify_chain(make_leaf(inter, inter_key), [inter], store(root1), NOW).state == "ok"
+    sub, sub_key = make_ca("Sub below 1", inter, inter_key)
+    assert verify_chain(make_leaf(sub, sub_key), [sub, inter], store(root1), NOW).state == "constraints"
+
+
+def test_issuer_needs_cert_sign_in_key_usage(pki):
+    no_sign, no_sign_key = make_ca("Inter A", pki["root"], pki["root_key"], cert_sign=False)
+    assert verify_chain(make_leaf(no_sign, no_sign_key), [no_sign], store(pki["root"]), NOW).state == "broken"
+    signs, signs_key = make_ca("Inter A", pki["root"], pki["root_key"], cert_sign=True)
+    assert verify_chain(make_leaf(signs, signs_key), [signs], store(pki["root"]), NOW).state == "ok"
+
+
+def test_anchor_must_be_a_ca(pki):
+    """A self-signed non-CA certificate in EXTRA_CA_FILE trusts itself, not what it signs."""
+    plain, plain_key = make_ca("Plain", ca_flag=False)
+    assert verify_chain(make_leaf(plain, plain_key), [], store(plain), NOW).state == "untrusted"
+
+
+def test_second_leaf_in_the_chain_is_foreign(pki):
+    twin = make_leaf(pki["inter"], pki["inter_key"])            # same subject as the leaf, other key
+    assert verify_chain(pki["leaf"], [pki["inter"], twin], store(pki["root"]), NOW).state == "foreign"
+
+
+def test_order_never_decides_with_cross_signed_intermediates(pki):
+    """Two intermediates with the same name and key: one under the trusted root, one under
+    an unknown root. Both orders must find the good path."""
+    stranger, stranger_key = make_ca("Root Unknown")
+    cross, _ = make_ca("Inter A", stranger, stranger_key, key=pki["inter_key"], subject=pki["inter"].subject)
+    for chain in ([pki["inter"], cross], [cross, pki["inter"]]):
+        r = verify_chain(pki["leaf"], chain, store(pki["root"]), NOW)
+        assert r.state == "ok", chain
 
 
 def test_load_trust(tmp_path, pki):

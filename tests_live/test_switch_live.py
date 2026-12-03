@@ -94,6 +94,7 @@ def test_switch_and_undo_through_the_web(expect, tmp_path):
     for row in rows:
         print("switch row:", " | ".join(" ".join(re.sub(r"<[^>]+>", " ", x).split()) for x in row))
     assert "2 of 2 switched" in run_page, run_page[run_page.find("<main"):][:2000]
+    assert "without TLS probe" not in run_page                  # ProxyKeep's own probe ran and passed
 
     with npm_client() as npm:
         after = {h.id: h for h in npm.proxy_hosts()}
@@ -110,6 +111,7 @@ def test_switch_and_undo_through_the_web(expect, tmp_path):
     assert r.status_code == 303
     undo_page = c.get(r.headers["location"]).text
     assert "2 of 2 switched" in undo_page, undo_page[undo_page.find("<main"):][:2000]
+    assert "without TLS probe" not in undo_page
     with npm_client() as npm:
         back = {h.id: h for h in npm.proxy_hosts()}
     assert back[app_id].certificate_id == main and back[off_id].certificate_id == main

@@ -3,9 +3,11 @@
 
 The lock is one row in `run_lock`, taken with a conditional UPDATE, so it also holds
 between two containers on the same MySQL database. The holder renews `heartbeat_at`
-after every host; a lock whose heartbeat is older than LOCK_STALE counts as free (the
-process died). A run left in `running` without a live lock "did not finish"; the next
-run marks it `aborted`.
+before every host and between the steps of a host (at most one NPM call between two
+renewals); a lock whose heartbeat is older than LOCK_STALE counts as free (the
+process died). Lock times come from the database clock on MySQL, so two containers with
+different clocks still agree; SQLite is one file on one machine. A run left in `running`
+without a live lock "did not finish"; the next run marks it `aborted`.
 
 A host row is written as `pending` *before* its PUT goes to NPM. A `pending` row after an
 abort therefore means: the request was sent, its outcome is unknown. Undo works from
@@ -21,14 +23,14 @@ import secrets
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
-from sqlalchemy import Connection, Engine, and_, func, insert, or_, select, update
+from sqlalchemy import Connection, Engine, and_, func, insert, or_, select, text, update
 from sqlalchemy.exc import IntegrityError
 
 from proxykeep.db.engine import utcnow
 from proxykeep.db.tables import run, run_host, run_lock
 
 LOCK_NAME = "switch"
-LOCK_STALE = timedelta(seconds=180)     # a host takes at most ~75 s (PUT 30 s, read-back 30 s, probe ~8 s)
+LOCK_STALE = timedelta(seconds=180)     # renewed between the steps of a host; one NPM call has 30 s per read
 
 RUNNING, OK, ERROR, ABORTED = "running", "ok", "error", "aborted"
 PENDING, REVERTED, SKIPPED = "pending", "reverted", "skipped"
@@ -101,9 +103,17 @@ def _host(row) -> RunHost:
 
 # --- lock --------------------------------------------------------------------------------------
 
+def db_now(conn: Connection) -> datetime:
+    """Now in UTC, from the database on MySQL (shared by every container), else local."""
+    if conn.dialect.name == "mysql":
+        value = conn.execute(text("SELECT UTC_TIMESTAMP()")).scalar()
+        if isinstance(value, datetime):
+            return value.replace(microsecond=0)
+    return utcnow()
+
+
 def acquire(engine: Engine, now: datetime | None = None) -> str | None:
     """Take the switch lock; returns the holder token, or None if someone holds it."""
-    now = now or utcnow()
     holder = secrets.token_hex(16)
     try:
         with engine.begin() as conn:
@@ -112,6 +122,7 @@ def acquire(engine: Engine, now: datetime | None = None) -> str | None:
     except IntegrityError:
         pass                                       # created at the same moment by someone else
     with engine.begin() as conn:
+        now = now or db_now(conn)
         got = conn.execute(
             update(run_lock)
             .where(run_lock.c.name == LOCK_NAME)
@@ -123,10 +134,10 @@ def acquire(engine: Engine, now: datetime | None = None) -> str | None:
 
 def heartbeat(engine: Engine, holder: str, run_id: int | None = None) -> bool:
     """Renew the lock; False if it is no longer ours (it went stale and someone took it)."""
-    values = {"heartbeat_at": utcnow()}
-    if run_id is not None:
-        values["run_id"] = run_id
     with engine.begin() as conn:
+        values = {"heartbeat_at": db_now(conn)}
+        if run_id is not None:
+            values["run_id"] = run_id
         return conn.execute(update(run_lock).where(and_(run_lock.c.name == LOCK_NAME, run_lock.c.holder == holder))
                             .values(**values)).rowcount == 1
 
@@ -139,7 +150,7 @@ def release(engine: Engine, holder: str) -> None:
 
 def lock_busy(conn: Connection, now: datetime | None = None) -> int | None:
     """The run id (or 0) that holds a live lock, else None."""
-    now = now or utcnow()
+    now = now or db_now(conn)
     row = conn.execute(select(run_lock).where(run_lock.c.name == LOCK_NAME)).first()
     if row is None or row.holder is None or row.heartbeat_at is None or row.heartbeat_at < now - LOCK_STALE:
         return None
@@ -164,10 +175,15 @@ def start(engine: Engine, *, kind: str, cert_from: int, cert_to: int, cert_from_
 
 
 def finish(engine: Engine, run_id: int, status: str, *, done: int, message: str | None = None,
-           params: dict | None = None) -> None:
+           params: dict | None = None) -> bool:
+    """End a run. A run another one has marked `aborted` meanwhile (its lock had gone
+    stale) keeps that status; only the count of switched hosts is brought up to date."""
     with engine.begin() as conn:
-        conn.execute(update(run).where(run.c.id == run_id).values(
-            status=status, finished_at=utcnow(), hosts_done=done, message=message, params=_dump(params)))
+        ended = conn.execute(update(run).where(and_(run.c.id == run_id, run.c.status == RUNNING)).values(
+            status=status, finished_at=utcnow(), hosts_done=done, message=message, params=_dump(params))).rowcount
+        if not ended:
+            conn.execute(update(run).where(run.c.id == run_id).values(hosts_done=done))
+    return bool(ended)
 
 
 def progress(engine: Engine, run_id: int, done: int) -> None:
