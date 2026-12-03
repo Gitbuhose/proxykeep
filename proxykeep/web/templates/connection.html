@@ -13,6 +13,8 @@
         <dl class="row small mb-3">
           <dt class="col-4">{{ t('connection.url') }}</dt><dd class="col-8 font-monospace text-break">{{ s.npm_url or t('connection.not_set') }}</dd>
           <dt class="col-4">{{ t('connection.user') }}</dt><dd class="col-8 text-break">{{ s.npm_user or t('connection.not_set') }}</dd>
+          <dt class="col-4">{{ t('connection.probe') }}</dt><dd class="col-8 font-monospace text-break">{% if s.probe %}{{ s.probe[0] }}:{{ s.probe[1] }}{% else %}{{ t('connection.probe_off') }}{% endif %}</dd>
+          <dt class="col-4">{{ t('connection.trust') }}</dt><dd class="col-8">{{ t('connection.trust_count', system=s.trust_system, extra=s.trust_extra) }}</dd>
         </dl>
         <h2 class="h6">{{ t('connection.dns') }}</h2>
         <dl class="row small mb-3">

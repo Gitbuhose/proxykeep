@@ -1,0 +1,30 @@
+{% extends "base.html" %}
+{% from "_macros.html" import run_status, run_msg with context %}
+{% block title %}{{ t('runs.title') }}{% endblock %}
+{% block content %}
+<h1 class="h3 mb-2">{{ t('runs.title') }}</h1>
+<p class="text-body-secondary small mb-3">{{ t('runs.intro') }}</p>
+<div class="table-responsive">
+<table class="table table-sm align-middle">
+  <thead><tr>
+    <th>#</th><th>{{ t('runs.kind') }}</th><th>{{ t('runs.certs') }}</th><th>{{ t('runs.started') }}</th>
+    <th>{{ t('runs.actor') }}</th><th>{{ t('runs.hosts') }}</th><th>{{ t('runs.status') }}</th>
+  </tr></thead>
+  <tbody>
+  {% for r in runs %}
+    <tr>
+      <td><a href="/runs/{{ r.id }}">{{ r.id }}</a></td>
+      <td>{{ t('run.kind.' ~ r.kind) }}{% if r.undo_of %} <a class="small" href="/runs/{{ r.undo_of }}">{{ t('run.of', id=r.undo_of) }}</a>{% endif %}</td>
+      <td class="small text-break">{{ r.cert_from_name }} → {{ r.cert_to_name }}</td>
+      <td class="small text-nowrap">{{ fmt_dt(r.started_at) }}</td>
+      <td class="small">{{ r.actor }}</td>
+      <td>{{ r.hosts_done }} / {{ r.hosts_planned }}</td>
+      <td>{{ run_status(r, r.status == 'running' and busy is not none) }}<div class="small text-body-secondary">{{ run_msg(r.message, r.params) }}</div></td>
+    </tr>
+  {% else %}
+    <tr><td colspan="7" class="text-body-secondary">{{ t('runs.none') }}</td></tr>
+  {% endfor %}
+  </tbody>
+</table>
+</div>
+{% endblock %}

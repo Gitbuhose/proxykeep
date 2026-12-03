@@ -54,4 +54,4 @@ ignore = ["S101"]   # assert is fine in tests
 
 [tool.ruff.lint.isort]
 known-first-party = ["proxykeep"]
-known-local-folder = ["private", "fakes", "webhelp", "certgen", "scenario"]
+known-local-folder = ["private", "fakes", "webhelp", "certgen", "scenario", "conftest", "switchhelp"]

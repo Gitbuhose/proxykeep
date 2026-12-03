@@ -1,0 +1,104 @@
+{% extends "base.html" %}
+{% from "_macros.html" import source_errors, days, problems, marks with context %}
+{% block title %}{{ t('switch.title') }}{% endblock %}
+{% block content %}
+<h1 class="h3 mb-2">{{ t('switch.title') }}</h1>
+<p class="text-body-secondary small mb-3">{{ t('switch.intro') }}</p>
+{{ source_errors(inv) }}
+{% if error %}<div class="alert alert-danger py-2" role="alert">{{ t(error) }}</div>{% endif %}
+{% if busy is not none %}
+<div class="alert alert-info py-2" role="status">{{ t('switch.busy') }}{% if busy %} <a href="/runs/{{ busy }}">{{ t('switch.busy_link', id=busy) }}</a>{% endif %}</div>
+{% endif %}
+{% if plan %}
+<form method="get" action="/switch" class="row g-2 align-items-end mb-3">
+  <div class="col-md-5">
+    <label class="form-label small mb-1" for="sw-from">{{ t('switch.from') }}</label>
+    <select class="form-select form-select-sm" id="sw-from" name="from">
+      {% for c in inv.certs.values() if c.hosts %}
+      <option value="{{ c.npm.id }}"{% if c.npm.id == from_id %} selected{% endif %}>{{ c.npm.name or ('#' ~ c.npm.id) }} · #{{ c.npm.id }} · {{ t('switch.n_hosts', count=c.hosts) }}</option>
+      {% endfor %}
+    </select>
+  </div>
+  <div class="col-md-5">
+    <label class="form-label small mb-1" for="sw-to">{{ t('switch.to') }}</label>
+    <select class="form-select form-select-sm" id="sw-to" name="to">
+      {% if to_id is none %}<option value="" selected>{{ t('switch.choose') }}</option>{% endif %}
+      {% for c in inv.certs.values() if c.npm.id != from_id %}
+      <option value="{{ c.npm.id }}"{% if c.npm.id == to_id %} selected{% endif %}>{{ c.npm.name or ('#' ~ c.npm.id) }} · #{{ c.npm.id }}{% if c.not_after %} · {{ t('certs.until', date=fmt_date(c.not_after)) }}{% endif %}</option>
+      {% endfor %}
+    </select>
+  </div>
+  <div class="col-md-2"><button class="btn btn-sm btn-outline-secondary w-100" type="submit">{{ t('switch.show') }}</button></div>
+</form>
+
+<div class="row g-3 mb-3">
+  {% for label, cv in [('switch.from', plan.source), ('switch.to', plan.target)] %}
+  <div class="col-md-6">
+    <div class="card h-100"><div class="card-body py-2">
+      <div class="small text-body-secondary">{{ t(label) }}</div>
+      {% if cv %}
+      <div class="fw-semibold text-break">{{ cv.npm.name or ('#' ~ cv.npm.id) }} <span class="small text-body-secondary">#{{ cv.npm.id }}</span></div>
+      {% if cv.info %}
+      <div class="small">{{ fmt_date(cv.info.not_before) }} – {{ fmt_date(cv.info.not_after) }} {{ days(cv) }}</div>
+      <div class="small text-body-secondary text-break">{{ cv.info.names | join(', ') }}</div>
+      <div class="font-monospace small text-body-secondary pk-fp" title="SHA-256">{{ cv.info.sha256 }}</div>
+      {% else %}<span class="badge pk-lvl-warn">{{ t('cert.unreadable') }}</span>{% endif %}
+      {% else %}<div class="text-body-secondary">–</div>{% endif %}
+    </div></div>
+  </div>
+  {% endfor %}
+</div>
+
+{% if plan.target %}
+{% if plan.problems %}
+<div class="alert alert-danger py-2" role="alert" id="sw-problems">
+  <div class="fw-semibold">{{ t('switch.check_failed') }}</div>
+  {{ problems(plan.problems) }}
+</div>
+{% else %}
+<div class="alert alert-success py-2" role="status" id="sw-ok">
+  {{ t('switch.check_ok') }}{% if plan.chain %} <span class="small font-monospace">{{ plan.chain.path | join(' → ') }}</span>{% endif %}
+</div>
+{% endif %}
+{% elif plan.source %}
+<p class="text-body-secondary">{{ t('switch.no_target') }}</p>
+{% endif %}
+
+{% if probe %}
+<p class="small text-body-secondary">{{ t('switch.probe', target=probe[0] ~ ':' ~ probe[1]) }}</p>
+{% else %}
+<div class="alert alert-warning py-2 small" role="status">{{ t('switch.probe_off') }}</div>
+{% endif %}
+
+{% if plan.source %}
+<form method="post" action="/switch">
+  <input type="hidden" name="csrf_token" value="{{ csrf_for('/switch') }}">
+  <input type="hidden" name="cert_from" value="{{ plan.source.npm.id }}">
+  <input type="hidden" name="cert_to" value="{{ plan.target.npm.id if plan.target else '' }}">
+  <div class="table-responsive">
+  <table class="table table-sm align-middle">
+    <thead><tr><th>#</th><th></th><th>{{ t('hosts.domains') }}</th><th>{{ t('hosts.state') }}</th><th>{{ t('switch.notes') }}</th></tr></thead>
+    <tbody>
+    {% for p in plan.hosts %}
+      {% set on = (p.id in chosen) if chosen is not none else p.preselected %}
+      <tr{% if not p.selectable %} class="text-body-secondary"{% endif %}>
+        <td class="small text-body-secondary">{{ loop.index }}</td>
+        <td><input class="form-check-input" type="checkbox" name="host" value="{{ p.id }}" id="sw-h{{ p.id }}"{% if on and p.selectable %} checked{% endif %}{% if not p.selectable %} disabled{% endif %} aria-label="{{ p.view.host.domains | join(', ') }}"></td>
+        <td><label for="sw-h{{ p.id }}" class="text-break">{{ p.view.host.domains | join(', ') }}</label> <span class="small text-body-secondary">#{{ p.id }}</span></td>
+        <td class="small">{% if p.view.host.enabled %}{{ t('hosts.on') }}{% else %}{{ t('hosts.off') }}{% endif %}</td>
+        <td>{{ marks(p.marks) }}</td>
+      </tr>
+    {% else %}
+      <tr><td colspan="5" class="text-body-secondary">{{ t('switch.no_hosts') }}</td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  </div>
+  <button class="btn btn-primary" type="submit"{% if not plan.ok or busy is not none or not plan.selectable %} disabled{% endif %}>{{ t('switch.start') }}</button>
+  <span class="small text-body-secondary ms-2">{{ t('switch.start_help') }}</span>
+</form>
+{% endif %}
+{% elif not inv.npm_configured %}
+<p class="text-body-secondary">{{ t('page.npm_not_configured') }}</p>
+{% endif %}
+{% endblock %}

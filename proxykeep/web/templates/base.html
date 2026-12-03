@@ -8,6 +8,7 @@
   <link rel="stylesheet" href="/static/vendor/bootstrap-5.3.9.min.css">
   <link rel="stylesheet" href="/static/proxykeep.css">
   <script src="/static/proxykeep.js"></script>
+  {% block head %}{% endblock %}
 </head>
 <body>
 <nav class="navbar navbar-expand-lg pk-top border-bottom">
@@ -15,8 +16,8 @@
     <a class="navbar-brand pk-brand" href="/"><img src="/static/logo.svg" alt="" width="28" height="28"><span>Proxy<b>Keep</b></span></a>
     {% if user %}
     <ul class="navbar-nav me-auto flex-wrap">
-      {% for href, key in [('/', 'nav.overview'), ('/hosts', 'nav.hosts'), ('/certificates', 'nav.certificates'), ('/dns', 'nav.dns'), ('/connection', 'nav.connection')] %}
-      <li class="nav-item"><a class="nav-link{% if path == href %} active{% endif %}" href="{{ href }}">{{ t(key) }}</a></li>
+      {% for href, key in [('/', 'nav.overview'), ('/hosts', 'nav.hosts'), ('/certificates', 'nav.certificates'), ('/dns', 'nav.dns'), ('/switch', 'nav.switch'), ('/runs', 'nav.runs'), ('/connection', 'nav.connection')] %}
+      <li class="nav-item"><a class="nav-link{% if path == href or (href == '/runs' and path.startswith('/runs/')) %} active{% endif %}" href="{{ href }}">{{ t(key) }}</a></li>
       {% endfor %}
     </ul>
     {% endif %}

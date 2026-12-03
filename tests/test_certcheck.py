@@ -1,0 +1,196 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Chain check before a switch: name *and* signature per step, trust anchors from the
+system store and EXTRA_CA_FILE, order and duplicates do not matter; plus the rules for
+the target certificate (valid now, valid longer, not the same)."""
+
+from datetime import UTC, datetime, timedelta
+
+import pytest
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.x509.oid import NameOID
+
+from proxykeep import certcheck, inventory
+from proxykeep.certcheck import TrustStore, load_trust, verify_chain
+from proxykeep.config import ConfigError
+from proxykeep.providers.npm import parse_certificate
+
+from certgen import ca, chain_pem, leaf, pem
+from fakes.npm import FakeNpm
+
+NOW = datetime.now(UTC)
+
+
+def _name(cn):
+    return x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, cn)])
+
+
+def make_ca(cn, issuer=None, issuer_key=None, *, days_left=3000, key=None, ca_flag=True, subject=None):
+    key = key or ec.generate_private_key(ec.SECP256R1())
+    subj = subject or _name(cn)
+    b = (x509.CertificateBuilder().subject_name(subj).issuer_name(issuer.subject if issuer else subj)
+         .public_key(key.public_key()).serial_number(x509.random_serial_number())
+         .not_valid_before(NOW - timedelta(days=10)).not_valid_after(NOW + timedelta(days=days_left)))
+    if ca_flag is not None:
+        b = b.add_extension(x509.BasicConstraints(ca=ca_flag, path_length=None), critical=True)
+    return b.sign(issuer_key or key, hashes.SHA256()), key
+
+
+def make_leaf(issuer, issuer_key, names=("a.example.org",), days_left=60):
+    key = ec.generate_private_key(ec.SECP256R1())
+    cert = (x509.CertificateBuilder().subject_name(_name(names[0])).issuer_name(issuer.subject)
+            .public_key(key.public_key()).serial_number(x509.random_serial_number())
+            .not_valid_before(NOW - timedelta(days=1)).not_valid_after(NOW + timedelta(days=days_left))
+            .add_extension(x509.SubjectAlternativeName([x509.DNSName(n) for n in names]), critical=False)
+            .sign(issuer_key, hashes.SHA256()))
+    return cert
+
+
+@pytest.fixture(scope="module")
+def pki():
+    root, root_key = make_ca("Root A")
+    inter, inter_key = make_ca("Inter A", root, root_key)
+    other_root, other_key = make_ca("Root B")
+    return {"root": root, "root_key": root_key, "inter": inter, "inter_key": inter_key,
+            "other_root": other_root, "other_key": other_key, "leaf": make_leaf(inter, inter_key)}
+
+
+def store(*roots):
+    return TrustStore(tuple(roots), len(roots), 0)
+
+
+def test_ok_with_intermediate(pki):
+    r = verify_chain(pki["leaf"], [pki["inter"]], store(pki["root"]), NOW)
+    assert r.state == "ok" and r.path == ("a.example.org", "Inter A", "Root A")
+    assert not r.reordered and not r.root_dropped
+
+
+def test_root_in_chain_is_dropped_and_order_does_not_matter(pki):
+    r = verify_chain(pki["leaf"], [pki["root"], pki["inter"], pki["inter"]], store(pki["root"]), NOW)
+    assert r.state == "ok" and r.root_dropped
+    # a longer chain given upside down
+    inter2, inter2_key = make_ca("Inter A2", pki["inter"], pki["inter_key"])
+    lf = make_leaf(inter2, inter2_key)
+    r = verify_chain(lf, [pki["inter"], inter2], store(pki["root"]), NOW)
+    assert r.state == "ok" and r.reordered and r.path[1:] == ("Inter A2", "Inter A", "Root A")
+
+
+def test_missing_chain(pki):
+    assert verify_chain(pki["leaf"], [], store(pki["root"]), NOW).state == "missing"
+
+
+def test_leaf_signed_directly_by_a_trusted_root(pki):
+    lf = make_leaf(pki["root"], pki["root_key"])
+    assert verify_chain(lf, [], store(pki["root"]), NOW).state == "ok"
+
+
+def test_right_name_wrong_signature_is_broken(pki):
+    fake_inter, _ = make_ca("Inter A", pki["root"], pki["root_key"])      # same name, other key
+    r = verify_chain(pki["leaf"], [fake_inter], store(pki["root"]), NOW)
+    assert r.state == "broken"
+
+
+def test_certificate_from_elsewhere_is_foreign(pki):
+    stray, _ = make_ca("Stray CA", pki["other_root"], pki["other_key"])
+    assert verify_chain(pki["leaf"], [pki["inter"], stray], store(pki["root"]), NOW).state == "foreign"
+
+
+def test_unknown_root_is_untrusted(pki):
+    assert verify_chain(pki["leaf"], [pki["inter"]], store(pki["other_root"]), NOW).state == "untrusted"
+    assert verify_chain(pki["leaf"], [pki["inter"], pki["root"]], store(), NOW).state == "untrusted"
+
+
+def test_intermediate_without_ca_flag_does_not_count(pki):
+    not_ca, not_ca_key = make_ca("Inter A", pki["root"], pki["root_key"], ca_flag=False)
+    lf = make_leaf(not_ca, not_ca_key)
+    assert verify_chain(lf, [not_ca], store(pki["root"]), NOW).state == "broken"
+
+
+def test_expired_intermediate(pki):
+    old, old_key = make_ca("Inter Old", pki["root"], pki["root_key"], days_left=-1)
+    lf = make_leaf(old, old_key)
+    assert verify_chain(lf, [old], store(pki["root"]), NOW).state == "expired"
+
+
+def test_self_signed_leaf_needs_extra_ca(pki):
+    key = ec.generate_private_key(ec.SECP256R1())
+    me = (x509.CertificateBuilder().subject_name(_name("self.example.org")).issuer_name(_name("self.example.org"))
+          .public_key(key.public_key()).serial_number(1).not_valid_before(NOW - timedelta(days=1))
+          .not_valid_after(NOW + timedelta(days=30))
+          .add_extension(x509.SubjectAlternativeName([x509.DNSName("self.example.org")]), critical=False)
+          .sign(key, hashes.SHA256()))
+    assert verify_chain(me, [], store(pki["root"]), NOW).state == "untrusted"
+    assert verify_chain(me, [], store(pki["root"], me), NOW).state == "ok"
+
+
+def test_cross_signed_root_in_chain_is_fine(pki):
+    """Let's Encrypt style: the chain carries the root cross-signed by an older root; the
+    trusted root itself ends the path, the cross-sign is left over but belongs to it."""
+    cross, _ = make_ca("Root A", pki["other_root"], pki["other_key"], key=pki["root_key"], subject=pki["root"].subject)
+    r = verify_chain(pki["leaf"], [pki["inter"], cross], store(pki["root"]), NOW)
+    assert r.state == "ok" and r.root_dropped
+
+
+def test_load_trust(tmp_path, pki):
+    f = tmp_path / "ca.pem"
+    f.write_bytes(pki["root"].public_bytes(serialization.Encoding.PEM) * 2)
+    t = load_trust(str(f), system=[pki["other_root"]])
+    assert (t.system, t.extra, len(t.roots)) == (1, 1, 2)
+    with pytest.raises(ConfigError):
+        load_trust(str(tmp_path / "missing.pem"), system=[])
+    (tmp_path / "empty.pem").write_text("nothing here")
+    with pytest.raises(ConfigError):
+        load_trust(str(tmp_path / "empty.pem"), system=[])
+
+
+def test_system_roots_follow_ssl_cert_file(tmp_path, monkeypatch, pki):
+    f = tmp_path / "bundle.pem"
+    f.write_bytes(pki["root"].public_bytes(serialization.Encoding.PEM) + b"\ngarbage\n")
+    monkeypatch.setenv("SSL_CERT_FILE", str(f))
+    roots = certcheck.system_roots()
+    assert [r.subject for r in roots] == [pki["root"].subject]
+
+
+# --- the target certificate -------------------------------------------------------------------
+
+def views(*specs):
+    """CertViews from (id, cert pem, chain pem) via the real inventory code."""
+    f = FakeNpm()
+    for cid, cert_pem, chain in specs:
+        f.cert(cid, f"c{cid}", cert_pem, chain)
+    _hosts, certs, _ = inventory.build([], [parse_certificate(c) for c in f.certs])
+    return certs
+
+
+def test_target_rules():
+    trust = store(ca()[0])
+    cv = views((1, pem(leaf(days_left=90)), chain_pem()), (2, pem(leaf(days_left=150)), chain_pem()),
+               (3, pem(leaf(days_left=-1)), chain_pem()), (4, pem(leaf(days_left=60)), chain_pem()),
+               (5, pem(leaf(days_left=200, days_valid=300)), None),
+               (6, "-----BEGIN CERTIFICATE-----\nxx\n-----END CERTIFICATE-----", None))
+    keys = lambda target, current=cv[1], **kw: [p.key for p in certcheck.check_target(target, current, trust, **kw)[0]]  # noqa: E731
+    assert keys(cv[2]) == []
+    assert keys(cv[1]) == ["same"]
+    assert keys(cv[3]) == ["expired", "shorter"]
+    assert keys(cv[4]) == ["shorter"]
+    assert keys(cv[4], undo=True) == []                  # undo goes back to the earlier one
+    assert keys(cv[5]) == ["chain_missing"]
+    assert keys(cv[6]) == ["unreadable"]
+    assert keys(cv[2], None) == []                       # no current certificate: nothing to compare
+
+
+def test_not_yet_valid_and_untrusted_root():
+    trust = store()
+    cv = views((1, pem(leaf(days_left=90)), chain_pem()))
+    assert [p.key for p in certcheck.check_target(cv[1], None, trust)[0]] == ["chain_untrusted"]
+    later = NOW - timedelta(days=500)
+    assert "not_yet_valid" in [p.key for p in certcheck.check_target(cv[1], None, store(ca()[0]), later)[0]]
+
+
+def test_lets_encrypt_without_pem_cannot_be_checked():
+    f = FakeNpm()
+    c = f.cert(1, "le", None)
+    c["provider"], c["meta"] = "letsencrypt", {}
+    _, certs, _ = inventory.build([], [parse_certificate(c)])
+    assert [p.key for p in certcheck.check_target(certs[1], None, store(ca()[0]))[0]] == ["no_pem"]

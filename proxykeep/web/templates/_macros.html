@@ -19,3 +19,33 @@
 {% macro chain_text(start, chain) -%}
 <span class="font-monospace small">{{ start }}{% for hop in chain.hops %} → {{ hop }}{% endfor %}</span>
 {%- endmacro %}
+
+{# A message from the run log: translation key plus details (error kinds, probe, undo). #}
+{% macro run_msg(key, params) -%}
+{% if key %}{{ t(key, **tr_params(params)) }}{% endif %}
+{%- if params.kind %} ({{ t('err.' ~ params.kind, status=params.status) }}){% endif %}
+{%- if params.read %} {{ t('host.read_failed', error=t('err.' ~ params.read, status='')) }}{% endif %}
+{%- if params.probe %} {{ t('probe.' ~ params.probe) }}{% endif %}
+{%- if params.revert %} {{ t('host.revert.' ~ params.revert) }}{% endif %}
+{%- endmacro %}
+
+{% macro run_status(r, live) -%}
+{% if r.status == 'running' and not live %}<span class="badge pk-lvl-warn">{{ t('run.status.unfinished') }}</span>
+{%- else %}<span class="badge pk-lvl-{{ {'running': 'info', 'ok': 'ok', 'error': 'danger', 'aborted': 'warn'}[r.status] }}">{{ t('run.status.' ~ r.status) }}</span>{% endif %}
+{%- endmacro %}
+
+{% macro host_status(s) -%}
+<span class="badge pk-lvl-{{ {'pending': 'warn', 'ok': 'ok', 'error': 'danger', 'reverted': 'muted', 'skipped': 'muted'}[s] }}">{{ t('host.status.' ~ s) }}</span>
+{%- endmacro %}
+
+{% macro problems(list) -%}
+{% if list %}
+<ul class="mb-0">
+  {% for p in list %}<li>{{ t('problem.' ~ p.key, **tr_params(p.params)) }}</li>{% endfor %}
+</ul>
+{% endif %}
+{%- endmacro %}
+
+{% macro marks(m) -%}
+{% for k in m %} <span class="badge pk-lvl-{{ {'probe': 'target', 'own': 'info', 'disabled': 'muted', 'nginx_error': 'danger', 'uncovered': 'warn'}[k] }}" title="{{ t('mark.' ~ k ~ '.help') }}">{{ t('mark.' ~ k) }}</span>{% endfor %}
+{%- endmacro %}

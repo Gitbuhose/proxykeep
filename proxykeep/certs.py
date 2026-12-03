@@ -83,7 +83,7 @@ def pem_blocks(text: str | None) -> list[str]:
     return PEM_RE.findall(text) if isinstance(text, str) else []
 
 
-def _load_all(pem: str | None) -> list[x509.Certificate]:
+def load_all(pem: str | None) -> list[x509.Certificate]:
     """All certificates of a PEM text, or [] if any block cannot be read."""
     out = []
     for block in pem_blocks(pem):
@@ -148,7 +148,7 @@ def info(cert: x509.Certificate) -> CertInfo:
 
 def read(pem: str | None) -> CertInfo | None:
     """The first certificate in a PEM text; None if there is none or it cannot be read."""
-    certs = _load_all(pem)
+    certs = load_all(pem)
     if not certs:
         return None
     try:
@@ -162,8 +162,8 @@ def chain_state(cert_pem: str | None, chain_pem: str | None) -> tuple[str, int]:
     unreadable. "ok" means every certificate was issued by the next one in line (by
     name; signatures are not checked here). Certificates appended to the leaf in the
     certificate field count as chain too; a chain that repeats the leaf is fine."""
-    leaf = _load_all(cert_pem)
-    chain = _load_all(chain_pem)
+    leaf = load_all(cert_pem)
+    chain = load_all(chain_pem)
     if not pem_blocks(chain_pem):
         if (not chain_pem or not chain_pem.strip()) and len(leaf) > 1:
             chain = leaf[1:]                 # full chain in the certificate field

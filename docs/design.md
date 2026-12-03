@@ -103,7 +103,9 @@ The tools above are a list of known problems only; nothing is copied from them.
   `deploy/lxc/`. Same environment variables (in an `EnvironmentFile`).
 - **Timed work runs inside the app process** (a background task in uvicorn), not via
   cron or systemd timers. A lock in the database keeps two containers from switching at
-  the same time. The CLI stays for manual work, migrations and emergencies.
+  the same time. The CLI stays for manual work, migrations and emergencies. A switch
+  started in the browser also runs in a background thread (stage 2): the browser gets
+  the run page at once, and no proxy or browser timeout can cut a run off.
 - **Reachability:** call the container directly on its port in the LAN, not through NPM.
   A broken roll-out would otherwise lock the tool out of itself.
 
@@ -169,9 +171,9 @@ and SBOM from the workflow; cosign signatures as an option. The image runs as us
 
 ## Data
 
-Tables: `schema_version`, `account`, `setting` (stage 0); from stage 2 `run`,
-`run_host`, `cert_action`. Proxy hosts, certificates and rewrites are **never mirrored**;
-they are always read live.
+Tables: `schema_version`, `account`, `setting` (stage 0); `run`, `run_host`, `run_lock`
+(stage 2a, migration 0002); `cert_action` follows with the upload (stage 2b). Proxy
+hosts, certificates and rewrites are **never mirrored**; they are always read live.
 
 | | Example | For |
 |---|---|---|
@@ -270,13 +272,93 @@ and builds the findings.
   back as that user (`tests_live/`, not part of the normal test run).
 - Dropped from HomeKeep: device and online state from the HomeKeep network module.
 
+## Stage 2a: certificate switch (built 2026-12-03)
+
+| Page | Does |
+|---|---|
+| `/switch` | Preview: "from" (default: the main certificate) and "to" (default: the certificate that passes every check and lives longest), the checks, every host on "from" in run order with a check box and marks; start |
+| `/runs` | History of all runs |
+| `/runs/{id}` | One run with every host (status, nginx, time, message); refreshes itself while it runs; undo with a preview from the live state |
+
+Links: overview hint "newer certificate" and a link per certificate on `/certificates`
+lead to the preview; a run with an error, a running or an unfinished run shows on the
+overview.
+
+**Modules:** `certcheck.py` (chain and target rules), `tlsprobe.py`, `switch.py` (plan,
+order, run, undo), `runs.py` (lock, run and host rows). `NpmClient` got
+`set_certificate()` and `proxy_host()`.
+
+**Checks before a switch** (`certcheck.check_target`), also on the POST, which reads the
+live state again under the lock: the certificate is readable (NPM hands out no PEM for
+Let's Encrypt certificates – then it cannot be checked), not the same, valid now, valid
+**longer** than the current one (not for undo), and its **chain** leads by name *and*
+signature (`verify_directly_issued_by`) to a trust anchor. Anchors: the system CAs (the
+bundle OpenSSL uses, `SSL_CERT_FILE`/`SSL_CERT_DIR` honoured) plus `EXTRA_CA_FILE`; a
+configured file without a certificate stops the start. Order and duplicates in the chain
+do not matter; a root at the end is not needed; a certificate that belongs to no step
+("foreign") is an error, except another certificate with the subject of a step (a
+cross-signed root, as Let's Encrypt ships it); intermediates need `CA:TRUE`; an expired
+link is an error. The anchor is looked for before the next intermediate, so a
+cross-signed root in the chain does not lead away to an old root.
+Whether the key fits a certificate already in NPM cannot be checked (NPM never hands
+out keys): the TLS probe covers it.
+
+**Hosts and order** (taken over from HomeKeep): all hosts on "from". A host is
+selectable only if "to" covers every one of its names; a host with an nginx error is not
+chosen by default. Order: probe host (the first enabled host by name whose names "to"
+covers, without an nginx error, not carrying ProxyKeep's own name, with a name that is
+not a wildcard) → other enabled hosts → disabled hosts → hosts carrying the name
+ProxyKeep was opened under (the `Host` header) last; within each group by name. The probe
+host is picked among the chosen hosts.
+
+**Run** (`switch.Runner`): the POST takes the lock, reads NPM again, checks again, and
+refuses if a chosen host is no longer on "from" or not covered ("reload the preview").
+The run then goes on in a background thread with its own NPM client (30 s per call).
+Per host: heartbeat on the lock → row `pending` → PUT with only `certificate_id` → clean
+(right id; for an enabled host `nginx_online` true) or read the host back:
+- back on "to" and nginx fine → `ok` (with a note if NPM had answered with an error);
+- on "to" with `nginx_online` false → error, put back;
+- still on "from" → error "NPM refused", nothing to put back;
+- on a third certificate → error "changed elsewhere";
+- not readable → error "state unknown", put back.
+A disabled host only needs the right id (NPM runs no nginx test for it). After the
+probe host: wait 2 s, TLS probe, must be the SHA-256 of "to"; a second try after 2 more
+seconds. **At the first error** that host is put back once (result in its row), the run
+ends as `error`; hosts switched before stay switched. Messages are translation keys with
+parameters (error kind and HTTP status), never NPM text.
+
+**Undo** (only for switch runs that are not running): candidates are the rows `ok`,
+`pending` and `error`; back goes only what is **now** on the run's "to" (live), others
+are recorded as `skipped` (gone, moved to another certificate, already back, not
+covered). Same order, same probe; checks of the old certificate without "valid longer".
+The rows of the switch run become `reverted`.
+
+**Lock and unfinished runs:** one row `run_lock`, taken by a conditional UPDATE (works
+across containers on one MySQL), renewed after every host; free again after 180 s
+without a heartbeat (a host takes at most ~75 s). A run in `running` without a live lock
+shows as "not finished"; the next run marks it `aborted`. A `pending` row after that
+means "sent, result unknown"; undo works from the live state anyway.
+
+**TLS probe** (`tlsprobe.py`): plain socket (no proxy variables), SNI = the probe host's
+name, no CA check (pinned by fingerprint, so an own CA works too), 5 s. Target
+`NPM_TLS_PROBE` (`host:port`), by default the host of `NPM_URL` on 443; `off` skips the
+probe and says so in the preview and the run. The connection page shows the target and
+how many CAs are trusted.
+
+**Live test** (CI `npm-live`, `tests_live/test_switch_live.py`): NPM's port 443 is
+published; through the web interface as the non-admin user: preview with the CI CA as
+`EXTRA_CA_FILE`, switch of an enabled and a disabled host, TLS probe, all other host
+fields unchanged, undo, NPM serves the old certificate again. The image smoke test checks
+that the image has the system CAs (> 100).
+
 ## Stages (each one is usable on its own)
 
 0. **Skeleton:** repository, licence, Dockerfile, Compose, sign-in, connection test
    NPM/AdGuard, CI (lint, tests on SQLite and MySQL, image build). Repository stays
    **private**.
 1. **Read only:** overview, proxy hosts, certificates, DNS comparison.
-2. **Certificate switch:** switch hosts, upload, log, undo, clean-up.
+2. **Certificate switch:** switch hosts, upload, log, undo, clean-up. 2a (switch, log,
+   undo, lock, TLS probe) built; 2b (upload with key check, clean-up) next.
    → **v0.1 and public** after a security review.
 3. **Create host with DNS rewrite**, buttons in the comparison (create, switch, delete).
 4. **ACME with EAB:** certificate via DNS-01 (`acme` library, DNS providers as building
@@ -291,8 +373,8 @@ and builds the findings.
 
 - `pytest` + `httpx`. NPM and AdGuard are replaced by stand-ins (`tests/fakes/`) shaped
   after measured answers; `tests/scenario.py` holds one installation with every finding.
-  A real NPM 2.17.1 runs in CI for a read test (stage 1); stage 2 adds one run
-  "create → upload → switch → undo".
+  A real NPM 2.17.1 runs in CI for a read test (stage 1) and a switch with undo (stage
+  2a); stage 2b adds "create → upload" in front.
 - The whole suite runs **against SQLite and MySQL 8.0** (MySQL as a CI service), including
   migrations from empty, so the two SQL folders cannot drift apart. In CI no MySQL test
   may be skipped.
@@ -356,6 +438,14 @@ and builds the findings.
   Pinning actions by SHA, the base image by digest and Python packages by hash is part of
   the security review before v0.1.
 - **First start:** setup page protected by a setup code from the container log.
+- **Switch runs in the background** (decided 2026-12-03, instead of the request as in
+  HomeKeep): the run page refreshes itself (`<meta http-equiv="refresh">`, no script).
+- **Trust anchors:** system CAs plus `EXTRA_CA_FILE` for an own CA; a chain that ends
+  anywhere else blocks the switch (decided 2026-12-03).
+- **TLS probe target:** `NPM_TLS_PROBE=host:port`, default the host of `NPM_URL` on 443,
+  `off` possible (decided 2026-12-03).
+- **No switch on the command line in stage 2**; it comes with ACME in stage 4 (decided
+  2026-12-03).
 - **Licence:** GPL-3.0-or-later (`LICENSE`, `license = "GPL-3.0-or-later"` in
   `pyproject.toml`, SPDX line in the source files).
 

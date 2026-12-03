@@ -203,7 +203,8 @@ def findings(inv: Inventory, cmp: Comparison | None, now: datetime | None = None
             for c in inv.certs.values():
                 if c.status == "valid_unused" and c.not_after > main.not_after:
                     out.append(Finding("info", "newer_cert", {"name": c.npm.name or f"#{c.npm.id}",
-                                                              "until": c.not_after}, "/certificates"))
+                                                              "until": c.not_after},
+                                           f"/switch?from={main.npm.id}&to={c.npm.id}"))
         n = sum(1 for c in inv.certs.values() if c.status == "expired_unused")
         if n:
             out.append(Finding("warn", "expired_unused", {"count": n}, "/certificates#f-expired_unused"))

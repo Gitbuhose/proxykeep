@@ -77,6 +77,18 @@ def _choice(env: Mapping[str, str], name: str, choices: tuple[str, ...], default
     return raw
 
 
+def _probe(env: Mapping[str, str]) -> str:
+    """NPM_TLS_PROBE: empty (host of NPM_URL, port 443), `off`, or host:port."""
+    raw = (env.get("NPM_TLS_PROBE") or "").strip().lower()
+    if raw in ("", "off"):
+        return raw
+    host, sep, port = raw.rpartition(":")
+    host = host.strip("[]")
+    if not sep or not host or not port.isdigit() or not 1 <= int(port) <= 65535 or "/" in host or "@" in host:
+        raise ConfigError("NPM_TLS_PROBE must be host:port (e.g. npm:443) or off")
+    return f"{host}:{int(port)}"
+
+
 def _int(env: Mapping[str, str], name: str, default: int, lo: int, hi: int) -> int:
     raw = (env.get(name) or "").strip()
     if not raw:
@@ -101,6 +113,8 @@ class Settings:
     npm_user: str | None = None
     npm_password: str | None = field(default=None, repr=False)
     npm_tls_verify: bool = True
+    npm_tls_probe: str = ""            # "" = host of NPM_URL on 443, "off", or host:port
+    extra_ca_file: str | None = None   # own CA(s) for the chain check before a switch
 
     dns_provider: str = "adguard"
     adguard_url: str | None = None
@@ -125,6 +139,17 @@ class Settings:
     @property
     def npm_configured(self) -> bool:
         return bool(self.npm_url and self.npm_user and self.npm_password)
+
+    @property
+    def probe_target(self) -> tuple[str, int] | None:
+        """Where the TLS probe connects, or None when it is switched off."""
+        if self.npm_tls_probe == "off":
+            return None
+        if self.npm_tls_probe:
+            host, _, port = self.npm_tls_probe.rpartition(":")
+            return host, int(port)
+        host = urlsplit(self.npm_url).hostname if self.npm_url else None
+        return (host, 443) if host else None
 
     @property
     def adguard_configured(self) -> bool:
@@ -171,6 +196,8 @@ def load(env: Mapping[str, str] | None = None) -> Settings:
         npm_user=(env.get("NPM_USER") or "").strip() or None,
         npm_password=_secret(env, "NPM_PASSWORD"),
         npm_tls_verify=_bool(env, "NPM_TLS_VERIFY", True),
+        npm_tls_probe=_probe(env),
+        extra_ca_file=(env.get("EXTRA_CA_FILE") or "").strip() or None,
         dns_provider=_choice(env, "DNS_PROVIDER", DNS_PROVIDERS, "adguard"),
         adguard_url=_url(env, "ADGUARD_URL", "/control"),
         adguard_user=(env.get("ADGUARD_USER") or "").strip() or None,
