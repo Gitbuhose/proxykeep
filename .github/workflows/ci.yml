@@ -78,7 +78,7 @@ jobs:
       - uses: docker/setup-buildx-action@v3
 
       - name: Build for the smoke test (amd64)
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           load: true
@@ -134,7 +134,7 @@ jobs:
             type=ref,event=pr
       - name: Build amd64 + arm64 (push on main and tags)
         id: push
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           platforms: linux/amd64,linux/arm64
