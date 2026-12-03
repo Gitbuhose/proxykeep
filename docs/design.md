@@ -453,8 +453,10 @@ If writing the log fails at the end, the browser still gets the result (the row 
 `running` and names the entry). Log times come from the database clock on MySQL. A row
 left in `running` longer than five minutes (sign-in, create, upload, read-back, delete,
 each at most 30 s) is "not finished" on `/runs` and the overview, with the NPM id to look
-at. The preview shows the upload message only for a successful upload. No lock: an
-upload changes no host.
+at. The preview shows the upload message only for a successful upload. Uploads run one
+at a time per process (a double click must not let the clean-up of a lost entry take the
+other upload's entry of the same name); they do not take the switch lock – an upload
+changes no host.
 
 **Clean-up** (taken over from HomeKeep): a certificate may be deleted if it is an own
 one (`provider: other` – NPM would revoke a Let's Encrypt one), readable, expired
