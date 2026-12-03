@@ -250,5 +250,25 @@ def test_key_size_limits():
 
 def test_name_with_pem_text():
     c = check(pem(leaf(days_left=150)), chain_pem(), key_pem(), name="-----BEGIN PRIVATE KEY----- MIIEvQIBADAN")
-    assert keys(c) == ["key_wrong_field"]
+    assert keys(c) == ["name_pem"] and "BEGIN" not in c.name
     assert upload.clean_name("a\u202eb\u200bc\u2066d") == "a b c d"
+
+
+def test_an_extra_certificate_with_an_unreadable_key_is_dropped():
+    """A crafted certificate with a CA's name and a key of an unknown curve must not crash
+    the check (it is not a cross-sign)."""
+    _root, inter, _ = ca()
+    k = ec.generate_private_key(ec.SECP256R1())
+    bogus = (x509.CertificateBuilder().subject_name(inter.subject)
+             .issuer_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "Nobody")]))
+             .public_key(k.public_key()).serial_number(x509.random_serial_number())
+             .not_valid_before(NOW - timedelta(days=1)).not_valid_after(NOW + timedelta(days=30))
+             .sign(k, hashes.SHA256()))
+    der = bogus.public_bytes(serialization.Encoding.DER)
+    p256 = bytes.fromhex("06082a8648ce3d030107")
+    assert der.count(p256) == 1
+    odd = x509.load_der_x509_certificate(der.replace(p256, p256[:-1] + b"\x63"))
+    with pytest.raises(Exception):  # noqa: B017 - what cryptography raises for the curve
+        odd.public_key()
+    c = check(pem(leaf(days_left=150)), chain_pem() + pem(odd), key_pem())
+    assert c.ok and c.chain_pem == chain_pem() and [h.key for h in c.hints] == ["extra_dropped"]

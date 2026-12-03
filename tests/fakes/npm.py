@@ -64,6 +64,7 @@ class FakeNpm:
         self.upload_fail: int | None = None                # answer uploads with this status
         self.create_fail: int | None = None
         self.create_lost: str | None = None                # "timeout" or "protocol": created, answer lost
+        self.upload_lost = False                           # files stored, answer lost (timeout)
         self.delete_fail: int | None = None
         self.mangle_chain = False                          # store a different chain than sent
         self.get_cert_fail: set[int] = set()
@@ -260,6 +261,8 @@ class FakeNpm:
             chain = files["certificate"]
         c["meta"] = {"certificate": files["certificate"], **({"intermediate_certificate": chain} if chain else {})}
         c["expires_on"] = cert.not_valid_after_utc.strftime("%Y-%m-%d %H:%M:%S")
+        if self.upload_lost:
+            raise httpx.ReadTimeout("answer lost", request=request)
         answer = {"certificate": files["certificate"], "certificate_key": files["certificate_key"]}
         if chain:
             answer["intermediate_certificate"] = chain

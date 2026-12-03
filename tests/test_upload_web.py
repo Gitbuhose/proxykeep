@@ -390,8 +390,8 @@ def test_finished_action_keeps_its_status(engine):
 def test_a_key_in_the_name_field_is_refused_and_not_echoed(site):
     c, npm = site
     r = post(c, form(c, name=KEY))
-    assert r.status_code == 400 and "A private key is in the certificate or chain field" in r.text
-    assert KEY_LINE not in r.text and "PRIVATE KEY" not in r.text
+    assert r.status_code == 400 and "The name holds PEM text" in r.text
+    assert KEY_LINE not in r.text and "-----BEGIN PRIVATE KEY" not in r.text
     assert 'id="up-name" name="name" maxlength="100" value=""' in r.text
     fragment = "-----BEGIN PRIVATE KEY----- " + KEY.splitlines()[1]
     r = post(c, form(c, name=fragment))
@@ -452,3 +452,25 @@ def test_only_date_parameters_become_dates(site):
     assert r.status_code == 303
     page = c.get(r.headers["location"]).text
     assert "already in NPM: 2026-01-01T00:00:00 (#26)" in page
+
+
+def test_files_may_be_left_after_a_lost_upload_answer(site):
+    c, npm = site
+    npm.upload_lost = True
+    r = post(c, form(c))
+    assert r.status_code == 502 and "Entry #100 was removed again." in r.text and "/data/custom_ssl/npm-100/" in r.text
+    assert actions(c)[0].params["error"] == "timeout"
+
+
+def test_one_upload_at_a_time(site, monkeypatch):
+    from proxykeep import upload
+    c, npm = site
+    held = []
+    real = NpmClient.create_certificate
+
+    def create(self, name):
+        held.append(upload.UPLOAD_LOCK.locked())
+        return real(self, name)
+    monkeypatch.setattr(NpmClient, "create_certificate", create)
+    assert post(c, form(c)).status_code == 303
+    assert held == [True] and not upload.UPLOAD_LOCK.locked()

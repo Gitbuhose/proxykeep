@@ -456,5 +456,6 @@
   "action.status.ok": "done",
   "action.status.error": "failed",
   "problem.key_large": "The key is too large (RSA up to {max} bits).",
-  "hint.extra_dropped": "A certificate in the chain carried a CA's name but not its key, or had expired; it was left out."
+  "hint.extra_dropped": "A certificate in the chain carried a CA's name but not its key, or had expired; it was left out.",
+  "problem.name_pem": "The name holds PEM text (\"-----BEGIN\" or \"PRIVATE KEY\"). A key belongs in the key field only."
 }

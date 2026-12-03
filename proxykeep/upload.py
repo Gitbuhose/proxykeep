@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import logging
 import re
+import threading
 import unicodedata
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -44,6 +45,7 @@ from proxykeep.providers.npm import NpmClient
 from proxykeep.secret import Secret
 
 log = logging.getLogger("proxykeep.upload")
+UPLOAD_LOCK = threading.Lock()
 
 MAX_FIELD = 64 * 1024            # characters per field (a fullchain.pem is 5–8 KB)
 MAX_NAME = 100
@@ -148,6 +150,14 @@ def _spki(public_key) -> bytes:
     return public_key.public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
 
 
+def _key_of(cert: x509.Certificate) -> bytes | None:
+    """The certificate's public key, or None if it cannot be read (unknown curve, …)."""
+    try:
+        return _spki(cert.public_key())
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def _pem(cert: x509.Certificate) -> str:
     return cert.public_bytes(serialization.Encoding.PEM).decode("ascii")
 
@@ -166,10 +176,11 @@ def check(name: str, certificate: str, chain: str, key: Secret, trust: certcheck
         return Checked(problems)
     name = clean_name(name)
     certificate, chain, key_text = normalise(certificate), normalise(chain), normalise(key.reveal())
-    if ANY_KEY_RE.search(certificate) or ANY_KEY_RE.search(chain) or name_shows_pem(name):
+    if ANY_KEY_RE.search(certificate) or ANY_KEY_RE.search(chain):
         problems.append(Problem("key_wrong_field"))
-        if name_shows_pem(name):
-            name = ""
+    if name_shows_pem(name):
+        problems.append(Problem("name_pem"))
+        name = ""
     if len(name) > MAX_NAME:
         problems.append(Problem("name_long", {"max": MAX_NAME}))
 
@@ -215,15 +226,16 @@ def check(name: str, certificate: str, chain: str, key: Secret, trust: certcheck
     if result.state == "ok":
         used = list(result.certs)
         dropped = extra = False
-        path_keys = {(c.subject, _spki(c.public_key())) for c in used}
-        path_keys |= {(r.subject, _spki(r.public_key())) for r in trust.roots
+        path_keys = {(c.subject, _key_of(c)) for c in used}
+        path_keys |= {(r.subject, _key_of(r)) for r in trust.roots
                       if any(u.issuer == r.subject for u in [leaf, *used])}
+        path_keys.discard(None)
         for c in certcheck._unique(pool):
             if c in used or c == leaf:
                 continue
             if c.issuer == c.subject:
                 dropped = True                        # a root: the anchor takes its place
-            elif (c.subject, _spki(c.public_key())) in path_keys and certcheck._expired(c, now) is False:
+            elif _key_of(c) is not None and (c.subject, _key_of(c)) in path_keys and not certcheck._expired(c, now):
                 used.append(c)                        # a cross-sign of a CA on the path: kept, after it
             else:
                 extra = True                          # same name as a CA, but not its key, or expired
@@ -308,7 +320,14 @@ def run(engine: Engine, open_npm: Callable[[], NpmClient], checked: Checked, act
         known: set[int] | None = None) -> Result:
     """Create the entry, upload the files, read it back. Call only with checked.ok.
     `known` are the certificate ids NPM listed before (to find an entry whose creation
-    answer was lost)."""
+    answer was lost). One upload at a time in this process: a double click must not let
+    one upload's clean-up of a lost entry take the other's entry with the same name."""
+    with UPLOAD_LOCK:
+        return _run(engine, open_npm, checked, actor, known)
+
+
+def _run(engine: Engine, open_npm: Callable[[], NpmClient], checked: Checked, actor: str,
+         known: set[int] | None) -> Result:
     hints = {"hints": [{"key": h.key, "params": {k: (v.isoformat() if isinstance(v, datetime) else v)
                                                   for k, v in h.params.items()}} for h in checked.hints]}
     action_id = certactions.start(engine, kind=certactions.UPLOAD, name=checked.name, actor=actor,
@@ -344,8 +363,9 @@ def run(engine: Engine, open_npm: Callable[[], NpmClient], checked: Checked, act
             if step == "upload.msg.mismatch":
                 params["error"] = "mismatch"
             params["cleanup"] = _remove(npm, npm_id)
-            if step != "upload.msg.refused" and params["cleanup"] == "removed":
-                params["files_left"] = 1              # NPM wrote the files; its delete leaves them
+            wrote = step != "upload.msg.refused" or params["error"] == TIMEOUT      # NPM may have written them
+            if wrote and params["cleanup"] == "removed":
+                params["files_left"] = 1              # its delete leaves the files with the key
             log.warning("certificate upload by %r failed at %s (%s), NPM entry %d %s", actor, step,
                         params["error"], npm_id, params["cleanup"])
             _finish(engine, action_id, certactions.ERROR, step, params)

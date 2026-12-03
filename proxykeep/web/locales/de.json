@@ -456,5 +456,6 @@
   "action.status.ok": "erledigt",
   "action.status.error": "fehlgeschlagen",
   "problem.key_large": "Der Schlüssel ist zu groß (RSA bis {max} Bit).",
-  "hint.extra_dropped": "Ein Zertifikat in der Kette trug den Namen einer CA, aber nicht deren Schlüssel, oder war abgelaufen; es wurde weggelassen."
+  "hint.extra_dropped": "Ein Zertifikat in der Kette trug den Namen einer CA, aber nicht deren Schlüssel, oder war abgelaufen; es wurde weggelassen.",
+  "problem.name_pem": "Die Bezeichnung enthält PEM-Text („-----BEGIN“ oder „PRIVATE KEY“). Ein Schlüssel gehört nur ins Schlüsselfeld."
 }

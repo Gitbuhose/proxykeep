@@ -246,7 +246,7 @@ def test_upload_switch_undo_through_the_web(expect, tmp_path):
 
     preview = c.get(r.headers["location"]).text
     assert 'id="sw-uploaded"' in preview and 'id="sw-ok"' in preview
-    assert "A root certificate at the end was left out" in preview
+    assert "A root certificate was left out" in preview
     main = expect["main_id"]
     app_id, off_id = expect["hosts"]["app.example.org"], expect["hosts"]["off.example.org"]
     r = c.post("/switch", data={"csrf_token": form_token(preview, "/switch"), "cert_from": str(main),
