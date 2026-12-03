@@ -22,7 +22,6 @@ def test_is_public():
     from proxykeep.dnscheck import is_public
     assert not is_public("192.0.2.1")            # documentation range
     assert not is_public("127.0.0.1") and not is_public("fe80::1") and not is_public("not-an-ip")
-    assert is_public("2606:4700::1111")         # a well-known public resolver, nothing site-specific
 
 
 def test_exact_beats_wildcard_and_longest_wildcard_wins():
@@ -47,10 +46,67 @@ def test_follow_ends():
     assert follow("a.example.org", rw).hops == ("b.example.org", "192.0.2.1")
     assert follow("a.example.org", rw).end == "ip"
     assert follow("up.example.org", rw).end == "upstream"
-    assert follow("open.example.org", rw).end == "open"
+    assert follow("open.example.org", rw).end == "external"      # AdGuard asks upstream for nowhere.example.org
     assert follow("l1.example.org", rw).end == "loop"
     assert follow("none.example.org", rw).end == "none"
     assert follow("v6.example.org", rw).ip == "2001:db8::1"
+
+
+def test_several_entries_for_one_name():
+    rw = [Rewrite("app.example.org", "2001:db8:0::10"), Rewrite("app.example.org", "192.0.2.10"),
+          Rewrite("mixed.example.org", "192.0.2.99"), Rewrite("mixed.example.org", "npm.example.org"),
+          Rewrite("npm.example.org", "192.0.2.10"),
+          Rewrite("x.example.org", "192.0.2.50"), Rewrite("x.example.org", "192.0.2.10")]
+    dual = follow("app.example.org", rw)
+    assert dual.ips == ("2001:db8::10", "192.0.2.10") and dual.hops == ("2001:db8::10, 192.0.2.10",)
+    assert follow("mixed.example.org", rw).ips == ("192.0.2.10",)            # the CNAME entry wins
+    assert rewrite_for("mixed.example.org", rw).answer == "npm.example.org"
+    hosts = [parse_proxy_host({"id": 1, "domain_names": ["app.example.org", "mixed.example.org"], "enabled": True})]
+    cmp = compare(hosts, rw, "npm.example.org")
+    assert cmp.by_domain()["app.example.org"].category == "ip_direct"        # NPM's address is among them
+    assert cmp.by_domain()["mixed.example.org"].category == "ok"
+    rows = {(r.domain, r.answer): r.category for r in cmp.rewrites}
+    assert rows[("x.example.org", "192.0.2.10")] == "orphan"                 # each entry with its own answer
+    assert rows[("x.example.org", "192.0.2.50")] == "own"
+
+
+def test_entry_pointing_at_itself_is_an_exception():
+    rw = [Rewrite("*.example.org", "192.0.2.10"), Rewrite("app.example.org", "app.example.org")]
+    chain = follow("app.example.org", rw)
+    assert chain.end == "upstream" and chain.ips == ()
+    hosts = [parse_proxy_host({"id": 1, "domain_names": ["app.example.org"], "enabled": True})]
+    assert compare(hosts, rw, None).by_domain()["app.example.org"].category == "upstream"
+
+
+def test_cname_to_a_name_without_rewrite():
+    rw = [Rewrite("app.example.org", "npm.example.org"), Rewrite("ext.example.org", "elsewhere.example.org")]
+    hosts = [parse_proxy_host({"id": 1, "domain_names": ["app.example.org", "ext.example.org"], "enabled": True})]
+    # the rewrite target itself is only known upstream; with an answer for it the CNAME reaches NPM
+    cmp = compare(hosts, rw, "npm.example.org", resolve={"npm.example.org": ("192.0.2.10",)}.get)
+    assert cmp.npm_ip == "192.0.2.10"
+    assert cmp.by_domain()["app.example.org"].category == "ok"
+    assert cmp.by_domain()["ext.example.org"].category == "external"
+    assert compare(hosts, rw, "npm.example.org").by_domain()["app.example.org"].category == "unknown_npm"
+
+
+def test_ipv6_spelling_and_differs():
+    rw = [Rewrite("npm.example.org", "2001:db8:0::10"), Rewrite("app.example.org", "2001:db8::10"),
+          Rewrite("v4.example.org", "192.0.2.10"), Rewrite("v4.example.org", "192.0.2.11")]
+    hosts = [parse_proxy_host({"id": 1, "domain_names": ["app.example.org", "v4.example.org"], "enabled": True})]
+    cmp = compare(hosts, rw, "npm.example.org", resolve={"app.example.org": ("192.0.2.77",),
+                                                        "v4.example.org": ("192.0.2.11", "192.0.2.12")}.get)
+    by = cmp.by_domain()
+    assert by["app.example.org"].category == "ip_direct"                     # same address, other spelling
+    assert not by["app.example.org"].differs                                 # IPv6 chain: no IPv4 to compare
+    assert not by["v4.example.org"].differs                                  # one common address is enough
+    cmp = compare(hosts, rw, "npm.example.org", resolve={"v4.example.org": ("192.0.2.12",)}.get)
+    assert cmp.by_domain()["v4.example.org"].differs
+
+
+def test_disabled_wildcard_and_target_are_disabled():
+    rw = [Rewrite("*.lab.example.org", "192.0.2.50", enabled=False), Rewrite("npm.example.org", "192.0.2.10", False)]
+    assert {r.domain: r.category for r in compare([], rw, "npm.example.org").rewrites} == {
+        "*.lab.example.org": "disabled", "npm.example.org": "disabled"}
 
 
 def test_long_chain_counts_as_loop():

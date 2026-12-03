@@ -6,8 +6,10 @@
 {% endfor %}
 {%- endmacro %}
 
-{% macro days(info) -%}
-{% if info %}{% set d = info.days_left(now) %}<span class="badge pk-lvl-{{ light(d) }}">{% if d < 0 %}{{ t('cert.expired') }}{% else %}{{ t('cert.days', count=d) }}{% endif %}</span>{% endif %}
+{# Days left of a certificate view (inventory.CertView); marked when the date is NPM's own field. #}
+{% macro days(cv) -%}
+{% set d = cv.days_left(now) if cv else none %}
+{% if d is not none %}<span class="badge pk-lvl-{{ light(d) }}"{% if cv.from_npm %} title="{{ t('cert.from_npm_help') }}"{% endif %}>{% if d < 0 %}{{ t('cert.expired') }}{% else %}{{ t('cert.days', count=d) }}{% endif %}{% if cv.from_npm %} · {{ t('cert.from_npm') }}{% endif %}</span>{% endif %}
 {%- endmacro %}
 
 {% macro cat_badge(cat) -%}

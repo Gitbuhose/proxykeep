@@ -25,8 +25,8 @@
     {% for hv in inv.hosts %}
       {% set h = hv.host %}
       {% set rows = [] %}{% for d in h.domains %}{% if dns.get(d) %}{% set _ = rows.append(dns[d]) %}{% endif %}{% endfor %}
-      {% set cert_bad = hv.cert_unknown or hv.uncovered or (hv.cert and hv.cert.info and hv.cert.info.expired(now)) or (hv.cert and not hv.cert.info) %}
-      {% set dns_bad = rows | selectattr('category', 'in', ['open', 'missing', 'disabled', 'ip_direct']) | list %}
+      {% set cert_bad = hv.cert_unknown or hv.uncovered or (hv.cert and (hv.cert.expired(now) or hv.cert.status == 'unreadable')) %}
+      {% set dns_bad = rows | selectattr('category', 'in', ['loop', 'missing', 'ip_direct']) | list %}
       {% set norewrite = rows | selectattr('category', 'in', ['no_rewrite', 'missing', 'public']) | list %}
       {% set tags = [] %}
       {% if h.nginx_online is false %}{% set _ = tags.append('nginx') %}{% endif %}
@@ -48,7 +48,7 @@
         <td>
           {% if hv.cert %}
           <div class="text-break">{{ hv.cert.npm.name or ('#' ~ hv.cert.npm.id) }}{% if h.certificate_id == inv.main_cert_id %} <span class="badge pk-lvl-target">{{ t('hosts.main') }}</span>{% endif %}</div>
-          <div>{% if hv.cert.info %}{{ days(hv.cert.info) }}{% else %}<span class="badge pk-lvl-warn">{{ t('cert.unreadable') }}</span>{% endif %}</div>
+          <div>{% if hv.cert.status != 'unreadable' %}{{ days(hv.cert) }}{% else %}<span class="badge pk-lvl-warn">{{ t('cert.unreadable') }}</span>{% endif %}</div>
           {% elif hv.cert_unknown %}
           <span class="badge pk-lvl-warn">{{ t('hosts.cert_unknown', id=h.certificate_id) }}</span>
           {% else %}

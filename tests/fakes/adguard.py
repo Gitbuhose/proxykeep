@@ -13,7 +13,7 @@ class FakeAdGuard:
                  rewrites=None):
         self.user, self.password = user, password
         self.running = running
-        self.switch = switch            # True/False, or None for versions without the endpoint
+        self.switch = switch            # True/False, None for versions without the endpoint, "error" -> 500
         self.rewrites = rewrites if rewrites is not None else [
             {"domain": "app.example.org", "answer": "npm.example.org", "enabled": True},
             {"domain": "NPM.example.org", "answer": "192.0.2.10", "enabled": True},
@@ -31,6 +31,8 @@ class FakeAdGuard:
         if path == "/control/rewrite/settings":
             if self.switch is None:
                 return httpx.Response(404, text="404 page not found")
+            if self.switch == "error":
+                return httpx.Response(500, text="internal error")
             return httpx.Response(200, json={"enabled": self.switch})
         if path == "/control/rewrite/list":
             return httpx.Response(200, json=self.rewrites)

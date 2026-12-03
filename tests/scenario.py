@@ -33,6 +33,7 @@ def npm() -> FakeNpm:
     f.host(8, ["other.example.net", "www.example.org"], cert=26, acl=1)
     f.host(9, ["hidden.example.org"], cert=99, acl=1)
     f.host(10, ["new.example.org"], cert=27, acl=1)
+    f.host(11, ["ext.example.org"], cert=26, acl=1)
     return f
 
 
@@ -43,7 +44,9 @@ def adguard() -> FakeAdGuard:
         ("direct.example.org", NPM_IP, True),
         ("dev.example.org", "192.0.2.30", True),
         ("off.example.org", "npm.example.org", False),
-        ("broken.example.org", "nowhere.example.org", True),
+        ("broken.example.org", "loop2.example.org", True),
+        ("loop2.example.org", "broken.example.org", True),
+        ("ext.example.org", "elsewhere.example.org", True),
         ("other.example.net", "npm.example.org", True),
         ("www.example.org", "npm.example.org", True),
         ("hidden.example.org", "npm.example.org", True),
@@ -74,8 +77,8 @@ RESOLVED = {
 EXPECTED = {
     "app.example.org": "ok", "direct.example.org": "ip_direct", "dev.example.org": "bypass",
     "public.example.org": "public", "lost.example.org": "missing", "off.example.org": "disabled",
-    "broken.example.org": "open", "other.example.net": "ok", "www.example.org": "ok",
+    "broken.example.org": "loop", "ext.example.org": "external", "other.example.net": "ok", "www.example.org": "ok",
     "hidden.example.org": "ok", "new.example.org": "ok",
 }
 EXPECTED_WITHOUT_HOST = {"npm.example.org": "target", "gone.example.org": "orphan", "db.example.org": "own",
-                         "*.lab.example.org": "wildcard"}
+                         "*.lab.example.org": "wildcard", "loop2.example.org": "own"}

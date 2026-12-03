@@ -213,8 +213,9 @@ MySQL and an flock next to the SQLite file keep two processes from migrating at 
 | `/connection` | Configuration and connection test (moved from the stage-0 overview) |
 
 **Modules:** `providers/npm.py` reads `proxy-hosts?expand=access_list` and `certificates`
-and turns them into frozen objects at once – only the public PEM fields of `meta` and the
-boolean `nginx_online` survive; `advanced_config` becomes "has one". `certs.py` reads
+and turns them into frozen objects at once – only the certificate blocks of the two
+public PEM fields of `meta` and the boolean `nginx_online` survive; `advanced_config`
+becomes "has one". `certs.py` reads
 certificates with `cryptography`. `dnscheck.py` follows rewrites and assigns findings.
 `resolver.py` resolves names. `inventory.py` loads both sources (each fails on its own)
 and builds the findings.
@@ -222,27 +223,43 @@ and builds the findings.
 **Decisions:**
 - **NPM token in memory** (`TokenCache`), at most one hour and never in the last five
   minutes before its expiry; a 401 with a cached token signs in once more. Nothing on
-  disk. Page reads use 2 s connect / 4 s total timeouts.
-- **Expiry from the certificate**, never from `expires_on`. Traffic light: red below 14
+  disk. Page reads time out after 2 s for connecting and 4 s for each further phase.
+- **Expiry from the certificate.** Only where NPM hands out no certificate at all
+  (expected for Let's Encrypt certificates – not measured) does `expires_on` stand in;
+  pages mark such dates "NPM", the chain is "unknown", coverage uses NPM's domain list.
+  A certificate field that is there but cannot be read stays "unreadable" (a finding if
+  in use). Whatever `cryptography` cannot handle (unknown key type, duplicate extension)
+  makes that one certificate unreadable, never the page. Traffic light: red below 14
   days, yellow below 30 (constants for now).
 - **Certificate covers host:** TLS rules, a wildcard covers exactly one label. A host whose
   certificate does not cover all its domains, or whose `certificate_id` is not in the
   list the user may read, is a finding.
 - **Chain state** compares names along leaf → intermediates (missing, ok, mismatch,
-  unreadable); signatures are checked in stage 2 before a switch.
-- **Rewrites like AdGuard:** exact entry before wildcard, the longest wildcard first,
-  wildcards match any depth but never the domain itself; disabled entries do not count;
-  `A`/`AAAA` hands over to the upstream server. The connection test uses the same rules.
-- **Resolving only on `/dns`**, through the container's resolver (`getaddrinfo`, IPv4,
-  no trailing dot – glibc then skips `/etc/hosts`, measured), at most 15 starts per
-  second, 4 at a time, 3 s per page view; unfinished look-ups complete in the background
-  and fill a 5-minute in-memory cache; `?fresh=1` clears it. Overview and hosts use the
-  rewrite chain only, so "public" and "missing" show as "no rewrite" there.
+  unreadable); certificates appended to the leaf count as chain, a chain repeating the
+  leaf is fine. Signatures are checked in stage 2 before a switch.
+- **Rewrites like AdGuard:** exact entries before wildcard entries, the longest wildcard
+  first, wildcards match any depth but never the domain itself; disabled entries do not
+  count; `A`/`AAAA` hands over to the upstream server. From AdGuard's documentation, **not
+  measured**: several entries for one name answer with all their addresses, a host-name
+  (CNAME) entry wins over address entries, an entry pointing at itself is an exception
+  (upstream answers), and a host name without a rewrite of its own is resolved upstream.
+  Addresses are compared in one spelling (IPv6). The connection test uses the same rules.
+- **Resolving on `/dns`**, through the container's resolver (`getaddrinfo`, IPv4, no
+  trailing dot – glibc then skips `/etc/hosts`, measured): the rewrite target first, at
+  most 15 starts per second shared by all page views, 4 at a time, 3 s per page view.
+  Started look-ups finish in the background and fill a 5-minute in-memory cache; names
+  not started wait for the next view. A temporary DNS failure (`EAI_AGAIN`, e.g. a query
+  dropped by a rate limit) is "not checked", not "no answer", and is not cached.
+  `?fresh=1` clears the cache and redirects to `/dns`, so a reload does not clear it
+  again. Overview and hosts never look up; they use the rewrite chain plus whatever the
+  cache already holds, so they agree with `/dns` once it has run.
 - **DNS findings** (from HomeKeep): `ok`, `ip_direct`, `bypass`, `public`, `missing`,
-  `no_rewrite`, `disabled`, `upstream`, `open`, `unknown_npm`, `target`; for rewrites
-  without a host `orphan` (chain ends at NPM), `own`, `wildcard`. NPM's address is the end
-  of the rewrite target's chain, else what the resolver says for it. "Differs" marks a
-  domain whose resolved answer does not contain the chain's address (sync or cache).
+  `no_rewrite`, `disabled`, `upstream`, `external` (chain leaves the rewrites at a host
+  name, upstream answers), `loop`, `unknown_npm`, `target`; for rewrites without a host
+  (each entry with its own answer) `orphan` (chain ends at NPM), `own`, `wildcard`. NPM's
+  address is the end of the rewrite target's chain, else what the resolver says for it; a
+  chain ending at the rewrite target counts as reaching NPM. "Differs" marks a domain
+  whose resolved IPv4 answers share no address with the chain's IPv4 addresses.
 - **Live test:** CI job `npm-live` starts NPM 2.17.1, creates a non-admin user, two custom
   certificates and three hosts through the API (`tests_live/setup_npm.py`) and reads them
   back as that user (`tests_live/`, not part of the normal test run).
@@ -289,8 +306,13 @@ and builds the findings.
 - The new `certificate_id` is saved **before** the nginx test. Per host: log first, then
   PUT, then read `nginx_online` back, stop at the first error.
 - NPM accepts **expired certificates** on PUT – the tool has to check.
-- `expires_on` is **one hour** off the real expiry → always read the expiry from the
-  certificate.
+- `expires_on` is **one hour** off the real expiry in the maintainer's installation; in
+  CI (NPM 2.17.1, SQLite, no `TZ`) it matched to the second. It seems to depend on time
+  zone or database → always read the expiry from the certificate.
+- Domain names keep the case they were entered in (measured in CI: `Mixed.Example.org`).
+- A fresh NPM 2.17.1 creates its first user from `INITIAL_ADMIN_EMAIL` /
+  `INITIAL_ADMIN_PASSWORD` (e-mail in lower case) and refuses to start unless `/data` and
+  `/etc/letsencrypt` are mounts (measured in CI).
 - Upload (`/certificates/{id}/upload`) accepts only **multipart parts with file names**;
   the answer contains the **private key**; NPM also writes it into its own log (also when
   uploading through the NPM interface) – mentioned in the README.

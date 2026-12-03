@@ -55,7 +55,7 @@ def test_token_is_reused_across_clients():
     tokens = TokenCache()
     for _ in range(3):
         with NpmClient(NPM_URL, f.user, f.password, transport=f.transport(), tokens=tokens) as npm:
-            assert len(npm.proxy_hosts()) == 10
+            assert len(npm.proxy_hosts()) == 11
             assert len(npm.certificates()) == 6
     assert f.logins == 1
 
@@ -67,7 +67,7 @@ def test_revoked_token_signs_in_once_more():
         npm.proxy_hosts()
     f.revoke()
     with NpmClient(NPM_URL, f.user, f.password, transport=f.transport(), tokens=tokens) as npm:
-        assert len(npm.proxy_hosts()) == 10
+        assert len(npm.proxy_hosts()) == 11
     assert f.logins == 2
 
 
@@ -131,7 +131,7 @@ def test_build_from_the_scenario():
     assert main == 26
     assert [c.status for c in certs.values()] == ["expired_unused", "in_use", "in_use", "valid_unused", "unreadable",
                                                   "valid_unused"]
-    assert certs[26].hosts == 7 and certs[27].hosts == 1 and certs[26].chain == "ok"
+    assert certs[26].hosts == 8 and certs[27].hosts == 1 and certs[26].chain == "ok"
     assert certs[28].chain == "missing"
     by_id = {v.host.id: v for v in views}
     assert by_id[8].uncovered == ("other.example.net",)
@@ -142,13 +142,13 @@ def test_build_from_the_scenario():
 
 def test_main_certificate_ties_go_to_the_later_expiry():
     f = FakeNpm()
-    f.cert(1, "a", pem(leaf(days_left=20)))
-    f.cert(2, "b", pem(leaf(days_left=80)))
+    f.cert(1, "a", pem(leaf(days_left=80)))       # the higher id would win a tie on ids alone
+    f.cert(2, "b", pem(leaf(days_left=20)))
     f.host(1, ["a.example.org"], cert=1)
     f.host(2, ["b.example.org"], cert=2)
     _views, _certs, main = inventory.build([parse_proxy_host(h) for h in f.hosts],
                                            [parse_certificate(c) for c in f.certs])
-    assert main == 2
+    assert main == 1
     assert inventory.build([], [parse_certificate(c) for c in f.certs])[2] is None
 
 
@@ -172,7 +172,7 @@ def test_load_and_findings_of_the_scenario(testnet_is_public):
     assert got == [
         ("danger", "nginx_error", "/hosts#f-nginx"),
         ("warn", "host_cert_mismatch", "/hosts#f-cert"),
-        ("danger", "dns_open", "/dns#cat-open"),
+        ("danger", "dns_loop", "/dns#cat-loop"),
         ("warn", "dns_orphan", "/dns#cat-orphan"),
         ("warn", "dns_ip_direct", "/dns#cat-ip_direct"),
         ("info", "dns_disabled", "/dns#cat-disabled"),
@@ -180,23 +180,30 @@ def test_load_and_findings_of_the_scenario(testnet_is_public):
         ("info", "newer_cert", "/certificates"),
         ("warn", "expired_unused", "/certificates#f-expired_unused"),
     ]
-    newer = [x for x in inventory.findings(inv, cmp) if x.key == "newer_cert"][0]
-    assert newer.params["name"] == "example.org_2027b"
+    by_key = {x.key: x for x in inventory.findings(inv, cmp)}
+    assert by_key["newer_cert"].params["name"] == "example.org_2027b"
+    assert by_key["host_cert_mismatch"].params["count"] == 2      # one domain not covered, one certificate unknown
+    assert by_key["nginx_error"].params["count"] == 1
+    assert by_key["not_main_cert"].params["count"] == 2
+    assert by_key["expired_unused"].params["count"] == 1
 
 
 def test_one_source_down_the_other_still_loads():
     f, ag = scenario.npm(), scenario.adguard()
     f.fail["/api/nginx/certificates"] = 502
     inv = inventory.load(_settings(), npm_transport=f.transport(), dns_transport=ag.transport())
-    assert not inv.npm_ok and inv.dns_ok and len(inv.rewrites) == 13
+    assert not inv.npm_ok and inv.dns_ok and len(inv.rewrites) == 15
     assert [(e.system, e.kind, e.status) for e in inv.errors] == [("npm", "http", 502)]
     ag.password = "changed"
     inv = inventory.load(_settings(), npm_transport=scenario.npm().transport(), dns_transport=ag.transport())
     assert inv.npm_ok and not inv.dns_ok and inv.errors[0].system == "adguard"
 
 
-def test_rewrite_switch_missing_or_off():
+def test_rewrite_switch_missing_failing_or_off():
     ag = scenario.adguard()
+    ag.switch = "error"
+    inv = inventory.load(_settings(), npm_transport=scenario.npm().transport(), dns_transport=ag.transport())
+    assert inv.dns_ok and inv.rewrites_enabled is None and len(inv.rewrites) == 15 and not inv.errors
     ag.switch = None
     inv = inventory.load(_settings(), npm_transport=scenario.npm().transport(), dns_transport=ag.transport())
     assert inv.dns_ok and inv.rewrites_enabled is None
@@ -218,3 +225,47 @@ def test_days_left_is_from_the_certificate_even_if_npm_says_otherwise():
     raw["expires_on"] = (datetime.now(UTC) + timedelta(days=400)).strftime("%Y-%m-%d %H:%M:%S")
     _v, certs, _ = inventory.build([], [parse_certificate(raw)])
     assert certs[1].info.days_left() in (4, 5)
+
+
+def test_certificate_field_with_a_key_appended_keeps_only_the_certificate():
+    raw = FakeNpm().cert(1, "x", pem(leaf()) + scenario.KEY_IN_META)
+    c = parse_certificate(raw)
+    assert "PRIVATE KEY" not in c.certificate_pem and "SCENARIO-SECRET-KEY" not in repr(c)
+    assert c.certificate_pem.count("BEGIN CERTIFICATE") == 1
+
+
+def test_lets_encrypt_without_certificate_uses_npm_expiry_marked():
+    f = FakeNpm()
+    soon = datetime.now(UTC) + timedelta(days=40, hours=1)
+    raw = f.cert(5, "app.example.org", None, domains=("app.example.org",))
+    raw.update(provider="letsencrypt", expires_on=soon.strftime("%Y-%m-%d %H:%M:%S"),
+               meta={"letsencrypt_email": "admin@example.org", "letsencrypt_agree": True, "dns_challenge": False})
+    f.host(1, ["app.example.org", "www.example.org"], cert=5)
+    views, certs, main = inventory.build([parse_proxy_host(h) for h in f.hosts], [parse_certificate(raw)])
+    cv = certs[5]
+    assert cv.status == "in_use" and cv.from_npm and cv.chain == "unknown" and cv.days_left() == 40
+    assert main == 5 and views[0].uncovered == ("www.example.org",)          # names from NPM's list
+    raw["expires_on"] = (datetime.now(UTC) - timedelta(days=1)).strftime("%Y-%m-%d %H:%M:%S")
+    views, certs, _ = inventory.build([parse_proxy_host(h) for h in f.hosts], [parse_certificate(raw)])
+    inv = inventory.Inventory(npm_configured=True, dns_configured=False, npm_ok=True, hosts=views, certs=certs,
+                              main_cert_id=5)
+    assert "host_cert_expired" in [x.key for x in inventory.findings(inv, None)]
+
+
+def test_unreadable_certificate_in_use_is_a_finding():
+    f = FakeNpm()
+    f.cert(1, "broken", "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----")
+    f.host(1, ["a.example.org"], cert=1)
+    views, certs, _ = inventory.build([parse_proxy_host(h) for h in f.hosts], [parse_certificate(c) for c in f.certs])
+    assert certs[1].status == "unreadable" and not certs[1].from_npm      # a broken field never falls back
+    inv = inventory.Inventory(npm_configured=True, dns_configured=False, npm_ok=True, hosts=views, certs=certs,
+                              main_cert_id=1)
+    assert [x.key for x in inventory.findings(inv, None)] == ["cert_unreadable_in_use"]
+
+
+def test_odd_numbers_and_times_from_npm():
+    from proxykeep.providers.npm import parse_time
+    assert parse_proxy_host({"id": 1e999, "certificate_id": "12"}).id == 0
+    assert parse_time("2027-03-03 11:25:09") == datetime(2027, 3, 3, 11, 25, 9, tzinfo=UTC)
+    assert parse_time("2027-03-03T11:25:09.000Z") == datetime(2027, 3, 3, 11, 25, 9, tzinfo=UTC)
+    assert parse_time("soon") is None and parse_time(None) is None

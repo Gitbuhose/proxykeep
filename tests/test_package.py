@@ -135,7 +135,7 @@ def test_dynamic_translation_keys_of_the_read_only_pages():
     src = open(os.path.join(ROOT, "proxykeep", "inventory.py"), encoding="utf-8").read()
     findings = set(re.findall(r'Finding\("\w+", "([a-z_]+)"', src))
     findings |= {f"dns_{c}" for c, _lvl in re.findall(r'\("([a-z_]+)", "(danger|warn|info)"\)', src)}
-    assert {"nginx_error", "dns_open", "dns_disabled", "newer_cert"} <= findings
+    assert {"nginx_error", "dns_loop", "dns_disabled", "newer_cert"} <= findings
     keys += [f"finding.{k}" for k in findings]
     keys += [f"level.{lv}" for lv in ("danger", "warn", "info", "ok")]
     # lists the templates loop over: `{% for x in ['a', 'b'] %} ... t('prefix.' ~ x)`
@@ -150,7 +150,7 @@ def test_dynamic_translation_keys_of_the_read_only_pages():
                     keys.append(prefix[0] + v + prefix[1].replace(" ~ '", "").replace("'", ""))
     for status in ("in_use", "in_use_expired", "valid_unused", "expired_unused", "unreadable"):
         keys.append(f"certs.status.{status}")
-    for chain in ("ok", "missing", "mismatch", "unreadable"):
+    for chain in ("ok", "missing", "mismatch", "unreadable", "unknown"):
         keys.append(f"certs.chain.{chain}")
     missing = sorted(k for k in set(keys) if k not in en)
     assert missing == []

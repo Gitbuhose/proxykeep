@@ -7,6 +7,7 @@ DNS parts still load and the other way round; the error kinds are collected for 
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 
@@ -29,6 +30,23 @@ class CertView:
     chain_len: int
     hosts: int                      # proxy hosts using it
     status: str                     # in_use, in_use_expired, valid_unused, expired_unused, unreadable
+    not_after: datetime | None      # from the certificate; NPM's expires_on only if NPM gave no certificate
+    from_npm: bool                  # not_after is NPM's expires_on (marked on the pages)
+
+    def days_left(self, now: datetime | None = None) -> int | None:
+        if self.not_after is None:
+            return None
+        return math.floor((self.not_after - (now or datetime.now(UTC))).total_seconds() / 86400)
+
+    def expired(self, now: datetime | None = None) -> bool:
+        return self.not_after is not None and (now or datetime.now(UTC)) >= self.not_after
+
+    def covers(self, domain: str) -> bool | None:
+        """None if unknown (no names to compare with)."""
+        names = self.info.names if self.info else (self.npm.domains if self.from_npm else ())
+        if not names:
+            return None
+        return any(certs.name_matches(n, domain) for n in names)
 
 
 @dataclass(frozen=True)
@@ -69,12 +87,23 @@ class Finding:
     link: str
 
 
-def _status(info: certs.CertInfo | None, hosts: int, now: datetime) -> str:
-    if info is None:
-        return "unreadable"
-    if hosts:
-        return "in_use_expired" if info.expired(now) else "in_use"
-    return "expired_unused" if info.expired(now) else "valid_unused"
+def _view(c: NpmCertificate, hosts: int, now: datetime) -> CertView:
+    info = certs.read(c.certificate_pem)
+    chain, chain_len = certs.chain_state(c.certificate_pem, c.chain_pem)
+    if info is not None:
+        not_after, from_npm = info.not_after, False
+    elif not c.certificate_given and c.expires_on is not None:
+        not_after, from_npm = c.expires_on, True                 # NPM gave no certificate (Let's Encrypt)
+        chain, chain_len = "unknown", 0
+    else:
+        not_after, from_npm = None, False
+    if not_after is None:
+        status = "unreadable"
+    elif hosts:
+        status = "in_use_expired" if now >= not_after else "in_use"
+    else:
+        status = "expired_unused" if now >= not_after else "valid_unused"
+    return CertView(c, info, chain, chain_len, hosts, status, not_after, from_npm)
 
 
 def build(hosts: list[ProxyHost], npm_certs: list[NpmCertificate], now: datetime | None = None,
@@ -84,19 +113,14 @@ def build(hosts: list[ProxyHost], npm_certs: list[NpmCertificate], now: datetime
     for h in hosts:
         if h.certificate_id:
             usage[h.certificate_id] = usage.get(h.certificate_id, 0) + 1
-    views: dict[int, CertView] = {}
-    for c in sorted(npm_certs, key=lambda c: c.id):
-        info = certs.read(c.certificate_pem)
-        chain, chain_len = certs.chain_state(c.certificate_pem, c.chain_pem)
-        n = usage.get(c.id, 0)
-        views[c.id] = CertView(c, info, chain, chain_len, n, _status(info, n, now))
+    views = {c.id: _view(c, usage.get(c.id, 0), now) for c in sorted(npm_certs, key=lambda c: c.id)}
     used = [v for v in views.values() if v.hosts]
-    main = max(used, key=lambda v: (v.hosts, v.info.not_after if v.info else datetime.min.replace(tzinfo=UTC),
-                                    v.npm.id)).npm.id if used else None
+    never = datetime.min.replace(tzinfo=UTC)
+    main = max(used, key=lambda v: (v.hosts, v.not_after or never, v.npm.id)).npm.id if used else None
     host_views = []
     for h in sorted(hosts, key=lambda h: (h.domains[0] if h.domains else "", h.id)):
         cv = views.get(h.certificate_id) if h.certificate_id else None
-        uncovered = tuple(d for d in h.domains if not cv.info.covers(d)) if cv and cv.info else ()
+        uncovered = tuple(d for d in h.domains if cv.covers(d) is False) if cv else ()
         host_views.append(HostView(h, cv, bool(h.certificate_id) and cv is None, uncovered))
     return host_views, views, main
 
@@ -144,14 +168,17 @@ def findings(inv: Inventory, cmp: Comparison | None, now: datetime | None = None
         n = sum(1 for h in hosts if h.host.nginx_online is False)
         if n:
             out.append(Finding("danger", "nginx_error", {"count": n}, "/hosts#f-nginx"))
-        n = sum(1 for h in hosts if h.cert and h.cert.info and h.cert.info.expired(now))
+        n = sum(1 for h in hosts if h.cert and h.cert.expired(now))
         if n:
             out.append(Finding("danger", "host_cert_expired", {"count": n}, "/hosts#f-cert"))
         n = sum(1 for h in hosts if h.uncovered or h.cert_unknown)
         if n:
             out.append(Finding("warn", "host_cert_mismatch", {"count": n}, "/hosts#f-cert"))
+        n = sum(1 for c in inv.certs.values() if c.status == "unreadable" and c.hosts)
+        if n:
+            out.append(Finding("warn", "cert_unreadable_in_use", {"count": n}, "/certificates#f-unreadable"))
     if cmp is not None:
-        for cat, level in (("open", "danger"), ("missing", "danger"), ("orphan", "warn"), ("ip_direct", "warn"),
+        for cat, level in (("loop", "danger"), ("missing", "danger"), ("orphan", "warn"), ("ip_direct", "warn"),
                            ("disabled", "info")):
             if cmp.counts.get(cat):
                 out.append(Finding(level, f"dns_{cat}", {"count": cmp.counts[cat]}, f"/dns#cat-{cat}"))
@@ -162,11 +189,11 @@ def findings(inv: Inventory, cmp: Comparison | None, now: datetime | None = None
         n = sum(1 for h in inv.hosts if h.host.certificate_id and h.host.certificate_id != inv.main_cert_id)
         if n:
             out.append(Finding("info", "not_main_cert", {"count": n}, "/hosts#f-other"))
-        if main and main.info:
+        if main and main.not_after:
             for c in inv.certs.values():
-                if c.status == "valid_unused" and c.info and c.info.not_after > main.info.not_after:
+                if c.status == "valid_unused" and c.not_after > main.not_after:
                     out.append(Finding("info", "newer_cert", {"name": c.npm.name or f"#{c.npm.id}",
-                                                              "until": c.info.not_after}, "/certificates"))
+                                                              "until": c.not_after}, "/certificates"))
         n = sum(1 for c in inv.certs.values() if c.status == "expired_unused")
         if n:
             out.append(Finding("warn", "expired_unused", {"count": n}, "/certificates#f-expired_unused"))

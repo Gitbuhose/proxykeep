@@ -34,7 +34,10 @@
         <td class="small text-nowrap">
           {% if c.info %}
           {{ fmt_date(c.info.not_before) }} – {{ fmt_date(c.info.not_after) }}
-          <div>{{ days(c.info) }}</div>
+          <div>{{ days(c) }}</div>
+          {% elif c.from_npm %}
+          {{ t('certs.until', date=fmt_date(c.not_after)) }}
+          <div>{{ days(c) }}</div>
           {% else %}<span class="badge pk-lvl-warn">{{ t('cert.unreadable') }}</span>{% endif %}
         </td>
         <td class="small">
@@ -45,7 +48,7 @@
           {% endif %}
         </td>
         <td class="small">
-          <span class="badge pk-lvl-{{ {'ok': 'ok', 'missing': 'warn', 'mismatch': 'danger', 'unreadable': 'warn'}[c.chain] }}">{{ t('certs.chain.' ~ c.chain, count=c.chain_len) }}</span>
+          <span class="badge pk-lvl-{{ {'ok': 'ok', 'missing': 'warn', 'mismatch': 'danger', 'unreadable': 'warn', 'unknown': 'muted'}[c.chain] }}">{{ t('certs.chain.' ~ c.chain, count=c.chain_len) }}</span>
         </td>
         <td>{{ c.hosts }}</td>
         <td><span class="badge pk-lvl-{{ {'in_use': 'ok', 'in_use_expired': 'danger', 'valid_unused': 'info', 'expired_unused': 'muted', 'unreadable': 'warn'}[c.status] }}">{{ t('certs.status.' ~ c.status) }}</span></td>

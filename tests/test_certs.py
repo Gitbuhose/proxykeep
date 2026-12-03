@@ -4,6 +4,8 @@
 from datetime import UTC, datetime, timedelta
 
 import pytest
+from cryptography import x509
+from cryptography.exceptions import UnsupportedAlgorithm
 
 from proxykeep import certs
 
@@ -91,3 +93,41 @@ def test_expiry_comes_from_the_certificate_not_from_npm():
     assert certs.read(pem(c)).not_after == c.not_valid_after_utc
     assert certs.read(pem(c)).not_after.tzinfo == UTC
     assert certs.read(pem(c)).not_after > datetime.now(UTC)
+
+
+def test_one_unreadable_block_rejects_the_whole_text():
+    bad = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n"
+    one = pem(leaf())
+    assert certs.read(one + bad) is None
+    assert certs.pem_blocks("x" + one + "-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----") == [one.strip()]
+
+
+@pytest.mark.parametrize("exc", [UnsupportedAlgorithm("unknown curve"), x509.DuplicateExtension("twice", None)])
+def test_what_cryptography_cannot_handle_does_not_escape(monkeypatch, exc):
+    """An unknown key type or a duplicate extension must turn into "unreadable", not a 500."""
+    def boom(_cert):
+        raise exc
+    monkeypatch.setattr(certs, "info", boom)
+    assert certs.read(pem(leaf())) is None
+
+
+def test_unsupported_key_shows_a_question_mark(monkeypatch):
+    c = leaf()
+
+    class Odd:
+        def __getattr__(self, name):
+            return getattr(c, name)
+
+        def public_key(self):
+            raise UnsupportedAlgorithm("unknown key type")
+
+    assert certs._key_text(Odd()) == "?"
+
+
+def test_chain_in_the_certificate_field_and_a_chain_repeating_the_leaf():
+    good = pem(leaf())
+    root, _inter, _ = ca()
+    assert certs.chain_state(good + chain_pem(), None) == ("ok", 1)          # full chain in one field
+    assert certs.chain_state(good, good + chain_pem()) == ("ok", 1)          # chain starts with the leaf
+    assert certs.chain_state(good, good) == ("missing", 0)
+    assert certs.chain_state(good, "not a pem at all") == ("unreadable", 0)

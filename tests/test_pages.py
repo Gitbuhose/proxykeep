@@ -4,6 +4,7 @@ comparison. Nothing secret reaches a page; a missing source does not break a pag
 
 import logging
 import re
+from datetime import UTC, datetime, timedelta
 
 import pytest
 
@@ -56,27 +57,27 @@ def test_pages_need_sign_in(settings_factory, page):
 def test_overview(site):
     c, npm, _, _ = site
     html = c.get("/").text
-    assert "example.org_H2_2026" in html and "7 of 10 proxy hosts" in html
+    assert "example.org_H2_2026" in html and "8 of 11 proxy hosts" in html
     assert "1 proxy host(s) with an nginx error in NPM" in html
     assert 'href="/dns#cat-orphan"' in html
     assert "Newer certificate ready: example.org_2027b" in html
-    assert "13 <span" in html                                   # rewrites
+    assert "15 <span" in html                                   # rewrites
     c.cookies.set("pk_lang", "de")
     html = c.get("/").text
-    assert "7 von 10 Proxy Hosts" in html and "Aufräumen und Auffälligkeiten" in html
+    assert "8 von 11 Proxy Hosts" in html and "Aufräumen und Auffälligkeiten" in html
     assert re.search(r"gültig bis \d\d\.\d\d\.\d{4}", html)
 
 
 def test_hosts(site):
     c, _, _, _ = site
     html = c.get("/hosts").text
-    assert html.count("<tr data-pk-tags=") == 10
+    assert html.count("<tr data-pk-tags=") == 11
     assert "off.example.org" in html and "Off.Example.org" not in html
     assert set(tags_of(html, "broken.example.org").split()) == {"nginx", "warn"}
     assert set(tags_of(html, "other.example.net").split()) == {"cert", "warn"}
     assert set(tags_of(html, "hidden.example.org").split()) == {"cert", "other", "warn"}
     assert set(tags_of(html, "public.example.org").split()) == {"noacl", "norewrite"}
-    assert set(tags_of(html, "off.example.org").split()) == {"nocert", "noacl", "off", "warn"}
+    assert set(tags_of(html, "off.example.org").split()) == {"nocert", "noacl", "off"}   # disabled rewrite: a note
     assert set(tags_of(html, "new.example.org").split()) == {"other"}
     assert set(tags_of(html, "app.example.org").split()) == set()
     assert "certificate #99 not visible" in html
@@ -101,11 +102,16 @@ def test_dns(site):
     assert "NPM: npm.example.org → 192.0.2.10" in html
     assert "203.0.113.5" in html
     n = len(lookups)
+    assert lookups[0] == "npm.example.org"                       # NPM's address first
     c.get("/dns")
     assert len(lookups) == n                                     # from the cache
-    c.get("/dns?fresh=1")
-    assert len(lookups) == 2 * n
     assert c.get("/dns?fresh=junk").status_code == 200
+    assert len(lookups) == n                                     # only fresh=1 clears
+    r = c.get("/dns?fresh=1")
+    assert r.status_code == 303 and r.headers["location"] == "/dns"
+    assert len(lookups) == n                                     # the redirect itself resolves nothing
+    c.get("/dns")
+    assert len(lookups) == 2 * n
 
 
 def test_overview_and_hosts_do_not_resolve(site):
@@ -114,6 +120,13 @@ def test_overview_and_hosts_do_not_resolve(site):
     c.get("/hosts")
     assert lookups == []
     assert 'title="No rewrite – public (WAN address) or missing' in c.get("/hosts").text
+    c.get("/dns")                                                # fills the cache ...
+    n = len(lookups)
+    html = c.get("/hosts").text                                  # ... which hosts and overview then use
+    assert len(lookups) == n
+    row = re.search(r"public\.example\.org <span[^>]*>([^<]*)</span>", html)
+    assert row and row.group(1) == "public"
+    assert "1× no rewrite and no public address" in c.get("/").text
 
 
 def test_one_npm_sign_in_for_many_page_views(site):
@@ -144,7 +157,7 @@ def test_npm_down_the_pages_still_work(site):
         assert r.status_code == 200, page
     html = c.get("/").text
     assert "NPM: Unexpected answer (HTTP 502)" in html
-    assert "13 <span" not in html
+    assert "15 <span" not in html
     assert "NPM not reachable or not configured." in html
 
 
@@ -163,7 +176,7 @@ def test_without_dns_provider(settings_factory):
     setup_account(c)
     assert "DNS provider switched off" in c.get("/dns").text
     assert "DNS provider switched off" in c.get("/").text
-    assert c.get("/hosts").text.count("<tr data-pk-tags=") == 10
+    assert c.get("/hosts").text.count("<tr data-pk-tags=") == 11
 
 
 def test_nothing_configured(settings_factory):
@@ -172,3 +185,36 @@ def test_nothing_configured(settings_factory):
     assert "NPM is not configured" in c.get("/").text
     assert "NPM is not configured" in c.get("/hosts").text
     assert "needs NPM and the DNS provider" in c.get("/dns").text
+
+
+def test_a_certificate_cryptography_cannot_handle_does_not_break_the_pages(site, monkeypatch):
+    from cryptography.exceptions import UnsupportedAlgorithm
+
+    from proxykeep import certs
+    c, _, _, _ = site
+    real = certs.info
+
+    def picky(cert):                                  # only example.org_2027b lives longer than 170 days
+        if cert.not_valid_after_utc - datetime.now(UTC) > timedelta(days=170):
+            raise UnsupportedAlgorithm("unknown curve")
+        return real(cert)
+
+    monkeypatch.setattr(certs, "info", picky)
+    for page in PAGES:
+        assert c.get(page).status_code == 200, page
+    assert tags_of(c.get("/certificates").text, "example.org_2027b") == "unreadable"
+
+
+def test_lets_encrypt_certificate_shows_npm_expiry(settings_factory):
+    from fakes.npm import FakeNpm
+    npm = FakeNpm()
+    raw = npm.cert(5, "app.example.org", None, domains=("app.example.org",))
+    raw.update(provider="letsencrypt", meta={"letsencrypt_agree": True},
+               expires_on=(datetime.now(UTC) + timedelta(days=60, hours=1)).strftime("%Y-%m-%d %H:%M:%S"))
+    npm.host(1, ["app.example.org"], cert=5)
+    c = make_client(settings_factory(**_env(DNS_PROVIDER="none")), npm_transport=npm.transport())
+    setup_account(c)
+    html = c.get("/certificates").text
+    assert tags_of(html, "letsencrypt") == "in_use"
+    assert "60 days · NPM" in html and "unknown" in html
+    assert "60 days · NPM" in c.get("/").text

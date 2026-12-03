@@ -13,9 +13,11 @@ Measured against NPM 2.17.1:
                         certificate_id, ssl_forced, ..., meta: {nginx_online, nginx_err}}]
 - GET  /api/nginx/certificates -> [{id, provider, nice_name, domain_names, expires_on, ...,
                         meta: {certificate, intermediate_certificate}}]
-  `expires_on` is one hour off the real expiry; the expiry is always read from the
-  certificate itself (proxykeep.certs). Other NPM versions may put more into `meta`
-  (a private key); only the two public PEM fields are ever kept.
+  `expires_on` was one hour off the real expiry in one installation; the expiry is read
+  from the certificate itself (proxykeep.certs). Only where NPM gives no certificate
+  (expected for Let's Encrypt, not measured) does `expires_on` stand in, marked as such.
+  Other NPM versions may put more into `meta` (a private key); only the certificate
+  blocks of the two public PEM fields are ever kept.
 
 The token from POST /api/tokens lives 24 h. TokenCache keeps it in memory (never on disk)
 so a page view does not sign in again each time.
@@ -26,10 +28,11 @@ from __future__ import annotations
 import threading
 import time
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 
 import httpx
 
+from proxykeep.certs import pem_blocks
 from proxykeep.providers import (
     AUTH,
     PROTOCOL,
@@ -70,10 +73,8 @@ class TokenCache:
         now = self._clock()
         until = now + TOKEN_MAX_AGE
         if isinstance(expires, str):
-            try:
-                until = min(until, datetime.fromisoformat(expires.replace("Z", "+00:00")).timestamp() - TOKEN_MARGIN)
-            except ValueError:
-                until = now + TOKEN_MARGIN
+            when = parse_time(expires)
+            until = min(until, when.timestamp() - TOKEN_MARGIN) if when else now + TOKEN_MARGIN
         if until <= now:
             return
         with self._lock:
@@ -83,6 +84,18 @@ class TokenCache:
         with self._lock:
             if self._entries.get(key, ("",))[0] == token:
                 del self._entries[key]
+
+
+def parse_time(text: object) -> datetime | None:
+    """NPM times: ISO 8601 ("...Z") or "YYYY-MM-DD HH:MM:SS"; without a zone they are UTC
+    (measured in CI: `expires_on` matched the certificate's expiry in UTC)."""
+    if not isinstance(text, str) or not text.strip():
+        return None
+    try:
+        when = datetime.fromisoformat(text.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return when if when.tzinfo else when.replace(tzinfo=UTC)
 
 
 @dataclass(frozen=True)
@@ -113,14 +126,16 @@ class NpmCertificate:
     name: str
     provider: str
     domains: tuple[str, ...]           # lower case, as NPM lists them
-    certificate_pem: str | None        # public parts only
+    certificate_pem: str | None        # certificate blocks only
     chain_pem: str | None
+    expires_on: datetime | None        # NPM's own field: only a stand-in where there is no certificate
+    certificate_given: bool = False    # meta.certificate had any content (readable or not)
 
 
 def _int(value, default: int = 0) -> int:
     try:
         return int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
 
 
@@ -131,7 +146,8 @@ def _names(value) -> tuple[str, ...]:
 
 
 def _pem(value) -> str | None:
-    return value if isinstance(value, str) and "-----BEGIN CERTIFICATE-----" in value else None
+    blocks = pem_blocks(value)
+    return "\n".join(blocks) + "\n" if blocks else None
 
 
 def parse_proxy_host(item: dict) -> ProxyHost:
@@ -172,6 +188,8 @@ def parse_certificate(item: dict) -> NpmCertificate:
         domains=_names(item.get("domain_names")),
         certificate_pem=_pem(meta.get("certificate")),
         chain_pem=_pem(meta.get("intermediate_certificate")),
+        expires_on=parse_time(item.get("expires_on")),
+        certificate_given=isinstance(meta.get("certificate"), str) and bool(meta["certificate"].strip()),
     )
 
 

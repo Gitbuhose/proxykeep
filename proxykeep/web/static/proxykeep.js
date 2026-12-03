@@ -45,7 +45,8 @@
     }
 
     function fromHash() {
-      var h = decodeURIComponent(window.location.hash.slice(1));
+      var h = "";
+      try { h = decodeURIComponent(window.location.hash.slice(1)); } catch (e) { h = ""; }
       if (h.indexOf(prefix) === 0) {
         var want = h.slice(prefix.length);
         buttons.forEach(function (b) {

@@ -44,7 +44,7 @@ def say(text: str) -> None:
 def wait_ready(c: httpx.Client) -> dict:
     for _ in range(90):
         try:
-            r = c.get("/api/")
+            r = c.get("/api/", timeout=5)
             if r.status_code == 200 and r.json().get("status") == "OK":
                 return r.json()
         except (httpx.HTTPError, ValueError):

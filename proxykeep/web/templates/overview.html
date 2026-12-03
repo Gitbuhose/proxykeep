@@ -11,10 +11,10 @@
       <div class="card-body">
         <div class="text-body-secondary small mb-1">{{ t('overview.cert') }}</div>
         {% set main = inv.main_cert %}
-        {% if main and main.info %}
-        <div class="fs-4 fw-semibold">{{ days(main.info) }}</div>
-        <div class="mt-2">{{ t('overview.valid_until', date=fmt_date(main.info.not_after)) }}</div>
-        <div class="small text-body-secondary text-break">{{ main.npm.name }} · {{ main.info.issuer }}</div>
+        {% if main and main.not_after %}
+        <div class="fs-4 fw-semibold">{{ days(main) }}</div>
+        <div class="mt-2">{{ t('overview.valid_until', date=fmt_date(main.not_after)) }}</div>
+        <div class="small text-body-secondary text-break">{{ main.npm.name }}{% if main.info %} · {{ main.info.issuer }}{% endif %}</div>
         <div class="small text-body-secondary">{{ t('overview.cert_hosts', used=main.hosts, total=inv.hosts | length) }}</div>
         {% elif main %}
         <div class="text-body-secondary">{{ t('overview.cert_unreadable', name=main.npm.name) }}</div>

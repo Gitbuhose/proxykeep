@@ -234,10 +234,13 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
         return inventory.load(settings, tokens=state.tokens, npm_transport=state.npm_transport,
                               dns_transport=state.dns_transport, with_dns=with_dns)
 
-    def chain_comparison(inv: inventory.Inventory) -> dnscheck.Comparison | None:
+    def cached_comparison(inv: inventory.Inventory) -> dnscheck.Comparison | None:
+        """Comparison from the rewrite chains plus whatever the DNS page already resolved
+        (cache only: these pages never wait for DNS)."""
         if not (inv.npm_ok and inv.dns_ok):
             return None
-        return dnscheck.compare(inv.proxy_hosts, inv.rewrites, settings.rewrite_target)
+        return dnscheck.compare(inv.proxy_hosts, inv.rewrites, settings.rewrite_target,
+                                resolve=state.resolver.peek)
 
     @app.get("/", response_class=HTMLResponse)
     def overview(request: Request):
@@ -245,7 +248,7 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
         if sess is None:
             return redirect("/login" if has_account() else "/setup")
         inv = load()
-        cmp = chain_comparison(inv)
+        cmp = cached_comparison(inv)
         return render(request, "overview.html", {"inv": inv, "cmp": cmp, "findings": inventory.findings(inv, cmp),
                                                  "dns_provider": settings.dns_provider}, sess=sess)
 
@@ -255,7 +258,7 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
         if sess is None:
             return redirect("/login")
         inv = load()
-        cmp = chain_comparison(inv)
+        cmp = cached_comparison(inv)
         return render(request, "hosts.html", {"inv": inv, "dns": cmp.by_domain() if cmp else {}}, sess=sess)
 
     @app.get("/certificates", response_class=HTMLResponse)
@@ -270,14 +273,14 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
         sess = current(request)
         if sess is None:
             return redirect("/login")
+        if fresh == "1":
+            state.resolver.clear()
+            return redirect("/dns")          # a reload of the page must not clear it again
         inv = load()
         cmp = result = None
         if inv.npm_ok and inv.dns_ok:
-            if fresh == "1":
-                state.resolver.clear()
-            names = [d for h in inv.proxy_hosts for d in h.domains]
-            if settings.rewrite_target:
-                names.append(settings.rewrite_target)
+            names = [settings.rewrite_target] if settings.rewrite_target else []     # NPM's address first
+            names += [d for h in inv.proxy_hosts for d in h.domains]
             result = state.resolver.resolve(names)
             cmp = dnscheck.compare(inv.proxy_hosts, inv.rewrites, settings.rewrite_target, resolve=result.get)
         return render(request, "dns.html", {"inv": inv, "cmp": cmp, "res": result,
