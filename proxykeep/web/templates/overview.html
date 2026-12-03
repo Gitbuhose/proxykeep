@@ -1,59 +1,80 @@
 {% extends "base.html" %}
+{% from "_macros.html" import source_errors, days, cat_badge with context %}
 {% block title %}{{ t('overview.title') }}{% endblock %}
 {% block content %}
-<h1 class="h3 mb-2">{{ t('overview.title') }}</h1>
-<p class="text-body-secondary mb-4">{{ t('overview.intro') }}</p>
+<h1 class="h3 mb-3">{{ t('overview.title') }}</h1>
+{{ source_errors(inv) }}
 
-<div class="row g-4">
-  <div class="col-lg-5">
-    <div class="card h-100">
-      <div class="card-header fw-semibold">{{ t('overview.config') }}</div>
+<div class="row g-3 mb-4">
+  <div class="col-lg-4">
+    <a href="/certificates" class="card h-100 text-decoration-none text-body pk-tile">
       <div class="card-body">
-        <h2 class="h6">{{ t('overview.npm') }}</h2>
-        <dl class="row small mb-3">
-          <dt class="col-4">{{ t('overview.url') }}</dt><dd class="col-8 font-monospace text-break">{{ s.npm_url or t('overview.not_set') }}</dd>
-          <dt class="col-4">{{ t('overview.user') }}</dt><dd class="col-8 text-break">{{ s.npm_user or t('overview.not_set') }}</dd>
-        </dl>
-        <h2 class="h6">{{ t('overview.dns') }}</h2>
-        <dl class="row small mb-3">
-          <dt class="col-4">{{ t('overview.provider') }}</dt><dd class="col-8">{{ s.dns_provider }}</dd>
-          {% if s.dns_provider == 'adguard' %}
-          <dt class="col-4">{{ t('overview.url') }}</dt><dd class="col-8 font-monospace text-break">{{ s.adguard_url or t('overview.not_set') }}</dd>
-          <dt class="col-4">{{ t('overview.user') }}</dt><dd class="col-8 text-break">{{ s.adguard_user or t('overview.not_set') }}</dd>
-          {% endif %}
-          <dt class="col-4">{{ t('overview.domains') }}</dt><dd class="col-8 text-break">{{ s.domains | join(', ') if s.domains else t('overview.none') }}</dd>
-          <dt class="col-4">{{ t('overview.rewrite_target') }}</dt><dd class="col-8 text-break">{{ s.rewrite_target or t('overview.not_set') }}</dd>
-        </dl>
-        <h2 class="h6">{{ t('overview.database') }}</h2>
-        <p class="small mb-0">{{ s.db_backend }} · {{ t('overview.schema', have=s.schema, want=s.schema_latest) }}</p>
-      </div>
-    </div>
-  </div>
-  <div class="col-lg-7">
-    <div class="card h-100">
-      <div class="card-header fw-semibold">{{ t('overview.check') }}</div>
-      <div class="card-body">
-        <form method="post" action="/check" class="mb-3">
-          <input type="hidden" name="csrf_token" value="{{ csrf_for('/check') }}">
-          <button class="btn btn-primary" type="submit">{{ t('overview.check_run') }}</button>
-          <span class="form-text ms-2">{{ t('overview.check_hint') }}</span>
-        </form>
-        {% if checks %}
-        <table class="table table-sm align-middle mb-0">
-          <tbody>
-          {% for c in checks %}
-            <tr>
-              <td class="text-nowrap">{{ t('area.' ~ c.area) }}</td>
-              <td class="text-nowrap">{{ t('check.' ~ c.name) }}</td>
-              <td><span class="badge pk-state-{{ c.state }}">{{ t('state.' ~ c.state) }}</span></td>
-              <td class="small text-break">{{ t(c.detail, **c.params) }}</td>
-            </tr>
-          {% endfor %}
-          </tbody>
-        </table>
+        <div class="text-body-secondary small mb-1">{{ t('overview.cert') }}</div>
+        {% set main = inv.main_cert %}
+        {% if main and main.not_after %}
+        <div class="fs-4 fw-semibold">{{ days(main) }}</div>
+        <div class="mt-2">{{ t('overview.valid_until', date=fmt_date(main.not_after)) }}{% if main.from_npm %} ({{ t('cert.from_npm') }}){% endif %}</div>
+        <div class="small text-body-secondary text-break">{{ main.npm.name }}{% if main.info %} · {{ main.info.issuer }}{% endif %}</div>
+        <div class="small text-body-secondary">{{ t('overview.cert_hosts', used=main.hosts, total=inv.hosts | length) }}</div>
+        {% elif main %}
+        <div class="text-body-secondary">{{ t('overview.cert_unreadable', name=main.npm.name) }}</div>
+        {% elif inv.npm_ok %}
+        <div class="text-body-secondary">{{ t('overview.no_cert') }}</div>
+        {% else %}
+        <div class="text-body-secondary">{{ t('overview.npm_missing') }}</div>
         {% endif %}
       </div>
-    </div>
+    </a>
   </div>
+  <div class="col-lg-4">
+    <a href="/hosts" class="card h-100 text-decoration-none text-body pk-tile">
+      <div class="card-body">
+        <div class="text-body-secondary small mb-1">{{ t('overview.hosts') }}</div>
+        {% if inv.npm_ok %}
+        {% set active = inv.hosts | selectattr('host.enabled') | list | length %}
+        <div class="fs-4 fw-semibold">{{ inv.hosts | length }}</div>
+        <div class="mt-2">{{ t('overview.hosts_state', active=active, off=(inv.hosts | length) - active) }}</div>
+        <div class="small text-body-secondary">{{ t('overview.certs_in_npm', count=inv.certs | length) }}</div>
+        {% else %}
+        <div class="text-body-secondary">{{ t('overview.npm_missing') }}</div>
+        {% endif %}
+      </div>
+    </a>
+  </div>
+  <div class="col-lg-4">
+    <a href="/dns" class="card h-100 text-decoration-none text-body pk-tile">
+      <div class="card-body">
+        <div class="text-body-secondary small mb-1">{{ t('overview.dns') }}</div>
+        {% if cmp %}
+        <div class="fs-4 fw-semibold">{{ inv.rewrites | length }} <span class="fs-6 fw-normal text-body-secondary">{{ t('overview.rewrites') }}</span></div>
+        <div class="mt-2 d-flex flex-wrap gap-1">
+          {% for cat, n in cmp.counts.items() %}<span>{{ cat_badge(cat) }} {{ n }}</span>{% endfor %}
+        </div>
+        {% elif dns_provider == 'none' %}
+        <div class="text-body-secondary">{{ t('overview.dns_off') }}</div>
+        {% else %}
+        <div class="text-body-secondary">{{ t('overview.dns_needs_both') }}</div>
+        {% endif %}
+      </div>
+    </a>
+  </div>
+</div>
+
+<div class="card">
+  <div class="card-header fw-semibold">{{ t('overview.findings') }}</div>
+  {% if findings %}
+  <ul class="list-group list-group-flush">
+    {% for f in findings %}
+    <li class="list-group-item d-flex align-items-center gap-2">
+      <span class="badge rounded-pill pk-lvl-{{ f.level }}">{{ t('level.' ~ f.level) }}</span>
+      <a href="{{ f.link }}" class="text-body">{{ t('finding.' ~ f.key, **tr_params(f.params)) }}</a>
+    </li>
+    {% endfor %}
+  </ul>
+  {% elif inv.npm_ok %}
+  <div class="card-body text-body-secondary">{{ t('overview.nothing') }}</div>
+  {% else %}
+  <div class="card-body text-body-secondary">{{ t('overview.npm_missing') }}</div>
+  {% endif %}
 </div>
 {% endblock %}

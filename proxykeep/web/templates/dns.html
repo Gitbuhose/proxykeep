@@ -1,0 +1,84 @@
+{% extends "base.html" %}
+{% from "_macros.html" import source_errors, cat_badge, chain_text with context %}
+{% block title %}{{ t('dns.title') }}{% endblock %}
+{% block content %}
+<h1 class="h3 mb-2">{{ t('dns.title') }}</h1>
+<p class="text-body-secondary small mb-3">{{ t('dns.intro') }}</p>
+{{ source_errors(inv) }}
+{% if dns_provider == 'none' %}
+<p class="text-body-secondary">{{ t('overview.dns_off') }}</p>
+{% elif not inv.dns_configured or not inv.npm_configured %}
+<p class="text-body-secondary">{{ t('page.dns_not_configured') }}</p>
+{% elif cmp %}
+{% if inv.rewrites_enabled is false %}<div class="alert alert-danger py-2">{{ t('finding.rewrites_off') }}</div>{% endif %}
+<p class="small mb-3">
+  {% if cmp.npm_ip %}{{ t('dns.npm_ip', target=target, ip=cmp.npm_ip) }}{% elif target %}{{ t('dns.npm_ip_unknown', target=target) }}{% else %}{{ t('dns.no_target') }}{% endif %}
+  · {% if res.unchecked %}{{ t('dns.unchecked', count=res.unchecked) }} · {% endif %}{% if res.oldest %}{{ t('dns.resolved_at', time=fmt_time(res.oldest)) }} · {% endif %}
+  <a href="/dns?fresh=1">{{ t('dns.resolve_again') }}</a>
+</p>
+<div data-pk-filter-group data-pk-hash="cat">
+  <div class="d-flex flex-wrap gap-2 align-items-center mb-3">
+    <input type="search" class="form-control form-control-sm pk-search" data-pk-search placeholder="{{ t('filter.search') }}" aria-label="{{ t('filter.search') }}">
+    <div class="btn-group btn-group-sm flex-wrap" role="group">
+      <button type="button" class="btn btn-outline-secondary active" data-pk-filter="all">{{ t('filter.all') }}</button>
+      {% for cat, n in cmp.counts.items() %}
+      <button type="button" class="btn btn-outline-secondary" data-pk-filter="{{ cat }}">{{ t('cat.' ~ cat) }} {{ n }}</button>
+      {% endfor %}
+      {% if cmp.differs %}<button type="button" class="btn btn-outline-secondary" data-pk-filter="differs">{{ t('dns.differs') }} {{ cmp.differs }}</button>{% endif %}
+    </div>
+    <span class="small text-body-secondary" data-pk-count></span>
+  </div>
+
+  <h2 class="h5">{{ t('dns.domains') }}</h2>
+  <div class="table-responsive">
+  <table class="table table-sm align-middle">
+    <thead><tr><th>{{ t('dns.domain') }}</th><th>{{ t('dns.host') }}</th><th>{{ t('dns.finding') }}</th><th>{{ t('dns.chain') }}</th><th>{{ t('dns.container') }}</th></tr></thead>
+    <tbody>
+    {% for r in cmp.domains %}
+      <tr data-pk-tags="{{ r.category }}{% if r.differs %} differs{% endif %}"{% if not r.host_enabled %} class="text-body-secondary"{% endif %}>
+        <td class="text-break">{{ r.domain }}</td>
+        <td class="small">#{{ r.host_id }}{% if not r.host_enabled %} · {{ t('hosts.off') }}{% endif %}</td>
+        <td>{{ cat_badge(r.category) }}{% if r.wildcard %} <span class="badge pk-lvl-info">{{ t('cat.wildcard') }}</span>{% endif %}</td>
+        <td>{% if r.chain.hops %}{{ chain_text(r.domain, r.chain) }}{% else %}<span class="text-body-secondary">–</span>{% endif %}</td>
+        <td class="font-monospace small">
+          {% if r.resolved is none %}<span class="text-body-secondary">{{ t('dns.not_checked') }}</span>
+          {% elif not r.resolved %}<span class="text-body-secondary">{{ t('dns.no_answer') }}</span>
+          {% else %}{{ r.resolved | join(', ') }}{% endif %}
+          {% if r.differs %} <span class="badge pk-lvl-warn" title="{{ t('dns.differs_help') }}">{{ t('dns.differs') }}</span>{% endif %}
+        </td>
+      </tr>
+    {% else %}
+      <tr><td colspan="5" class="text-body-secondary">{{ t('hosts.none') }}</td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  </div>
+
+  <h2 class="h5 mt-4">{{ t('dns.without_host') }}</h2>
+  <div class="table-responsive">
+  <table class="table table-sm align-middle">
+    <thead><tr><th>{{ t('dns.domain') }}</th><th>{{ t('dns.answer') }}</th><th>{{ t('dns.finding') }}</th><th>{{ t('dns.chain') }}</th></tr></thead>
+    <tbody>
+    {% for r in cmp.rewrites %}
+      <tr data-pk-tags="{{ r.category }}"{% if not r.enabled %} class="text-body-secondary"{% endif %}>
+        <td class="text-break">{{ r.domain }}</td>
+        <td class="font-monospace small text-break">{{ r.answer }}</td>
+        <td>{{ cat_badge(r.category) }}</td>
+        <td>{% if r.chain.hops %}{{ chain_text(r.domain, r.chain) }}{% endif %}</td>
+      </tr>
+    {% else %}
+      <tr><td colspan="4" class="text-body-secondary">{{ t('dns.none_without_host') }}</td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  </div>
+</div>
+
+<details class="mt-3 small">
+  <summary>{{ t('dns.legend') }}</summary>
+  <dl class="row mt-2">
+    {% for cat in levels %}<dt class="col-sm-3">{{ cat_badge(cat) }}</dt><dd class="col-sm-9">{{ t('cat.' ~ cat ~ '.help') }}</dd>{% endfor %}
+  </dl>
+</details>
+{% endif %}
+{% endblock %}

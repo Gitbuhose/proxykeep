@@ -117,22 +117,23 @@ def test_unknown_user_looks_like_wrong_password(settings_factory):
 def test_post_without_or_with_foreign_origin_is_refused(settings_factory):
     c = make_client(settings_factory())
     setup_account(c)
-    page = c.get("/")
-    tok = token(page.text, "/check")
+    page = c.get("/connection")
+    tok = token(page.text, "/connection")
     del c.headers["Origin"]
-    assert c.post("/check", data={"csrf_token": tok}).status_code == 403
-    assert c.post("/check", data={"csrf_token": tok}, headers={"Origin": "http://evil.example.org"}).status_code == 403
-    assert c.post("/check", data={"csrf_token": tok}, headers={"Referer": f"{ORIGIN}/"}).status_code == 200
-    assert c.post("/check", data={"csrf_token": tok}, headers={"Origin": ORIGIN}).status_code == 200
+    assert c.post("/connection", data={"csrf_token": tok}).status_code == 403
+    evil = {"Origin": "http://evil.example.org"}
+    assert c.post("/connection", data={"csrf_token": tok}, headers=evil).status_code == 403
+    assert c.post("/connection", data={"csrf_token": tok}, headers={"Referer": f"{ORIGIN}/"}).status_code == 200
+    assert c.post("/connection", data={"csrf_token": tok}, headers={"Origin": ORIGIN}).status_code == 200
 
 
 def test_csrf_token_is_per_form(settings_factory):
     c = make_client(settings_factory())
     setup_account(c)
-    page = c.get("/")
-    assert c.post("/check", data={"csrf_token": token(page.text, "/logout")}).status_code == 403
-    assert c.post("/check", data={}).status_code == 403
-    assert c.post("/check", data={"csrf_token": token(page.text, "/check")}).status_code == 200
+    page = c.get("/connection")
+    assert c.post("/connection", data={"csrf_token": token(page.text, "/logout")}).status_code == 403
+    assert c.post("/connection", data={}).status_code == 403
+    assert c.post("/connection", data={"csrf_token": token(page.text, "/connection")}).status_code == 200
 
 
 def test_login_form_needs_its_cookie(settings_factory):
@@ -213,9 +214,9 @@ def _signed_in(settings_factory, **kw):
 
 def test_connection_test_all_fine(settings_factory):
     c, npm, _ = _signed_in(settings_factory)
-    page = c.get("/")
+    page = c.get("/connection")
     assert "npm.example.org:81" in page.text
-    r = c.post("/check", data={"csrf_token": token(page.text, "/check")})
+    r = c.post("/connection", data={"csrf_token": token(page.text, "/connection")})
     assert r.status_code == 200
     assert r.text.count("pk-state-ok") == 7, r.text
     assert "2.17.1" in r.text and "npm.example.org → 192.0.2.10" in r.text
@@ -225,8 +226,8 @@ def test_connection_test_all_fine(settings_factory):
 def test_connection_test_wrong_password_shows_no_body(settings_factory, caplog):
     caplog.set_level(logging.DEBUG)
     c, npm, _ = _signed_in(settings_factory, NPM_PASSWORD="wrong-password-xyz")
-    page = c.get("/")
-    r = c.post("/check", data={"csrf_token": token(page.text, "/check")})
+    page = c.get("/connection")
+    r = c.post("/connection", data={"csrf_token": token(page.text, "/connection")})
     assert "pk-state-fail" in r.text and "HTTP 401" in r.text
     assert SECRET_IN_BODY not in r.text and SECRET_IN_BODY not in caplog.text
     assert "wrong-password-xyz" not in caplog.text
@@ -235,6 +236,6 @@ def test_connection_test_wrong_password_shows_no_body(settings_factory, caplog):
 def test_connection_test_not_configured(settings_factory):
     c = make_client(settings_factory())
     setup_account(c)
-    page = c.get("/")
-    r = c.post("/check", data={"csrf_token": token(page.text, "/check")})
+    page = c.get("/connection")
+    r = c.post("/connection", data={"csrf_token": token(page.text, "/connection")})
     assert r.text.count("pk-state-unknown") == 2

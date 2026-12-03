@@ -34,6 +34,19 @@ def _drop_all(engine) -> None:
             conn.execute(text(f"DROP TABLE IF EXISTS {t}"))
 
 
+@pytest.fixture
+def testnet_is_public(monkeypatch):
+    """The repository may only use documentation addresses; 203.0.113.0/24 (TEST-NET-3)
+    stands in for a public address in the DNS comparison."""
+    import ipaddress
+
+    from proxykeep import dnscheck
+
+    real = dnscheck.is_public
+    net = ipaddress.ip_network("203.0.113.0/24")
+    monkeypatch.setattr(dnscheck, "is_public", lambda ip: ipaddress.ip_address(ip) in net or real(ip))
+
+
 @pytest.fixture(params=["sqlite", "mysql"])
 def db(request, tmp_path):
     """(DATABASE_URL, DATABASE_PASSWORD) of an empty database."""

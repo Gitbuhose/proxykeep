@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""The web application: first-start setup, sign-in, overview with connection test.
+"""The web application: first-start setup, sign-in, the read-only pages (overview, proxy
+hosts, certificates, DNS comparison) and the connection test.
 
 create_app() does the start-up work right away (database check or migration, admin from
 the environment, application secret), so a broken configuration stops the container
@@ -13,8 +14,10 @@ import secrets
 import time
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from importlib import resources
 from urllib.parse import urlsplit
+from zoneinfo import ZoneInfo
 
 import httpx
 from fastapi import FastAPI, Form, Request
@@ -24,13 +27,14 @@ from fastapi.templating import Jinja2Templates
 from sqlalchemy import Engine
 from sqlalchemy.exc import IntegrityError
 
-from proxykeep import __version__
+from proxykeep import __version__, certs, dnscheck, inventory
 from proxykeep.config import USER_RE, Settings
 from proxykeep.db import migrate
 from proxykeep.db.engine import make_engine
 from proxykeep.providers import Check
 from proxykeep.providers import npm as npm_provider
 from proxykeep.providers.dns import adguard as adguard_provider
+from proxykeep.resolver import Resolver
 from proxykeep.web import auth
 from proxykeep.web.i18n import LANGS, Translator, pick_lang
 from proxykeep.web.security import SecurityHeaders, same_origin
@@ -52,6 +56,8 @@ class State:
     throttle: auth.Throttle
     translator: Translator
     setup_code: str | None
+    tokens: npm_provider.TokenCache
+    resolver: Resolver
     npm_transport: httpx.BaseTransport | None = None
     dns_transport: httpx.BaseTransport | None = None
 
@@ -83,7 +89,7 @@ def _startup(settings: Settings, engine: Engine | None) -> tuple[Engine, str | N
 
 def create_app(settings: Settings, engine: Engine | None = None, *,
                npm_transport: httpx.BaseTransport | None = None,
-               dns_transport: httpx.BaseTransport | None = None) -> FastAPI:
+               dns_transport: httpx.BaseTransport | None = None, resolver: Resolver | None = None) -> FastAPI:
     engine, code = _startup(settings, engine)
     secret = auth.load_app_secret(settings.app_secret, settings.data_dir)
     state = State(
@@ -92,7 +98,9 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
                                   settings.session_max_days * 86400),
         csrf=auth.CsrfTokens(auth.derive_key(secret, "csrf")),
         throttle=auth.Throttle(), translator=Translator(), setup_code=code,
+        tokens=npm_provider.TokenCache(), resolver=resolver or Resolver(),
         npm_transport=npm_transport, dns_transport=dns_transport)
+    zone = ZoneInfo(settings.tz)
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -154,9 +162,28 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
                 return state.csrf.make(f"p:{pre[0]}", form)
             return ""
 
+        def fmt_date(value: datetime | None) -> str:
+            if value is None:
+                return ""
+            return value.astimezone(zone).strftime("%d.%m.%Y" if lang == "de" else "%Y-%m-%d")
+
+        def fmt_time(epoch: float | None) -> str:
+            if epoch is None:
+                return ""
+            return datetime.fromtimestamp(epoch, UTC).astimezone(zone).strftime("%H:%M:%S")
+
+        def err_text(exc) -> str:
+            return t("area." + ("npm" if exc.system == "npm" else "dns")) + ": " + t(f"err.{exc.kind}",
+                                                                                     status=exc.status or "")
+
+        def tr_params(params: dict) -> dict:
+            return {k: fmt_date(v) if isinstance(v, datetime) else v for k, v in params.items()}
+
         base = {"t": t, "lang": lang, "langs": LANGS, "csrf_for": csrf_for, "version": __version__,
                 "user": sess[1].name if sess else None, "path": request.url.path,
-                "min_password": auth.MIN_PASSWORD}
+                "min_password": auth.MIN_PASSWORD, "fmt_date": fmt_date, "fmt_time": fmt_time,
+                "err_text": err_text, "tr_params": tr_params, "light": certs.light,
+                "levels": dnscheck.CATEGORIES, "now": datetime.now(UTC)}
         response = templates.TemplateResponse(request, name, {**base, **ctx}, status_code=status)
         if pre is not None and pre[1]:
             set_cookie(request, response, PRE_COOKIE, pre[0], 3600)
@@ -203,19 +230,77 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
     def healthz() -> PlainTextResponse:
         return PlainTextResponse("ok")
 
+    def load(with_dns: bool = True) -> inventory.Inventory:
+        return inventory.load(settings, tokens=state.tokens, npm_transport=state.npm_transport,
+                              dns_transport=state.dns_transport, with_dns=with_dns)
+
+    def cached_comparison(inv: inventory.Inventory) -> dnscheck.Comparison | None:
+        """Comparison from the rewrite chains plus whatever the DNS page already resolved
+        (cache only: these pages never wait for DNS)."""
+        if not (inv.npm_ok and inv.dns_ok):
+            return None
+        return dnscheck.compare(inv.proxy_hosts, inv.rewrites, settings.rewrite_target,
+                                resolve=state.resolver.peek)
+
     @app.get("/", response_class=HTMLResponse)
     def overview(request: Request):
         sess = current(request)
         if sess is None:
             return redirect("/login" if has_account() else "/setup")
-        return render(request, "overview.html", {"s": summary(), "checks": None}, sess=sess)
+        inv = load()
+        cmp = cached_comparison(inv)
+        return render(request, "overview.html", {"inv": inv, "cmp": cmp, "findings": inventory.findings(inv, cmp),
+                                                 "dns_provider": settings.dns_provider}, sess=sess)
 
-    @app.post("/check", response_class=HTMLResponse)
+    @app.get("/hosts", response_class=HTMLResponse)
+    def hosts_page(request: Request):
+        sess = current(request)
+        if sess is None:
+            return redirect("/login")
+        inv = load()
+        cmp = cached_comparison(inv)
+        return render(request, "hosts.html", {"inv": inv, "dns": cmp.by_domain() if cmp else {}}, sess=sess)
+
+    @app.get("/certificates", response_class=HTMLResponse)
+    def certificates_page(request: Request):
+        sess = current(request)
+        if sess is None:
+            return redirect("/login")
+        return render(request, "certificates.html", {"inv": load(with_dns=False)}, sess=sess)
+
+    @app.get("/dns", response_class=HTMLResponse)
+    def dns_page(request: Request, fresh: str = ""):
+        sess = current(request)
+        if sess is None:
+            return redirect("/login")
+        if fresh == "1":
+            state.resolver.clear()
+            return redirect("/dns")          # a reload of the page must not clear it again
+        inv = load()
+        cmp = result = None
+        if inv.npm_ok and inv.dns_ok:
+            names = [settings.rewrite_target] if settings.rewrite_target else []     # NPM's address first
+            names += [d for h in inv.proxy_hosts for d in h.domains]
+            result = state.resolver.resolve(names)
+            cmp = dnscheck.compare(inv.proxy_hosts, inv.rewrites, settings.rewrite_target, resolve=result.get)
+        return render(request, "dns.html", {"inv": inv, "cmp": cmp, "res": result,
+                                            "target": settings.rewrite_target,
+                                            "dns_provider": settings.dns_provider}, sess=sess)
+
+    @app.get("/connection", response_class=HTMLResponse)
+    def connection(request: Request):
+        sess = current(request)
+        if sess is None:
+            return redirect("/login")
+        return render(request, "connection.html", {"s": summary(), "checks": None}, sess=sess)
+
+    @app.post("/connection", response_class=HTMLResponse)
     def run_check(request: Request, csrf_token: str = Form("")):
         sess = current(request)
         if sess is None:
             return redirect("/login")
-        if not same_origin(request) or not state.csrf.check(auth.session_binding(sess[0]), "/check", csrf_token):
+        if not same_origin(request) or not state.csrf.check(auth.session_binding(sess[0]), "/connection",
+                                                            csrf_token):
             return forbidden(request)
         checks: list[Check] = []
         if settings.npm_configured:
@@ -231,7 +316,7 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
                                              transport=state.dns_transport)
         else:
             checks.append(Check("dns", "config", "unknown", "detail.not_configured"))
-        return render(request, "overview.html", {"s": summary(), "checks": checks}, sess=sess)
+        return render(request, "connection.html", {"s": summary(), "checks": checks}, sess=sess)
 
     @app.get("/setup", response_class=HTMLResponse)
     def setup_form(request: Request):

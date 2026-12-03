@@ -18,6 +18,7 @@ import httpx
 from proxykeep import __version__
 
 USER_AGENT = f"ProxyKeep/{__version__}"
+READ_TIMEOUT = httpx.Timeout(4.0, connect=2.0)     # pages: a missing system must not hang the page
 
 # Error kinds, also used as translation keys (err.<kind>)
 UNREACHABLE, TIMEOUT, TLS, AUTH, FORBIDDEN, NOT_FOUND, HTTP, PROTOCOL, TWO_FACTOR, REDIRECT = (

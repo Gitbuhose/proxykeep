@@ -144,6 +144,8 @@ def test_resolve_chain():
           Rewrite("v6.example.org", "2001:db8::1")]
     assert resolve_chain("A.example.org", rw) == ["a.example.org", "npm.example.org", "192.0.2.10"]
     assert resolve_chain("loop1.example.org", rw) is None
-    assert resolve_chain("off.example.org", rw) is None
-    assert resolve_chain("x.example.org", rw) is None
+    # like AdGuard: a disabled exact entry does not count, the wildcard answers instead
+    assert resolve_chain("off.example.org", rw) == ["off.example.org", "192.0.2.3"]
+    assert resolve_chain("x.example.org", rw) == ["x.example.org", "192.0.2.3"]
+    assert resolve_chain("example.org", rw) is None              # a wildcard never covers the domain itself
     assert resolve_chain("v6.example.org", rw) == ["v6.example.org", "2001:db8::1"]

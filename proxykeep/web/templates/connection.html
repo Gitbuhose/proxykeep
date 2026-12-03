@@ -1,0 +1,59 @@
+{% extends "base.html" %}
+{% block title %}{{ t('connection.title') }}{% endblock %}
+{% block content %}
+<h1 class="h3 mb-2">{{ t('connection.title') }}</h1>
+<p class="text-body-secondary mb-4">{{ t('connection.intro') }}</p>
+
+<div class="row g-4">
+  <div class="col-lg-5">
+    <div class="card h-100">
+      <div class="card-header fw-semibold">{{ t('connection.config') }}</div>
+      <div class="card-body">
+        <h2 class="h6">{{ t('connection.npm') }}</h2>
+        <dl class="row small mb-3">
+          <dt class="col-4">{{ t('connection.url') }}</dt><dd class="col-8 font-monospace text-break">{{ s.npm_url or t('connection.not_set') }}</dd>
+          <dt class="col-4">{{ t('connection.user') }}</dt><dd class="col-8 text-break">{{ s.npm_user or t('connection.not_set') }}</dd>
+        </dl>
+        <h2 class="h6">{{ t('connection.dns') }}</h2>
+        <dl class="row small mb-3">
+          <dt class="col-4">{{ t('connection.provider') }}</dt><dd class="col-8">{{ s.dns_provider }}</dd>
+          {% if s.dns_provider == 'adguard' %}
+          <dt class="col-4">{{ t('connection.url') }}</dt><dd class="col-8 font-monospace text-break">{{ s.adguard_url or t('connection.not_set') }}</dd>
+          <dt class="col-4">{{ t('connection.user') }}</dt><dd class="col-8 text-break">{{ s.adguard_user or t('connection.not_set') }}</dd>
+          {% endif %}
+          <dt class="col-4">{{ t('connection.domains') }}</dt><dd class="col-8 text-break">{{ s.domains | join(', ') if s.domains else t('connection.none') }}</dd>
+          <dt class="col-4">{{ t('connection.rewrite_target') }}</dt><dd class="col-8 text-break">{{ s.rewrite_target or t('connection.not_set') }}</dd>
+        </dl>
+        <h2 class="h6">{{ t('connection.database') }}</h2>
+        <p class="small mb-0">{{ s.db_backend }} · {{ t('connection.schema', have=s.schema, want=s.schema_latest) }}</p>
+      </div>
+    </div>
+  </div>
+  <div class="col-lg-7">
+    <div class="card h-100">
+      <div class="card-header fw-semibold">{{ t('connection.check') }}</div>
+      <div class="card-body">
+        <form method="post" action="/connection" class="mb-3">
+          <input type="hidden" name="csrf_token" value="{{ csrf_for('/connection') }}">
+          <button class="btn btn-primary" type="submit">{{ t('connection.check_run') }}</button>
+          <span class="form-text ms-2">{{ t('connection.check_hint') }}</span>
+        </form>
+        {% if checks %}
+        <table class="table table-sm align-middle mb-0">
+          <tbody>
+          {% for c in checks %}
+            <tr>
+              <td class="text-nowrap">{{ t('area.' ~ c.area) }}</td>
+              <td class="text-nowrap">{{ t('check.' ~ c.name) }}</td>
+              <td><span class="badge pk-state-{{ c.state }}">{{ t('state.' ~ c.state) }}</span></td>
+              <td class="small text-break">{{ t(c.detail, **c.params) }}</td>
+            </tr>
+          {% endfor %}
+          </tbody>
+        </table>
+        {% endif %}
+      </div>
+    </div>
+  </div>
+</div>
+{% endblock %}

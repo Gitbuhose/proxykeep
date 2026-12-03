@@ -2,7 +2,7 @@
 """DNS providers as building blocks. AdGuard Home comes first; Pi-hole and Technitium can
 follow without touching the core.
 
-Stage 0 only reads. Writing (add, delete, update) arrives with stage 3."""
+Stages 0 and 1 only read. Writing (add, delete, update) arrives with stage 3."""
 
 from __future__ import annotations
 
@@ -40,21 +40,12 @@ def is_ip(text: str) -> bool:
 
 def resolve_chain(start: str, rewrites: list[Rewrite], max_hops: int = 8) -> list[str] | None:
     """Follow rewrites from a host name until an IP address: [start, ..., ip], or None
-    if the chain ends without an address, loops, or is too long. Disabled rewrites and
-    wildcards are ignored; names compare case-insensitively."""
-    table: dict[str, str] = {}
-    for rw in rewrites:
-        d = rw.domain.lower().rstrip(".")
-        if rw.enabled and not d.startswith("*") and d not in table:
-            table[d] = rw.answer.lower().rstrip(".")
-    chain = [start.lower().rstrip(".")]
-    while len(chain) <= max_hops:
-        nxt = table.get(chain[-1])
-        if nxt is None:
-            return None
-        if nxt in chain:
-            return None
-        chain.append(nxt)
-        if is_ip(nxt):
-            return chain
-    return None
+    if the chain ends without an address, hands over to the upstream server, loops, or is
+    too long. Same rules as the DNS comparison (proxykeep.dnscheck.follow): disabled
+    rewrites are ignored, an exact entry wins over a wildcard."""
+    from proxykeep.dnscheck import follow
+
+    chain = follow(start, rewrites)
+    if chain.end != "ip" or len(chain.hops) > max_hops:
+        return None
+    return [start.lower().rstrip("."), *chain.hops]
