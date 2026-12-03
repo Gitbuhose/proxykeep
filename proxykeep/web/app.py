@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """The web application: first-start setup, sign-in, the read-only pages (overview, proxy
-hosts, certificates, DNS comparison) and the connection test.
+hosts, certificates, DNS comparison), the connection test and the certificate switch
+with its history (stage 2).
 
 create_app() does the start-up work right away (database check or migration, admin from
 the environment, application secret), so a broken configuration stops the container
@@ -11,7 +12,9 @@ from __future__ import annotations
 
 import logging
 import secrets
+import threading
 import time
+from collections.abc import Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -27,11 +30,11 @@ from fastapi.templating import Jinja2Templates
 from sqlalchemy import Engine
 from sqlalchemy.exc import IntegrityError
 
-from proxykeep import __version__, certs, dnscheck, inventory
+from proxykeep import __version__, certcheck, certs, dnscheck, inventory, runs, switch, tlsprobe
 from proxykeep.config import USER_RE, Settings
 from proxykeep.db import migrate
 from proxykeep.db.engine import make_engine
-from proxykeep.providers import Check
+from proxykeep.providers import WRITE_TIMEOUT, Check
 from proxykeep.providers import npm as npm_provider
 from proxykeep.providers.dns import adguard as adguard_provider
 from proxykeep.resolver import Resolver
@@ -58,8 +61,18 @@ class State:
     setup_code: str | None
     tokens: npm_provider.TokenCache
     resolver: Resolver
+    trust: certcheck.TrustStore
+    spawn: Callable[[Callable[[], object]], None]
+    probe: Callable[[str, int, str], str] | None
+    sleep: Callable[[float], None]
     npm_transport: httpx.BaseTransport | None = None
     dns_transport: httpx.BaseTransport | None = None
+
+
+def _spawn_thread(work: Callable[[], object]) -> None:
+    """Runs go on in the background: the browser gets the run page at once and the run
+    does not depend on the request (a proxy or browser timeout cannot cut it off)."""
+    threading.Thread(target=work, name="proxykeep-run", daemon=True).start()
 
 
 def _startup(settings: Settings, engine: Engine | None) -> tuple[Engine, str | None]:
@@ -89,9 +102,15 @@ def _startup(settings: Settings, engine: Engine | None) -> tuple[Engine, str | N
 
 def create_app(settings: Settings, engine: Engine | None = None, *,
                npm_transport: httpx.BaseTransport | None = None,
-               dns_transport: httpx.BaseTransport | None = None, resolver: Resolver | None = None) -> FastAPI:
+               dns_transport: httpx.BaseTransport | None = None, resolver: Resolver | None = None,
+               trust: certcheck.TrustStore | None = None, spawn: Callable | None = None,
+               probe: Callable[[str, int, str], str] | None = None,
+               sleep: Callable[[float], None] | None = None) -> FastAPI:
     engine, code = _startup(settings, engine)
     secret = auth.load_app_secret(settings.app_secret, settings.data_dir)
+    if trust is None:
+        trust = certcheck.load_trust(settings.extra_ca_file)
+        log.info("chain check trusts %d system CAs and %d from EXTRA_CA_FILE", trust.system, trust.extra)
     state = State(
         settings=settings, engine=engine,
         signer=auth.SessionSigner(auth.derive_key(secret, "session"), settings.session_idle_hours * 3600,
@@ -99,6 +118,7 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
         csrf=auth.CsrfTokens(auth.derive_key(secret, "csrf")),
         throttle=auth.Throttle(), translator=Translator(), setup_code=code,
         tokens=npm_provider.TokenCache(), resolver=resolver or Resolver(),
+        trust=trust, spawn=spawn or _spawn_thread, probe=probe or tlsprobe.served_sha256, sleep=sleep or time.sleep,
         npm_transport=npm_transport, dns_transport=dns_transport)
     zone = ZoneInfo(settings.tz)
 
@@ -179,7 +199,15 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
         def tr_params(params: dict) -> dict:
             return {k: fmt_date(v) if isinstance(v, datetime) else v for k, v in params.items()}
 
-        base = {"t": t, "lang": lang, "langs": LANGS, "csrf_for": csrf_for, "version": __version__,
+        def fmt_dt(value: datetime | None) -> str:
+            """A database time (naive UTC) or an aware one, as date and time in TZ."""
+            if value is None:
+                return ""
+            if value.tzinfo is None:
+                value = value.replace(tzinfo=UTC)
+            return value.astimezone(zone).strftime("%d.%m.%Y %H:%M:%S" if lang == "de" else "%Y-%m-%d %H:%M:%S")
+
+        base = {"t": t, "lang": lang, "fmt_dt": fmt_dt, "langs": LANGS, "csrf_for": csrf_for, "version": __version__,
                 "user": sess[1].name if sess else None, "path": request.url.path,
                 "min_password": auth.MIN_PASSWORD, "fmt_date": fmt_date, "fmt_time": fmt_time,
                 "err_text": err_text, "tr_params": tr_params, "light": certs.light,
@@ -222,6 +250,7 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
             "adguard_user": settings.adguard_user, "adguard_configured": settings.adguard_configured,
             "domains": settings.domains, "rewrite_target": settings.rewrite_target,
             "db_backend": "MySQL" if backend == "mysql" else "SQLite", "schema": have, "schema_latest": want,
+            "probe": settings.probe_target, "trust_system": state.trust.system, "trust_extra": state.trust.extra,
         }
 
     # --- routes ----------------------------------------------------------------------------
@@ -249,7 +278,8 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
             return redirect("/login" if has_account() else "/setup")
         inv = load()
         cmp = cached_comparison(inv)
-        return render(request, "overview.html", {"inv": inv, "cmp": cmp, "findings": inventory.findings(inv, cmp),
+        found = run_findings() + inventory.findings(inv, cmp)
+        return render(request, "overview.html", {"inv": inv, "cmp": cmp, "findings": found,
                                                  "dns_provider": settings.dns_provider}, sess=sess)
 
     @app.get("/hosts", response_class=HTMLResponse)
@@ -317,6 +347,208 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
         else:
             checks.append(Check("dns", "config", "unknown", "detail.not_configured"))
         return render(request, "connection.html", {"s": summary(), "checks": checks}, sess=sess)
+
+    # --- certificate switch (stage 2) ------------------------------------------------------
+
+    def run_findings() -> list[inventory.Finding]:
+        with engine.connect() as conn:
+            last = runs.latest(conn)
+            busy = runs.lock_busy(conn)
+        if last is None:
+            return []
+        link = f"/runs/{last.id}"
+        if last.status == runs.ERROR:
+            return [inventory.Finding("danger", "run_error", {"id": last.id}, link)]
+        if last.status == runs.RUNNING:
+            if busy is None:
+                return [inventory.Finding("warn", "run_unfinished", {"id": last.id}, link)]
+            return [inventory.Finding("info", "run_running", {"id": last.id}, link)]
+        return []
+
+    def own_names(request: Request) -> set[str]:
+        """The name ProxyKeep was reached under: a proxy host carrying it goes last."""
+        host = (request.headers.get("host") or "").strip().lower()
+        if host.startswith("["):
+            return {host[1:host.find("]")]} if "]" in host else set()
+        return {host.rsplit(":", 1)[0]} if host else set()
+
+    def as_id(value: object) -> int | None:
+        try:
+            n = int(str(value))
+        except (TypeError, ValueError):
+            return None
+        return n if 0 < n < 2**31 else None
+
+    def runner() -> switch.Runner:
+        def open_npm():
+            return npm_provider.NpmClient(settings.npm_url, settings.npm_user, settings.npm_password,
+                                          verify=settings.npm_tls_verify, timeout=WRITE_TIMEOUT,
+                                          transport=state.npm_transport, tokens=state.tokens)
+        return switch.Runner(engine, open_npm, state.probe, settings.probe_target, sleep=state.sleep)
+
+    def launch(run_id: int, holder: str, work: Callable[[], object]) -> None:
+        """Hand the run to the background; if that fails, end the run and free the lock
+        at once instead of leaving both for the stale timeout."""
+        try:
+            state.spawn(work)
+        except Exception:
+            runs.finish(engine, run_id, runs.ERROR, done=0, message="run.msg.internal", params={"error": "start"})
+            runs.release(engine, holder)
+            raise
+
+    def switch_page(request: Request, sess, from_id: int | None, to_id: int | None, *, error: str | None = None,
+                    status: int = 200, chosen: set[int] | None = None) -> HTMLResponse:
+        inv = load(with_dns=False)
+        plan = None
+        if inv.npm_ok:
+            from_id = from_id or inv.main_cert_id
+            if to_id is None:
+                to_id = switch.proposal(inv, from_id, state.trust)
+            plan = switch.build(inv, from_id, to_id, own_names(request), state.trust)
+        with engine.connect() as conn:
+            busy = runs.lock_busy(conn)
+        return render(request, "switch.html", {
+            "inv": inv, "plan": plan, "from_id": from_id, "to_id": to_id, "busy": busy, "error": error,
+            "chosen": chosen, "probe": settings.probe_target}, sess=sess, status=status)
+
+    @app.get("/switch", response_class=HTMLResponse)
+    def switch_get(request: Request):
+        sess = current(request)
+        if sess is None:
+            return redirect("/login")
+        q = request.query_params
+        return switch_page(request, sess, as_id(q.get("from")), as_id(q.get("to")))
+
+    @app.post("/switch", response_class=HTMLResponse)
+    def switch_post(request: Request, csrf_token: str = Form(""), cert_from: str = Form(""),
+                    cert_to: str = Form(""), host: list[str] = Form([])):  # noqa: B008 - FastAPI form list
+        sess = current(request)
+        if sess is None:
+            return redirect("/login")
+        if not same_origin(request) or not state.csrf.check(auth.session_binding(sess[0]), "/switch", csrf_token):
+            return forbidden(request)
+        from_id, to_id = as_id(cert_from), as_id(cert_to)
+        ids = {as_id(h) for h in host}
+        if from_id is None or to_id is None or None in ids:
+            return PlainTextResponse(state.translator.t(lang_of(request), "error.invalid_form"), status_code=400)
+        if not ids:
+            return switch_page(request, sess, from_id, to_id, error="switch.err.none", status=400, chosen=set())
+        holder = runs.acquire(engine)
+        if holder is None:
+            return switch_page(request, sess, from_id, to_id, error="switch.err.busy", status=409, chosen=ids)
+        try:
+            inv = load(with_dns=False)                        # the live state decides, not the preview
+            if not inv.npm_ok:
+                runs.release(engine, holder)
+                return switch_page(request, sess, from_id, to_id, error="switch.err.npm", status=502, chosen=ids)
+            own = own_names(request)
+            plan = switch.build(inv, from_id, to_id, own, state.trust)
+            if not plan.ok:
+                runs.release(engine, holder)
+                return switch_page(request, sess, from_id, to_id, error="switch.err.check", status=400, chosen=ids)
+            by_id = {p.id: p for p in plan.hosts}
+            if any(i not in by_id or not by_id[i].selectable for i in ids):
+                runs.release(engine, holder)
+                return switch_page(request, sess, from_id, to_id, error="switch.err.changed", status=409,
+                                   chosen=ids)
+            ordered = switch.ordered_selection([by_id[i] for i in ids], plan.target, own)
+            steps = switch.steps_for(ordered, from_id, to_id)
+            run_id = runs.start(engine, kind=runs.SWITCH, cert_from=from_id, cert_to=to_id,
+                                cert_from_name=plan.source.npm.name or f"#{from_id}",
+                                cert_to_name=plan.target.npm.name or f"#{to_id}", actor=sess[1].name,
+                                hosts_planned=len(steps))
+            runs.heartbeat(engine, holder, run_id)
+        except Exception:
+            runs.release(engine, holder)
+            raise
+        log.info("switch run %d started by %r: %d proxy hosts from certificate %d to %d", run_id, sess[1].name,
+                 len(steps), from_id, to_id)
+        sha = plan.target.info.sha256
+        launch(run_id, holder, lambda: runner().execute(run_id, holder, steps, target_sha256=sha))
+        return redirect(f"/runs/{run_id}")
+
+    @app.get("/runs", response_class=HTMLResponse)
+    def runs_page(request: Request):
+        sess = current(request)
+        if sess is None:
+            return redirect("/login")
+        with engine.connect() as conn:
+            items = runs.recent(conn)
+            busy = runs.lock_busy(conn)
+        return render(request, "runs.html", {"runs": items, "busy": busy}, sess=sess)
+
+    def run_page(request: Request, sess, run_id: int, *, error: str | None = None, status: int = 200):
+        with engine.connect() as conn:
+            r = runs.get(conn, run_id)
+            if r is None:
+                return None
+            rows = runs.hosts_of(conn, run_id)
+            undos = runs.undos_of(conn, run_id)
+            busy = runs.lock_busy(conn)
+        live = r.status == runs.RUNNING and busy is not None
+        undo = inv = None
+        if (r.kind == runs.SWITCH and not live
+                and any(x.status in (runs.OK, runs.PENDING, runs.ERROR) for x in rows)):
+            inv = load(with_dns=False)
+            if inv.npm_ok:
+                undo = switch.build_undo(inv, r, rows, own_names(request), state.trust)
+        return render(request, "run.html", {"run": r, "rows": rows, "undos": undos, "live": live, "busy": busy,
+                                            "undo": undo, "inv": inv, "error": error}, sess=sess, status=status)
+
+    @app.get("/runs/{run_id}", response_class=HTMLResponse)
+    def run_get(request: Request, run_id: int):
+        sess = current(request)
+        if sess is None:
+            return redirect("/login")
+        page = run_page(request, sess, run_id) if 0 < run_id < 2**31 else None
+        return page or PlainTextResponse(state.translator.t(lang_of(request), "error.not_found"), status_code=404)
+
+    @app.post("/runs/{run_id}/undo", response_class=HTMLResponse)
+    def run_undo(request: Request, run_id: int, csrf_token: str = Form("")):
+        sess = current(request)
+        if sess is None:
+            return redirect("/login")
+        if not same_origin(request) or not state.csrf.check(auth.session_binding(sess[0]), f"/runs/{run_id}/undo",
+                                                            csrf_token):
+            return forbidden(request)
+        with engine.connect() as conn:
+            original = runs.get(conn, run_id) if 0 < run_id < 2**31 else None
+        if original is None or original.kind != runs.SWITCH:
+            return PlainTextResponse(state.translator.t(lang_of(request), "error.not_found"), status_code=404)
+        holder = runs.acquire(engine)
+        if holder is None:
+            return run_page(request, sess, run_id, error="switch.err.busy", status=409)
+        try:
+            with engine.connect() as conn:
+                original = runs.get(conn, run_id)              # read again under the lock
+                rows = runs.hosts_of(conn, run_id)
+            # We hold the lock, so a run still marked `running` is dead (the process ended);
+            # starting the undo marks it aborted. Its `pending` rows count as candidates.
+            inv = load(with_dns=False)
+            if not inv.npm_ok:
+                runs.release(engine, holder)
+                return run_page(request, sess, run_id, error="switch.err.npm", status=502)
+            own = own_names(request)
+            undo = switch.build_undo(inv, original, rows, own, state.trust)
+            if not undo.ok:
+                runs.release(engine, holder)
+                return run_page(request, sess, run_id, error="undo.err.check", status=400)
+            steps = switch.steps_for(undo.back, original.cert_to, original.cert_from)
+            new_id = runs.start(engine, kind=runs.UNDO, cert_from=original.cert_to, cert_to=original.cert_from,
+                                cert_from_name=original.cert_to_name, cert_to_name=original.cert_from_name,
+                                actor=sess[1].name, hosts_planned=len(steps), undo_of=original.id)
+            runs.heartbeat(engine, holder, new_id)
+            for row, reason, params in undo.skip:
+                runs.host_skipped(engine, new_id, row.npm_host_id, row.domains, original.cert_to, original.cert_from,
+                                  reason, params)
+        except Exception:
+            runs.release(engine, holder)
+            raise
+        log.info("undo run %d of run %d started by %r: %d proxy hosts", new_id, run_id, sess[1].name, len(steps))
+        sha = undo.plan.target.info.sha256
+        launch(new_id, holder, lambda: runner().execute(new_id, holder, steps, target_sha256=sha,
+                                                        undo_of=original.id))
+        return redirect(f"/runs/{new_id}")
 
     @app.get("/setup", response_class=HTMLResponse)
     def setup_form(request: Request):

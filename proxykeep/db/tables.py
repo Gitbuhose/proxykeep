@@ -2,7 +2,7 @@
 """Table definitions for queries. The schema itself comes from the SQL migrations;
 tests/test_migrate.py checks that both stay in step."""
 
-from sqlalchemy import Column, DateTime, Integer, MetaData, String, Table, Text
+from sqlalchemy import Boolean, Column, DateTime, ForeignKey, Integer, MetaData, String, Table, Text, UniqueConstraint
 
 metadata = MetaData()
 
@@ -27,4 +27,50 @@ setting = Table(
     Column("name", String(64), primary_key=True),
     Column("value", Text, nullable=False),
     Column("updated_at", DateTime, nullable=False),
+)
+
+# --- stage 2: certificate switch ------------------------------------------------------------
+
+run = Table(
+    "run", metadata,
+    Column("id", Integer, primary_key=True),
+    Column("kind", String(10), nullable=False),              # switch, undo
+    Column("cert_from", Integer, nullable=False),
+    Column("cert_to", Integer, nullable=False),
+    Column("cert_from_name", String(255), nullable=False),
+    Column("cert_to_name", String(255), nullable=False),
+    Column("undo_of", Integer, ForeignKey("run.id"), nullable=True),
+    Column("actor", String(64), nullable=False),
+    Column("started_at", DateTime, nullable=False),
+    Column("finished_at", DateTime, nullable=True),
+    Column("status", String(10), nullable=False),            # running, ok, error, aborted
+    Column("hosts_planned", Integer, nullable=False),
+    Column("hosts_done", Integer, nullable=False),
+    Column("message", String(64), nullable=True),            # translation key
+    Column("params", Text, nullable=True),                   # JSON for the key
+)
+
+run_host = Table(
+    "run_host", metadata,
+    Column("id", Integer, primary_key=True),
+    Column("run_id", Integer, ForeignKey("run.id"), nullable=False),
+    Column("npm_host_id", Integer, nullable=False),
+    Column("domains", Text, nullable=False),                 # comma-separated, lower case
+    Column("cert_from", Integer, nullable=False),
+    Column("cert_to", Integer, nullable=False),
+    Column("status", String(10), nullable=False),            # pending, ok, error, reverted, skipped
+    Column("nginx_online", Boolean, nullable=True),
+    Column("duration_ms", Integer, nullable=True),
+    Column("message", String(64), nullable=True),
+    Column("params", Text, nullable=True),
+    Column("at", DateTime, nullable=False),
+    UniqueConstraint("run_id", "npm_host_id"),
+)
+
+run_lock = Table(
+    "run_lock", metadata,
+    Column("name", String(32), primary_key=True, autoincrement=False),
+    Column("holder", String(64), nullable=True),
+    Column("run_id", Integer, nullable=True),
+    Column("heartbeat_at", DateTime, nullable=True),
 )

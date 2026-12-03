@@ -51,7 +51,8 @@
           <span class="badge pk-lvl-{{ {'ok': 'ok', 'missing': 'warn', 'mismatch': 'danger', 'unreadable': 'warn', 'unknown': 'muted'}[c.chain] }}">{{ t('certs.chain.' ~ c.chain, count=c.chain_len) }}</span>
         </td>
         <td>{{ c.hosts }}</td>
-        <td><span class="badge pk-lvl-{{ {'in_use': 'ok', 'in_use_expired': 'danger', 'valid_unused': 'info', 'expired_unused': 'muted', 'unreadable': 'warn'}[c.status] }}">{{ t('certs.status.' ~ c.status) }}</span></td>
+        <td><span class="badge pk-lvl-{{ {'in_use': 'ok', 'in_use_expired': 'danger', 'valid_unused': 'info', 'expired_unused': 'muted', 'unreadable': 'warn'}[c.status] }}">{{ t('certs.status.' ~ c.status) }}</span>
+          {% if inv.main_cert_id and c.npm.id != inv.main_cert_id and c.status in ('valid_unused', 'in_use') %}<div><a class="small" href="/switch?from={{ inv.main_cert_id }}&amp;to={{ c.npm.id }}">{{ t('certs.switch_to') }}</a></div>{% endif %}</td>
       </tr>
     {% else %}
       <tr><td colspan="7" class="text-body-secondary">{{ t('certs.none') }}</td></tr>

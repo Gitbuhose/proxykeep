@@ -16,7 +16,10 @@ from proxykeep import config
 from proxykeep.db import migrate
 from proxykeep.db.engine import make_engine
 
-from webhelp import login, make_client, setup_account
+import scenario
+from conftest import ALL_TABLES
+from switchhelp import FakeProbe, trust
+from webhelp import login, make_client, setup_account, token
 
 MYSQL_URL = os.environ.get("PROXYKEEP_TEST_MYSQL_URL")
 pytestmark = pytest.mark.skipif(not (MYSQL_URL and os.environ.get("PROXYKEEP_TEST_MYSQL_ADMIN")),
@@ -27,7 +30,7 @@ pytestmark = pytest.mark.skipif(not (MYSQL_URL and os.environ.get("PROXYKEEP_TES
 def limited(tmp_path):
     admin = make_engine(MYSQL_URL, os.environ.get("PROXYKEEP_TEST_MYSQL_PASSWORD"))
     with admin.begin() as conn:
-        for t in ("account", "setting", "schema_version"):
+        for t in ALL_TABLES:
             conn.execute(text(f"DROP TABLE IF EXISTS {t}"))
     migrate.migrate(admin)                                      # as admin, like `proxykeep migrate`
     url = make_url(MYSQL_URL)
@@ -60,3 +63,24 @@ def test_auto_with_current_schema_needs_no_create(limited, tmp_path):
     # schema is current, so auto has nothing to do and must still work
     assert migrate.ensure(engine, "auto") == []
     engine.dispose()
+
+
+def test_switch_and_undo_with_select_insert_update(limited, tmp_path):
+    """Lock, runs, host rows and undo need no DELETE and no DDL."""
+    url, pw = limited
+    s = config.load({"DATA_DIR": str(tmp_path), "DATABASE_URL": url, "DATABASE_PASSWORD": pw, "DB_MIGRATE": "off",
+                     "NPM_URL": "http://npm.example.org:81", "NPM_USER": "proxykeep@example.org",
+                     "NPM_PASSWORD": "npm-password-123", "DNS_PROVIDER": "none"})
+    npm = scenario.npm()
+    c = make_client(s, npm_transport=npm.transport(), trust=trust(), spawn=lambda w: w(), probe=FakeProbe(npm),
+                    sleep=lambda x: None)
+    assert setup_account(c).status_code == 303
+    page = c.get("/switch?from=26&to=30").text
+    r = c.post("/switch", data={"csrf_token": token(page, "/switch"), "cert_from": "26", "cert_to": "30",
+                                "host": ["1", "2"]})
+    assert r.status_code == 303
+    page = c.get("/runs/1").text
+    assert "2 of 2 switched" in page
+    r = c.post("/runs/1/undo", data={"csrf_token": token(page, "/runs/1/undo")})
+    assert r.status_code == 303 and "2 of 2 switched" in c.get("/runs/2").text
+    assert {h["id"]: h["certificate_id"] for h in npm.hosts}[1] == 26

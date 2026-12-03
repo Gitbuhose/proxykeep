@@ -76,3 +76,36 @@ def test_adguard_needs_provider():
     env = {"ADGUARD_URL": "http://dns.example.org", "ADGUARD_USER": "u", "ADGUARD_PASSWORD": "p"}
     assert config.load(env).adguard_configured
     assert not config.load({**env, "DNS_PROVIDER": "none"}).adguard_configured
+
+
+@pytest.mark.parametrize("raw,target", [
+    ("", ("npm.example.org", 443)),
+    ("off", None),
+    ("OFF", None),
+    ("npm:443", ("npm", 443)),
+    ("192.0.2.10:8443", ("192.0.2.10", 8443)),
+    ("[2001:db8::1]:443", ("2001:db8::1", 443)),
+])
+def test_tls_probe(raw, target):
+    s = config.load({"NPM_URL": "http://npm.example.org:81", "NPM_TLS_PROBE": raw})
+    assert s.probe_target == target
+
+
+def test_tls_probe_without_npm_url():
+    assert config.load({}).probe_target is None
+
+
+@pytest.mark.parametrize("raw", ["npm", "npm:", "npm:0", "npm:70000", ":443", "a/b:443", "u@npm:443", "npm:x"])
+def test_tls_probe_refused(raw):
+    with pytest.raises(config.ConfigError):
+        config.load({"NPM_TLS_PROBE": raw})
+
+
+def test_extra_ca_file_stops_the_start(tmp_path):
+    """A configured file without a certificate is an error at start, not a puzzling refusal later."""
+    from proxykeep.web.app import create_app
+    bad = tmp_path / "ca.pem"
+    bad.write_text("no certificate in here")
+    s = config.load({"DATA_DIR": str(tmp_path), "EXTRA_CA_FILE": str(bad)})
+    with pytest.raises(config.ConfigError):
+        create_app(s)

@@ -67,7 +67,8 @@ jobs:
           if grep -q "SKIPPED" pytest.log; then echo "::error::MySQL tests were skipped"; exit 1; fi
 
   npm-live:
-    # Read test against a real NPM, the version the known traps were measured on.
+    # Against a real NPM, the version the known traps were measured on: read test (stage 1),
+    # switch one host and undo it through the web interface with the TLS probe (stage 2).
     runs-on: ubuntu-latest
     services:
       npm:
@@ -76,12 +77,13 @@ jobs:
           INITIAL_ADMIN_EMAIL: proxykeep-ci@example.org      # lower case, NPM compares it that way
           INITIAL_ADMIN_PASSWORD: ci-npm-admin-password
           DISABLE_IPV6: "true"
-        ports: ["8181:81"]
+        ports: ["8181:81", "8443:443"]          # 443: the TLS probe of the switch test
         volumes:                     # NPM refuses to start unless both are mounts (measured)
           - npm-data:/data
           - npm-letsencrypt:/etc/letsencrypt
     env:
       PROXYKEEP_LIVE_NPM_URL: http://127.0.0.1:8181
+      PROXYKEEP_LIVE_NPM_TLS: 127.0.0.1:8443
       PROXYKEEP_LIVE_NPM_ADMIN: proxykeep-ci@example.org
       PROXYKEEP_LIVE_NPM_ADMIN_PASSWORD: ci-npm-admin-password
       PROXYKEEP_LIVE_NPM_USER: proxykeep@example.org
@@ -95,10 +97,10 @@ jobs:
       - run: pip install -e ".[web,mysql,dev]"
       - name: Prepare NPM (user, certificates, proxy hosts)
         run: python tests_live/setup_npm.py
-      - name: Read test against the real NPM (no test may be skipped)
+      - name: Read and switch tests against the real NPM (no test may be skipped)
         shell: bash
         run: |
-          pytest -q -rs tests_live | tee live.log
+          pytest -q -rs -s tests_live | tee live.log      # -s: the tests print what they measured
           if grep -q "SKIPPED" live.log; then echo "::error::live tests were skipped"; exit 1; fi
 
   image:
@@ -138,6 +140,8 @@ jobs:
           docker logs pk > pk.log 2>&1        # no pipe: grep -q would end docker logs with SIGPIPE
           grep -q "setup code" pk.log
           if docker exec pk touch /usr/local/x 2>/dev/null; then echo "::error::root fs is writable"; exit 1; fi
+          # the chain check before a switch needs the system CAs in the image
+          docker exec pk python -c "from proxykeep.certcheck import system_roots as r; n = len(r()); print('system CAs:', n); assert n > 100"
           docker rm -f pk
           # the health check follows LISTEN_PORT
           docker run -d --name pk2 --read-only --tmpfs /tmp -e LISTEN_PORT=9000 proxykeep:ci

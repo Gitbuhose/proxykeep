@@ -177,7 +177,7 @@ def test_load_and_findings_of_the_scenario(testnet_is_public):
         ("warn", "dns_ip_direct", "/dns#cat-ip_direct"),
         ("info", "dns_disabled", "/dns#cat-disabled"),
         ("info", "not_main_cert", "/hosts#f-other"),
-        ("info", "newer_cert", "/certificates"),
+        ("info", "newer_cert", "/switch?from=26&to=30"),
         ("warn", "expired_unused", "/certificates#f-expired_unused"),
     ]
     by_key = {x.key: x for x in inventory.findings(inv, cmp)}

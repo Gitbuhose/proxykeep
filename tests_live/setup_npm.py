@@ -5,10 +5,11 @@ Creates, through NPM's own API:
 - a non-admin user with visibility "all" and manage rights on proxy hosts and
   certificates (what the README recommends for ProxyKeep);
 - two custom certificates from a CA made here (keys only in memory, sent to NPM only);
-- three proxy hosts, one of them with a domain in mixed case, one without certificate.
+- three proxy hosts, one of them with a domain in mixed case, one without certificate;
+- a fourth host on the main certificate that is then disabled (stage 2 switches it too).
 
-Writes the expected values (no secrets) to the JSON file named in
-PROXYKEEP_LIVE_EXPECT, for tests_live/test_npm_live.py. Prints what it measured.
+Writes the expected values (no secrets; the CA certificate is public) to the JSON file
+named in PROXYKEEP_LIVE_EXPECT, for the tests in tests_live/. Prints what it measured.
 
 Not measured before: how NPM 2.17.1 creates its first user. The script tries the
 INITIAL_ADMIN_* variables, then the old default account, then the first-user set-up, and
@@ -176,7 +177,11 @@ def main() -> None:
 
         hosts = {"app.example.org": host(c, h, ["app.example.org"], main_id),
                  "mixed.example.org": host(c, h, ["Mixed.Example.org", "www2.example.org"], main_id),
-                 "plain.example.org": host(c, h, ["plain.example.org"], 0)}
+                 "plain.example.org": host(c, h, ["plain.example.org"], 0),
+                 "off.example.org": host(c, h, ["off.example.org"], main_id)}
+        r = c.post(f"/api/nginx/proxy-hosts/{hosts['off.example.org']}/disable", headers=h)
+        say(f"disable proxy host off.example.org: HTTP {r.status_code}")
+        r.raise_for_status()
 
         raw = c.get("/api/nginx/certificates", headers=h).json()
         for item in raw:
@@ -193,7 +198,9 @@ def main() -> None:
                        "main_id": main_id, "spare_id": spare_id, "hosts": hosts,
                        "main_not_after": main_cert.not_valid_after_utc.isoformat(),
                        "spare_not_after": spare_cert.not_valid_after_utc.isoformat(),
-                       "main_sha256": main_cert.fingerprint(hashes.SHA256()).hex().upper()}, fh)
+                       "main_sha256": main_cert.fingerprint(hashes.SHA256()).hex().upper(),
+                       "spare_sha256": spare_cert.fingerprint(hashes.SHA256()).hex().upper(),
+                       "ca_pem": pem(ca_cert).decode("ascii")}, fh)
         say("done")
 
 

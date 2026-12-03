@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Nginx Proxy Manager API client: version, sign-in, own user and permissions (stage 0),
-proxy hosts and certificates read only (stage 1).
+proxy hosts and certificates (stage 1), a host's certificate (stage 2).
 
 Measured against NPM 2.17.1:
 - GET  /api/            -> {status, setup, version: {major, minor, revision}}, no sign-in
@@ -18,6 +18,10 @@ Measured against NPM 2.17.1:
   (expected for Let's Encrypt, not measured) does `expires_on` stand in, marked as such.
   Other NPM versions may put more into `meta` (a private key); only the certificate
   blocks of the two public PEM fields are ever kept.
+- PUT  /api/nginx/proxy-hosts/{id} {certificate_id} -> the host (measured in HomeKeep:
+                        200, all other fields unchanged; 0.45 s for an enabled host because
+                        of nginx -t and reload). The id is saved before the nginx test.
+- GET  /api/nginx/proxy-hosts/{id} -> one host, as in the list
 
 The token from POST /api/tokens lives 24 h. TokenCache keeps it in memory (never on disk)
 so a page view does not sign in again each time.
@@ -233,7 +237,7 @@ class NpmClient:
             self._tokens.put(self._key, token, data.get("expires"))
         return ms
 
-    def _get(self, path: str):
+    def _call(self, method: str, path: str, **kw):
         cached = False
         if self._token is None and self._tokens is not None:
             self._token = self._tokens.get(self._key)
@@ -241,16 +245,19 @@ class NpmClient:
         if self._token is None:
             self.login()
         try:
-            data, _ = request_json(self._http, SYSTEM, "GET", path,
-                                   headers={"Authorization": f"Bearer {self._token}"})
+            data, _ = request_json(self._http, SYSTEM, method, path,
+                                   headers={"Authorization": f"Bearer {self._token}"}, **kw)
         except ProviderError as exc:
             if not (cached and exc.kind == AUTH):
                 raise
             self._tokens.drop(self._key, self._token)       # revoked or NPM restarted: sign in once more
             self.login()
-            data, _ = request_json(self._http, SYSTEM, "GET", path,
-                                   headers={"Authorization": f"Bearer {self._token}"})
+            data, _ = request_json(self._http, SYSTEM, method, path,
+                                   headers={"Authorization": f"Bearer {self._token}"}, **kw)
         return data
+
+    def _get(self, path: str):
+        return self._call("GET", path)
 
     def _list(self, path: str) -> list[dict]:
         data = self._get(path)
@@ -263,6 +270,22 @@ class NpmClient:
 
     def certificates(self) -> list[NpmCertificate]:
         return [parse_certificate(i) for i in self._list("/api/nginx/certificates")]
+
+    def proxy_host(self, host_id: int) -> ProxyHost:
+        data = self._get(f"/api/nginx/proxy-hosts/{int(host_id)}")
+        if not isinstance(data, dict):
+            raise ProviderError(SYSTEM, PROTOCOL)
+        return parse_proxy_host(data)
+
+    def set_certificate(self, host_id: int, certificate_id: int) -> ProxyHost:
+        """PUT with nothing but the certificate (measured: every other field stays; a
+        non-admin may not send `advanced_config`, so the whole host is never sent back).
+        NPM saves the id *before* its nginx test: after an error, read the host back."""
+        data = self._call("PUT", f"/api/nginx/proxy-hosts/{int(host_id)}",
+                          json={"certificate_id": int(certificate_id)})
+        if not isinstance(data, dict):
+            raise ProviderError(SYSTEM, PROTOCOL)
+        return parse_proxy_host(data)
 
     def me(self) -> dict:
         data = self._get("/api/users/me?expand=permissions")

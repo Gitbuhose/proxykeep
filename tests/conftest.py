@@ -24,7 +24,8 @@ from proxykeep.db.engine import make_engine  # noqa: E402
 
 MYSQL_URL = os.environ.get("PROXYKEEP_TEST_MYSQL_URL")
 MYSQL_PASSWORD = os.environ.get("PROXYKEEP_TEST_MYSQL_PASSWORD")
-ALL_TABLES = ("account", "setting", "schema_version")   # every table any migration creates
+# every table any migration creates, children before parents (foreign keys)
+ALL_TABLES = ("run_host", "run_lock", "run", "account", "setting", "schema_version")
 ORIGIN = "http://testserver"
 
 

@@ -3,11 +3,18 @@
 
 Proxy hosts and certificates are raw NPM objects (`hosts`, `certs`); host() and cert()
 build typical ones. Each sign-in hands out a new token; revoke() makes all of them
-invalid, like an NPM restart with a new secret."""
+invalid, like an NPM restart with a new secret.
+
+PUT /api/nginx/proxy-hosts/{id} follows NPM's source and the HomeKeep measurement: the
+schema allows no unknown fields, the new certificate_id is saved *before* the nginx
+test, and a failing test leaves the host with meta.nginx_online false – the answer is
+then either the host (`nginx_fail[...] = "answer"`) or an HTTP 500 (`"error"`).
+`put_fail[id] = (status, saved)` answers with an error, optionally after saving."""
 
 from __future__ import annotations
 
 import json
+import re
 
 import httpx
 
@@ -31,6 +38,11 @@ class FakeNpm:
         self.valid_tokens: set[str] = set()
         self.logins = 0
         self.fail: dict[str, int] = {}          # path -> HTTP status to answer with
+        self.puts: list[tuple[int, dict]] = []  # every PUT body, in order
+        self.nginx_fail: dict[tuple[int, int], str] = {}   # (host, certificate) -> "answer" or "error"
+        self.put_fail: dict[int, tuple[int, bool]] = {}    # host -> (HTTP status, id saved anyway)
+        self.get_fail: set[int] = set()                    # hosts whose single GET fails with 500
+        self.on_put = None                                  # callable(host_id, body) for tests
 
     def revoke(self) -> None:
         self.valid_tokens.clear()
@@ -97,12 +109,54 @@ class FakeNpm:
                     h.pop("access_list", None)
                 out.append(h)
             return httpx.Response(200, json=out)
+        m = re.fullmatch(r"/api/nginx/proxy-hosts/(\d+)", path)
+        if m:
+            return self._one_host(request, int(m.group(1)))
         if request.method == "GET" and path == "/api/nginx/certificates":
             return httpx.Response(200, json=self.certs)
         if request.method == "GET" and path in ("/api/nginx/redirection-hosts", "/api/nginx/dead-hosts",
                                                 "/api/nginx/streams"):
             return httpx.Response(403, json={"error": {"message": "Permission Denied"}})
         return httpx.Response(404, json={"error": {"message": "not found"}})
+
+    PUT_FIELDS = {"domain_names", "forward_scheme", "forward_host", "forward_port", "access_list_id",
+                  "certificate_id", "ssl_forced", "hsts_enabled", "hsts_subdomains", "http2_support",
+                  "block_exploits", "caching_enabled", "allow_websocket_upgrade", "advanced_config", "enabled",
+                  "meta", "locations"}
+
+    def find(self, hid: int) -> dict | None:
+        return next((h for h in self.hosts if h["id"] == hid), None)
+
+    def _one_host(self, request: httpx.Request, hid: int) -> httpx.Response:
+        h = self.find(hid)
+        if h is None:
+            return httpx.Response(404, json={"error": {"message": "Not Found"}})
+        if request.method == "GET":
+            if hid in self.get_fail:
+                return httpx.Response(500, json={"error": {"message": SECRET_IN_BODY}})
+            return httpx.Response(200, json=h)
+        if request.method != "PUT":
+            return httpx.Response(404, json={"error": {"message": "not found"}})
+        body = json.loads(request.content)
+        if not isinstance(body, dict) or not body or set(body) - self.PUT_FIELDS:
+            return httpx.Response(400, json={"error": {"message": "data must NOT have additional properties"}})
+        if "advanced_config" in body and "admin" not in self.roles:
+            return httpx.Response(403, json={"error": {"message": "Permission Denied"}})
+        self.puts.append((hid, body))
+        if self.on_put:
+            self.on_put(hid, body)
+        if hid in self.put_fail:
+            status, saved = self.put_fail[hid]
+            if saved:
+                h.update(body)
+            return httpx.Response(status, json={"error": {"message": SECRET_IN_BODY}})
+        h.update(body)                                     # saved before the nginx test
+        if h["enabled"]:
+            fail = self.nginx_fail.get((hid, h["certificate_id"]))
+            h["meta"] = {**h["meta"], "nginx_online": not fail, "nginx_err": "nginx: [emerg] test" if fail else None}
+            if fail == "error":
+                return httpx.Response(500, json={"error": {"message": SECRET_IN_BODY}})
+        return httpx.Response(200, json=h)
 
     def transport(self) -> httpx.MockTransport:
         return httpx.MockTransport(self.handler)

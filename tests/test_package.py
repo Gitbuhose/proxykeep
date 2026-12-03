@@ -100,7 +100,9 @@ def test_cli_migrate_and_status(tmp_path):
     assert run("db-status").returncode == 3
     assert run("migrate").returncode == 0
     r = run("db-status")
-    assert r.returncode == 0 and "schema version 1" in r.stdout
+    from proxykeep.db import migrate
+    n = migrate.latest("sqlite")
+    assert r.returncode == 0 and f"schema version {n}; code knows {n}" in r.stdout
     r = subprocess.run([sys.executable, "-m", "proxykeep", "set-password", "--user", "admin"],
                        input="another-long-password\n", capture_output=True, text=True, env=env)
     assert r.returncode == 0 and "created" in r.stdout

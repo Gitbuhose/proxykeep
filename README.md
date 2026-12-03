@@ -21,11 +21,12 @@ does what neither interface can:
 
 [Deutsche Kurzfassung](README.de.md)
 
-> **Status:** early development (stage 1 of the [design](docs/design.md)). ProxyKeep
-> reads only: overview, proxy hosts, certificates and the DNS comparison. Switching
-> certificates follows in the next stage. Not for production use yet.
+> **Status:** early development (stage 2 of the [design](docs/design.md) under way).
+> ProxyKeep shows the overview, proxy hosts, certificates and the DNS comparison, and
+> switches proxy hosts to a certificate that is already in NPM. Uploading a certificate
+> follows next. Not for production use yet.
 
-## What it shows (read only)
+## What it shows
 
 - **Overview:** the certificate most proxy hosts use, with days left; hosts, rewrites and
   a list of what needs attention (nginx errors, certificates that are expired or do not
@@ -41,8 +42,28 @@ does what neither interface can:
   seconds per page view; answers are kept for 5 minutes. If the Docker host does not ask
   your internal DNS server, set `dns:` for the service in `compose.yaml`.
 
-Tested against NPM 2.17.1: the CI reads from a real NPM of that version. AdGuard Home is
-replaced by a stand-in shaped after answers measured on a live installation.
+## Certificate switch
+
+- **Preview:** from the certificate most hosts use to the one that passes every check and
+  lives longest (both can be changed). The new certificate must be valid now, valid
+  longer than the old one, and its chain must lead – by name and signature – to a CA the
+  container trusts: the system CAs, plus your own CA from `EXTRA_CA_FILE`. Hosts whose
+  names it does not cover cannot be chosen; hosts with an nginx error are not chosen by
+  default.
+- **Run:** host by host, the probe host first, hosts carrying the name you opened
+  ProxyKeep under last. Each host is logged before NPM is asked, NPM gets nothing but the
+  new certificate id, and the host is read back if the answer is not clean. After the
+  first host ProxyKeep asks NPM over TLS which certificate it serves for that name
+  (`NPM_TLS_PROBE`). At the first error that host is put back and the run stops. The run
+  goes on in the background; its page refreshes itself.
+- **Undo:** puts back every host of a run that is on its new certificate right now;
+  hosts changed since are left alone.
+- **History:** every run with every host, never deleted. One run at a time, also across
+  containers on the same database.
+
+Tested against NPM 2.17.1: the CI reads from a real NPM of that version and switches a
+host there and back. AdGuard Home is replaced by a stand-in shaped after answers measured
+on a live installation.
 
 ## Why
 
@@ -110,6 +131,8 @@ them all with comments. Passwords can be given as files (`NPM_PASSWORD_FILE`,
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `NPM_URL`, `NPM_USER` | – | NPM admin URL (port 81) and the ProxyKeep user's e-mail |
+| `NPM_TLS_PROBE` | host of `NPM_URL`, port 443 | where the TLS probe of a switch connects (`host:port`), or `off` |
+| `EXTRA_CA_FILE` | – | PEM file with your own CA(s), trusted in the chain check besides the system CAs |
 | `DNS_PROVIDER` | `adguard` | `adguard` or `none` |
 | `ADGUARD_URL`, `ADGUARD_USER` | – | AdGuard Home web interface and user |
 | `DOMAINS` | – | your domains, comma-separated |

@@ -1,0 +1,82 @@
+{% extends "base.html" %}
+{% from "_macros.html" import source_errors, run_status, run_msg, host_status, problems, marks with context %}
+{% block title %}{{ t('run.title', id=run.id) }}{% endblock %}
+{% block head %}{% if live %}<meta http-equiv="refresh" content="2">{% endif %}{% endblock %}
+{% block content %}
+<h1 class="h3 mb-2">{{ t('run.title', id=run.id) }} · {{ t('run.kind.' ~ run.kind) }}</h1>
+{% if error %}<div class="alert alert-danger py-2" role="alert">{{ t(error) }}</div>{% endif %}
+<dl class="row small mb-3">
+  <dt class="col-sm-3">{{ t('runs.status') }}</dt>
+  <dd class="col-sm-9" id="run-status">{{ run_status(run, live) }} {{ run_msg(run.message, run.params) }}{% if live %} <span class="text-body-secondary">{{ t('run.refresh') }}</span>{% endif %}</dd>
+  <dt class="col-sm-3">{{ t('runs.certs') }}</dt>
+  <dd class="col-sm-9 text-break">{{ run.cert_from_name }} (#{{ run.cert_from }}) → {{ run.cert_to_name }} (#{{ run.cert_to }})</dd>
+  <dt class="col-sm-3">{{ t('runs.hosts') }}</dt>
+  <dd class="col-sm-9">{{ t('run.done', done=run.hosts_done, planned=run.hosts_planned) }}</dd>
+  <dt class="col-sm-3">{{ t('runs.started') }}</dt>
+  <dd class="col-sm-9">{{ fmt_dt(run.started_at) }} · {{ run.actor }}{% if run.finished_at %} · {{ t('run.finished', at=fmt_dt(run.finished_at)) }}{% endif %}</dd>
+  {% if run.undo_of %}
+  <dt class="col-sm-3">{{ t('run.kind.undo') }}</dt>
+  <dd class="col-sm-9"><a href="/runs/{{ run.undo_of }}">{{ t('run.of', id=run.undo_of) }}</a></dd>
+  {% endif %}
+  {% if undos %}
+  <dt class="col-sm-3">{{ t('run.undone_by') }}</dt>
+  <dd class="col-sm-9">{% for u in undos %}<a href="/runs/{{ u.id }}">#{{ u.id }}</a>{% if not loop.last %}, {% endif %}{% endfor %}</dd>
+  {% endif %}
+</dl>
+{% if run.status == 'running' and not live %}
+<div class="alert alert-warning py-2 small" role="status">{{ t('run.unfinished_help') }}</div>
+{% endif %}
+
+<div class="table-responsive">
+<table class="table table-sm align-middle" id="run-hosts">
+  <thead><tr>
+    <th>{{ t('hosts.domains') }}</th><th>{{ t('runs.status') }}</th><th>{{ t('run.nginx') }}</th><th>{{ t('run.duration') }}</th><th>{{ t('run.message') }}</th>
+  </tr></thead>
+  <tbody>
+  {% for h in rows %}
+    <tr>
+      <td class="text-break">{{ h.domains | join(', ') }} <span class="small text-body-secondary">#{{ h.npm_host_id }}</span></td>
+      <td>{{ host_status(h.status) }}</td>
+      <td class="small">{% if h.nginx_online is true %}{{ t('run.nginx_ok') }}{% elif h.nginx_online is false %}<span class="text-danger">{{ t('run.nginx_error') }}</span>{% else %}–{% endif %}</td>
+      <td class="small text-nowrap">{% if h.duration_ms is not none %}{{ h.duration_ms }} ms{% endif %}</td>
+      <td class="small">{{ run_msg(h.message, h.params) }}</td>
+    </tr>
+  {% else %}
+    <tr><td colspan="5" class="text-body-secondary">{{ t('run.no_hosts') }}</td></tr>
+  {% endfor %}
+  </tbody>
+</table>
+</div>
+
+{% if inv %}{{ source_errors(inv) }}{% endif %}
+{% if undo %}
+<div class="card mt-3" id="undo">
+  <div class="card-header fw-semibold">{{ t('undo.title') }}</div>
+  <div class="card-body">
+    <p class="small text-body-secondary">{{ t('undo.intro') }}</p>
+    {% if undo.plan.problems %}
+    <div class="alert alert-danger py-2" role="alert">
+      <div class="fw-semibold">{{ t('switch.check_failed') }}</div>
+      {{ problems(undo.plan.problems) }}
+    </div>
+    {% endif %}
+    {% if undo.back %}
+    <div class="small fw-semibold">{{ t('undo.back', count=undo.back | length) }}</div>
+    <ol class="small">
+      {% for p in undo.back %}<li class="text-break">{{ p.view.host.domains | join(', ') }}{{ marks(p.marks) }}</li>{% endfor %}
+    </ol>
+    {% endif %}
+    {% if undo.skip %}
+    <div class="small fw-semibold">{{ t('undo.skip', count=undo.skip | length) }}</div>
+    <ul class="small">
+      {% for row, reason, params in undo.skip %}<li class="text-break">{{ row.domains | join(', ') }}: {{ t(reason, **params) }}</li>{% endfor %}
+    </ul>
+    {% endif %}
+    <form method="post" action="/runs/{{ run.id }}/undo" class="m-0">
+      <input type="hidden" name="csrf_token" value="{{ csrf_for('/runs/' ~ run.id ~ '/undo') }}">
+      <button class="btn btn-outline-danger" type="submit"{% if not undo.ok or busy is not none %} disabled{% endif %}>{{ t('undo.start') }}</button>
+    </form>
+  </div>
+</div>
+{% endif %}
+{% endblock %}
