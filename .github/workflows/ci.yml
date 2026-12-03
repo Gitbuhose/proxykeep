@@ -18,7 +18,7 @@ jobs:
   lint:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
@@ -31,7 +31,7 @@ jobs:
       matrix:
         python: ["3.12", "3.13", "3.14", "3.15"]     # 3.12 is the minimum, 3.15 runs in the image
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python }}
@@ -55,7 +55,7 @@ jobs:
       PROXYKEEP_TEST_MYSQL_PASSWORD: ci-root-password
       PROXYKEEP_TEST_MYSQL_ADMIN: "1"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
         with:
           python-version: "3.15"          # same as the image
@@ -88,7 +88,7 @@ jobs:
       PROXYKEEP_LIVE_NPM_PASSWORD: ci-npm-user-password
       PROXYKEEP_LIVE_EXPECT: npm-expect.json         # in the workspace, holds no secrets
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
         with:
           python-version: "3.15"          # same as the image
@@ -108,7 +108,7 @@ jobs:
       contents: read
       packages: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: docker/setup-qemu-action@v4
       - uses: docker/setup-buildx-action@v4
 
