@@ -114,9 +114,13 @@ def npm_message(r: httpx.Response) -> str:
     """The error text of a refused request (never called for a 2xx upload: that holds the key)."""
     assert r.status_code >= 400
     try:
-        return str((r.json().get("error") or {}).get("message"))[:160]
+        data = r.json()
     except ValueError:
         return "(no JSON)"
+    err = data.get("error") if isinstance(data, dict) else data
+    if isinstance(err, dict):                         # NPM answers both {"error": {"message": …}} …
+        err = err.get("message")
+    return str(err)[:160]                             # … and {"error": "…"}
 
 
 def try_upload(c, h, label: str, files: dict) -> tuple[int, int]:
