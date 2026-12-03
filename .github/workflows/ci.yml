@@ -29,7 +29,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        python: ["3.12", "3.13"]
+        python: ["3.12", "3.13", "3.14", "3.15"]     # 3.12 is the minimum, 3.15 runs in the image
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v7
@@ -58,7 +58,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v7
         with:
-          python-version: "3.12"
+          python-version: "3.15"          # same as the image
       - run: pip install -e ".[web,mysql,dev]"
       - name: Tests against SQLite and MySQL (no MySQL test may be skipped)
         shell: bash          # GitHub then runs it with -eo pipefail, so a failing pytest fails the step
@@ -91,7 +91,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v7
         with:
-          python-version: "3.12"
+          python-version: "3.15"          # same as the image
       - run: pip install -e ".[web,mysql,dev]"
       - name: Prepare NPM (user, certificates, proxy hosts)
         run: python tests_live/setup_npm.py
