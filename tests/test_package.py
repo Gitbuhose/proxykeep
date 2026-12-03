@@ -108,3 +108,20 @@ def test_cli_migrate_and_status(tmp_path):
     bad = subprocess.run([sys.executable, "-m", "proxykeep", "db-status"], capture_output=True, text=True,
                          env={**env, "DB_MIGRATE": "never"})
     assert bad.returncode == 2 and "configuration error" in bad.stderr
+    # a hash mangled by Compose interpolation stops the start with a clear message, no traceback
+    bad = subprocess.run([sys.executable, "-m", "proxykeep", "serve"], capture_output=True, text=True,
+                         env={**env, "ADMIN_PASSWORD_HASH": "scrypt:32768:8:1-1-9_z"}, timeout=60)
+    assert bad.returncode == 2 and "ADMIN_PASSWORD_HASH" in bad.stderr and "Traceback" not in bad.stderr
+
+
+def test_cli_files_are_private(tmp_path):
+    env = {**os.environ, "DATA_DIR": str(tmp_path)}
+    subprocess.run([sys.executable, "-m", "proxykeep", "migrate"], capture_output=True, env=env, check=True)
+    assert oct(os.stat(tmp_path / "proxykeep.sqlite").st_mode & 0o777) == "0o600"
+
+
+def test_healthcheck_command_without_server():
+    env = {**os.environ, "LISTEN_PORT": "1"}
+    assert subprocess.run([sys.executable, "-m", "proxykeep", "healthcheck"], env=env).returncode == 1
+    env["LISTEN_PORT"] = "x"
+    assert subprocess.run([sys.executable, "-m", "proxykeep", "healthcheck"], env=env).returncode == 1

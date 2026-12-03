@@ -66,7 +66,8 @@ def test_domains_and_rewrite_target():
 
 
 def test_repr_hides_secrets():
-    s = config.load({"NPM_PASSWORD": "hidden-value-1", "APP_SECRET": "a" * 40, "ADGUARD_PASSWORD": "hidden-value-2"})
+    s = config.load({"NPM_PASSWORD": "hidden-value-1", "APP_SECRET": "a" * 40, "ADGUARD_PASSWORD": "hidden-value-2",
+                     "DATABASE_URL": "mysql+pymysql://u:hidden-value-3@db.example.org/pk"})
     text = repr(s)
     assert "hidden-value" not in text and "a" * 40 not in text
 

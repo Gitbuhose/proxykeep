@@ -55,6 +55,40 @@ def test_migrations_only_add(dialect):
             assert ADDITIVE.match(" ".join(stmt.split())), f"{mg.name}: {stmt[:60]}"
 
 
+@pytest.mark.parametrize("dialect", ["sqlite", "mysql"])
+def test_alter_stands_alone(dialect):
+    """A file with an ALTER holds nothing else, so it can be re-run after a failure."""
+    for mg in migrate.available(dialect):
+        stmts = mg.statements()
+        if any(s.lstrip().upper().startswith("ALTER") for s in stmts):
+            assert len(stmts) == 1, mg.name
+
+
+def test_parallel_migration_on_sqlite(tmp_path):
+    import threading
+    url = f"sqlite:///{tmp_path}/race.sqlite"
+    errors = []
+
+    def run():
+        e = make_engine(url)
+        try:
+            migrate.migrate(e)
+        except Exception as exc:          # pragma: no cover - only on failure
+            errors.append(exc)
+        finally:
+            e.dispose()
+
+    threads = [threading.Thread(target=run) for _ in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert errors == []
+    e = make_engine(url)
+    assert migrate.status(e)[0] == migrate.latest("sqlite")
+    e.dispose()
+
+
 def test_every_file_has_spdx_line():
     for d in ("sqlite", "mysql"):
         for entry in (resources.files("proxykeep.db") / "migrations" / d).iterdir():

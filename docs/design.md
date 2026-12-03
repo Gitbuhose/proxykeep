@@ -93,7 +93,9 @@ The tools above are a list of known problems only; nothing is copied from them.
 - **Several domains:** a switch works per certificate (all hosts on certificate A → B),
   not per domain, so it works with several domains and certificates.
 - **Operation: Docker is the main way.** One container, one process (uvicorn), one volume
-  `/data` (only needed with SQLite), shipped with ready Compose files.
+  `/data` (SQLite database and, without `APP_SECRET`, the generated `app_secret`), shipped
+  with ready Compose files. The health check (`proxykeep healthcheck`) follows
+  `LISTEN_PORT`.
 - **Later also: an official installation for an LXC** (any Debian/Ubuntu machine without
   Docker): own system user, venv under `/opt/proxykeep`, configuration in
   `/etc/proxykeep/`, systemd unit, data under `/var/lib/proxykeep`, files under
@@ -127,18 +129,27 @@ and SBOM from the workflow; cosign signatures as an option. The image runs as us
   log, so nobody who merely reaches the port first can claim the instance. Alternatively
   the hash comes from the environment (`proxykeep hash-password`).
 - **Password hashes:** scrypt from the Python standard library (n=2^15, r=8, p=1),
-  format `scrypt$n$r$p$salt$hash` – no compiled dependency (decided 2026-12-03, instead of
-  bcrypt).
+  format `scrypt:n:r:p:salt:hash` – no compiled dependency (decided 2026-12-03, instead of
+  bcrypt). No `$` in the format, because Docker Compose would interpolate it in `.env`.
+  Hashes whose parameters need more than 128 MiB are refused; at most four scrypt runs
+  at a time.
 - **Sessions** in signed cookies (HMAC-SHA256, key derived from `APP_SECRET`), HttpOnly,
   SameSite=Strict, Secure on https or with `COOKIE_SECURE=true`. They end after
   `SESSION_IDLE_HOURS` idle and at the latest `SESSION_MAX_DAYS` after sign-in; a new
-  password ends all sessions (generation counter). No sessions in the database.
+  password or signing out ends all sessions (generation counter). No sessions in the
+  database.
 - **CSRF:** a token per form (HMAC over the session and the form's path; before sign-in
   over a random cookie), plus an origin check (`Origin`, else `Referer`, must name the
   requested host). Requests without either header are refused.
-- **Brake on failures:** after 3 failed sign-ins per address or user name, waits of 5 s,
-  10 s, 20 s ... up to 5 minutes. Each failure is logged in one fixed line for CrowdSec
-  and similar tools: `proxykeep: login failed from=<ip> user="<name>"`.
+- **Brake on failures:** per address 3 free failures, then waits of 5 s, 10 s, 20 s ... up
+  to 5 minutes; per user name 10 free failures and at most 1 minute, so strangers can slow
+  the administrator down but not lock them out. The attempt is booked *before* the
+  password is checked, so parallel requests cannot slip past. Each failure is logged in
+  one fixed line for CrowdSec and similar tools:
+  `proxykeep: login failed from=<ip> user="<name>"`. Behind Docker's userland proxy all
+  clients share the gateway address (README).
+- **ADMIN_PASSWORD_HASH** creates or updates that account at every start; other accounts
+  stay and are named in a warning.
 - **Optional (later):** trust a header from a sign-in proxy in front (Authelia,
   Authentik), only when switched on explicitly and only from a configured proxy address.
 - **Private keys never go into the database, a log or onto the disk.** Upload as a text
@@ -172,8 +183,10 @@ they are always read live.
 
 **Migrations:** numbered SQL files, only adding, one folder per database
 (`migrations/sqlite/`, `migrations/mysql/`) with the same numbers, plus `schema_version`.
-MySQL does not know `ADD COLUMN IF NOT EXISTS`, so repeat safety comes from the version
-table and a `GET_LOCK` around the run.
+DDL is not transactional and MySQL 8.0 does not know `ADD COLUMN IF NOT EXISTS`. So a file
+holds either only `CREATE ... IF NOT EXISTS` statements or exactly one `ALTER TABLE ...
+ADD` – a file that failed half-way can run again (enforced by a test). `GET_LOCK` on
+MySQL and an flock next to the SQLite file keep two processes from migrating at once.
 
 - `DB_MIGRATE=auto` (default): apply at start-up; the database user needs `CREATE`,
   `ALTER`, `INDEX`.
@@ -263,6 +276,9 @@ table and a `GET_LOCK` around the run.
 - **Image registry:** `ghcr.io`, Docker Hub as a mirror later.
 - **Password hashes:** scrypt (standard library) instead of bcrypt.
 - **Lint:** ruff (in the `dev` extra and in CI).
+- **Supply chain:** Dependabot keeps actions, base image and Python packages current.
+  Pinning actions by SHA, the base image by digest and Python packages by hash is part of
+  the security review before v0.1.
 - **First start:** setup page protected by a setup code from the container log.
 - **Licence:** GPL-3.0-or-later (`LICENSE`, `license = "GPL-3.0-or-later"` in
   `pyproject.toml`, SPDX line in the source files).

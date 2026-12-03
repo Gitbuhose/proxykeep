@@ -31,7 +31,7 @@ def limited(tmp_path):
             conn.execute(text(f"DROP TABLE IF EXISTS {t}"))
     migrate.migrate(admin)                                      # as admin, like `proxykeep migrate`
     url = make_url(MYSQL_URL)
-    db, host = url.database, url.host
+    db, host = url.database, "%"        # the CI runner reaches the service container via a bridge address
     user, pw = "pk_limited", secrets.token_hex(12)
     with admin.begin() as conn:
         conn.execute(text(f"DROP USER IF EXISTS '{user}'@'{host}'"))

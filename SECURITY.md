@@ -21,6 +21,9 @@ Until version 1.0, only the newest release and `main` receive fixes.
 - Private keys never go into the database, a log or onto the disk.
 - Responses from NPM are never logged or shown raw (they can contain private keys).
 - Credentials come only from environment variables or `*_FILE` secret files.
-- Every state-changing request needs a signed-in session, a per-form token and a matching
-  `Origin` (or `Referer`) header.
+- Every request that changes data needs a signed-in session (or, for sign-in and setup, a
+  pre-sign-in cookie), a per-form token and a matching `Origin` (or `Referer`) header. The
+  only exception is the language switch, which sets a cookie and nothing else.
+- Failed sign-ins are slowed down per address and per user name; signing out ends all
+  sessions of the account.
 - The container runs as an unprivileged user and writes only to `/data`.

@@ -78,6 +78,25 @@ def test_login_logout_and_wrong_password(settings_factory, caplog):
     assert c.get("/").headers["location"] == "/login"
 
 
+def test_logout_ends_copied_sessions(settings_factory):
+    c = make_client(settings_factory())
+    setup_account(c)
+    copied = c.cookies.get("pk_session")
+    page = c.get("/")
+    c.post("/logout", data={"csrf_token": token(page.text, "/logout")})
+    c.cookies.set("pk_session", copied)
+    assert c.get("/").headers["location"] == "/login"
+
+
+def test_env_hash_warns_about_other_accounts(settings_factory, caplog):
+    c = make_client(settings_factory())
+    setup_account(c)
+    caplog.set_level(logging.WARNING, logger="proxykeep.web")
+    make_client(settings_factory(ADMIN_USER="ops", ADMIN_PASSWORD_HASH=auth.hash_password(PASSWORD)),
+                engine=c.app.state.pk.engine)
+    assert "these accounts can still sign in: admin" in caplog.text
+
+
 def test_throttle_after_failures(settings_factory):
     c = make_client(settings_factory())
     setup_account(c)

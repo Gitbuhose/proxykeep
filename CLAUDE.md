@@ -13,8 +13,9 @@
   no inline scripts or styles (the Content-Security-Policy forbids them).
 - Database: SQLite by default, MySQL 8.0+ optional. Migrations only add (`CREATE TABLE IF
   NOT EXISTS`, `ALTER TABLE ... ADD`), one numbered file per database in
-  `proxykeep/db/migrations/{sqlite,mysql}/`, same numbers in both. Every change is tested
-  against both databases. Times are stored as UTC.
+  `proxykeep/db/migrations/{sqlite,mysql}/`, same numbers in both; a file with an `ALTER`
+  holds nothing else. Every change is tested against both databases. Times are stored as
+  UTC.
 - Secrets: private keys never go into the database, a log or onto the disk. NPM answers
   are never logged or shown raw. Credentials only from environment variables or
   `*_FILE`.

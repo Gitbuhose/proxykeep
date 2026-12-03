@@ -15,12 +15,23 @@ application refuses to start, and someone with an admin account runs
 
 A schema newer than the code is accepted with a warning: migrations only add, so older
 code still finds everything it knows.
+
+DDL is not transactional (MySQL commits it at once, SQLite runs it outside a
+transaction), and MySQL 8.0 has no `ADD COLUMN IF NOT EXISTS`. So a file holds either
+only `CREATE ... IF NOT EXISTS` statements (safe to repeat) or exactly one `ALTER TABLE
+... ADD` statement; a file that failed half-way can then simply run again.
+tests/test_migrate.py enforces this. Two processes never migrate at once: MySQL uses
+GET_LOCK, SQLite an flock on `<database file>.migrate-lock`.
 """
 
 from __future__ import annotations
 
+import fcntl
 import logging
+import os
 import re
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from importlib import resources
 
@@ -102,11 +113,26 @@ def status(engine: Engine) -> tuple[int, int]:
         return current_version(conn), latest(dialect_folder(conn))
 
 
+@contextmanager
+def _sqlite_lock(engine: Engine) -> Iterator[None]:
+    if engine.dialect.name != "sqlite":
+        yield
+        return
+    path = f"{engine.url.database}.migrate-lock"
+    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+
 def migrate(engine: Engine) -> list[int]:
     """Apply every missing migration; returns the numbers applied."""
     dialect = dialect_folder(engine)
     applied: list[int] = []
-    with engine.connect() as conn:
+    with _sqlite_lock(engine), engine.connect() as conn:
         if dialect == "mysql":
             got = conn.execute(text("SELECT GET_LOCK(:n, 60)"), {"n": LOCK_NAME}).scalar()
             if got != 1:

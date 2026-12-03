@@ -10,15 +10,22 @@ from proxykeep.web import auth
 
 def test_hash_and_verify():
     h = auth.hash_password("correct horse battery")
-    assert h.startswith("scrypt$32768$8$1$")
+    assert h.startswith("scrypt:32768:8:1:") and "$" not in h        # no "$" for Compose
     assert auth.verify_password("correct horse battery", h)
     assert not auth.verify_password("correct horse batterY", h)
     assert auth.hash_password("correct horse battery") != h        # random salt
 
 
-@pytest.mark.parametrize("bad", ["", "bcrypt$x", "scrypt$1024$8$1$AAAA$AAAA",
-                                 "scrypt$4194304$8$1$" + "A" * 22 + "$" + "A" * 43,   # n too large
-                                 "scrypt$32768$8$1$!!$!!", "scrypt$30000$8$1$" + "A" * 22 + "$" + "A" * 43])
+SALT, DIGEST = "A" * 22, "A" * 43
+
+
+@pytest.mark.parametrize("bad", ["", "bcrypt:x", f"scrypt:1024:8:1:{SALT}:{DIGEST}",
+                                 f"scrypt:4194304:8:1:{SALT}:{DIGEST}",       # n too large
+                                 f"scrypt:131072:8:1:{SALT}:{DIGEST}",        # needs more than MAXMEM
+                                 f"scrypt:65536:16:1:{SALT}:{DIGEST}",        # likewise
+                                 "scrypt:32768:8:1:!!:!!", f"scrypt:30000:8:1:{SALT}:{DIGEST}",
+                                 f"scrypt$32768$8$1${SALT}${DIGEST}",         # old separator
+                                 "scrypt:32768:8:1-1-9_z"])                   # what Compose made of a "$" hash
 def test_bad_hashes(bad):
     with pytest.raises(auth.AuthError):
         auth.parse_hash(bad)
@@ -67,9 +74,8 @@ def test_throttle_grows_and_forgets():
     now = [0.0]
     t = auth.Throttle(clock=lambda: now[0])
     for _ in range(3):
-        assert t.wait("ip:a") == 0
-        t.failed("ip:a")
-    assert t.wait("ip:a") == pytest.approx(5)
+        assert t.attempt("ip:a") == 0
+    assert t.attempt("ip:a") == pytest.approx(5)          # refused, nothing booked
     t.failed("ip:a")
     assert t.wait("ip:a") == pytest.approx(10)
     assert t.wait("ip:b") == 0
@@ -78,6 +84,35 @@ def test_throttle_grows_and_forgets():
     t.failed("ip:c")
     t.succeeded("ip:c")
     assert t.wait("ip:c") == 0
+
+
+def test_throttle_user_key_is_milder():
+    now = [0.0]
+    t = auth.Throttle(clock=lambda: now[0])
+    for i in range(10):                                      # ten addresses, one name
+        assert t.attempt(f"ip:{i}", "user:admin") == 0
+    assert t.attempt("ip:99", "user:admin") == pytest.approx(5)
+    for _ in range(10):
+        t.failed("user:admin")
+    assert t.wait("user:admin") == pytest.approx(60)       # capped at a minute, never locked out for long
+
+
+def test_throttle_counts_parallel_attempts():
+    import threading
+    t = auth.Throttle()
+    barrier = threading.Barrier(30)
+    results = []
+
+    def go():
+        barrier.wait()
+        results.append(t.attempt("ip:x", "user:admin"))
+
+    threads = [threading.Thread(target=go) for _ in range(30)]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join()
+    assert sum(1 for r in results if r == 0) == 3
 
 
 def test_failure_line_is_fixed_and_sanitised(caplog):
@@ -100,6 +135,10 @@ def test_app_secret_file(tmp_path):
     assert len(a) >= 32 and oct(os.stat(tmp_path / "app_secret").st_mode & 0o777) == "0o600"
     assert auth.load_app_secret(None, str(tmp_path)) == a
     assert auth.load_app_secret("z" * 40, str(tmp_path)) == b"z" * 40
+    (tmp_path / "app_secret").write_text("short\n")
+    b = auth.load_app_secret(None, str(tmp_path))
+    assert len(b) >= 32 and b != b"short"
+    assert [p.name for p in tmp_path.iterdir()] == ["app_secret"]
 
 
 def test_env_admin_sync(engine):

@@ -65,6 +65,13 @@ def _startup(settings: Settings, engine: Engine | None) -> tuple[Engine, str | N
     result = auth.sync_env_admin(engine, settings.admin_user, settings.admin_password_hash)
     if result in ("created", "updated"):
         log.info("admin account %r %s from ADMIN_PASSWORD_HASH", settings.admin_user, result)
+    if result:
+        with engine.connect() as conn:
+            others = auth.other_accounts(conn, settings.admin_user)
+        if others:
+            log.warning("ADMIN_PASSWORD_HASH is set for %r, but these accounts can still sign in: %s "
+                        "(remove them from the database if they are no longer wanted)",
+                        settings.admin_user, ", ".join(others))
     with engine.connect() as conn:
         need_setup = not auth.has_account(conn)
     code = None
@@ -248,13 +255,13 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
             return render(request, "setup.html", {"name": name, "error": error, "error_params": params},
                           status=status, pre=pre)
 
-        wait = state.throttle.wait(f"ip:{ip}")
+        wait = state.throttle.attempt(f"ip:{ip}")          # booked as a failure until it succeeds
         if wait > 0:
             return again("error.wait", 429, seconds=int(wait) + 1)
         if not auth.check_setup_code(code, state.setup_code):
-            state.throttle.failed(f"ip:{ip}")
             auth.log_failure(ip, "(setup)")
             return again("error.setup_code", 401)
+        state.throttle.succeeded(f"ip:{ip}")               # right code: typos below cost no waiting
         if not USER_RE.match(name):
             return again("error.user_name")
         if password != confirm:
@@ -271,7 +278,6 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
         except IntegrityError:
             return redirect("/login")
         state.setup_code = None
-        state.throttle.succeeded(f"ip:{ip}")
         log.info("admin account %r created via setup", name)
         with engine.connect() as conn:
             acc = auth.get_account(conn, name)
@@ -295,7 +301,7 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
         ip = client_ip(request)
         name = name.strip()[:64]
         keys = (f"ip:{ip}", f"user:{name.lower()}")
-        wait = state.throttle.wait(*keys)
+        wait = state.throttle.attempt(*keys)                # booked as a failure until it succeeds
         if wait > 0:
             return render(request, "login.html", {"name": name, "error": "error.wait",
                                                   "error_params": {"seconds": int(wait) + 1}}, status=429, pre=pre)
@@ -307,7 +313,6 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
         else:
             ok = auth.verify_password(password, acc.password_hash)
         if not ok:
-            state.throttle.failed(*keys)
             auth.log_failure(ip, name)
             return render(request, "login.html", {"name": name, "error": "error.login"}, status=401, pre=pre)
         state.throttle.succeeded(*keys)
@@ -317,11 +322,15 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
 
     @app.post("/logout")
     def logout(request: Request, csrf_token: str = Form("")):
+        """Sign-out ends every session of the account (generation + 1), so a copied
+        cookie is worthless afterwards."""
         sess = current(request)
         if sess is not None:
             if not same_origin(request) or not state.csrf.check(auth.session_binding(sess[0]), "/logout",
                                                                 csrf_token):
                 return forbidden(request)
+            with engine.begin() as conn:
+                auth.end_sessions(conn, sess[1].name)
         response = redirect("/login")
         response.delete_cookie(SESSION_COOKIE, path="/")
         return response

@@ -68,6 +68,14 @@ With a MySQL container in the same stack, also fetch `compose.mysql.yaml`, add
   NPM interface). This is NPM's behaviour; keep NPM's logs private.
 - AdGuard Home has no permission levels. ProxyKeep reads its password from a secret file
   only.
+- **Sign-in protection:** after 3 failed attempts from one address, each further attempt
+  waits (5 s, doubling up to 5 minutes); per user name the brake starts after 10 failures
+  and waits at most a minute. Every failure is logged as
+  `proxykeep: login failed from=<ip> user="<name>"` for CrowdSec or fail2ban. Signing out
+  ends all sessions of the account. Where Docker publishes the port through its userland
+  proxy (rootless Docker, Docker Desktop, some IPv6 set-ups), ProxyKeep sees the Docker
+  gateway as the client address for everyone; use host networking or a macvlan address
+  if you rely on per-address limits.
 
 ## Configuration
 
@@ -85,10 +93,11 @@ them all with comments. Passwords can be given as files (`NPM_PASSWORD_FILE`,
 | `REWRITE_TARGET` | `npm.<first domain>` | host name new DNS rewrites point to |
 | `DATABASE_URL` | SQLite in `/data` | or `mysql+pymysql://user@host:3306/db` (MySQL 8.0+) |
 | `DB_MIGRATE` | `auto` | `off`: only check the schema, migrate by hand |
-| `ADMIN_USER`, `ADMIN_PASSWORD_HASH` | `admin`, – | sign-in from the environment instead of the setup page |
+| `ADMIN_USER`, `ADMIN_PASSWORD_HASH` | `admin`, – | sign-in from the environment instead of the setup page (hash from `proxykeep hash-password`) |
 | `APP_SECRET` | generated in `/data` | signs session cookies (at least 32 characters) |
 | `COOKIE_SECURE` | `auto` | `true` when a TLS proxy sits in front |
 | `TZ` | `UTC` | time zone for display; the database always stores UTC |
+| `LISTEN_PORT` | `8080` | port inside the container (the health check follows it) |
 
 ### Database
 
@@ -96,10 +105,14 @@ SQLite in the `/data` volume needs no setup. To use a MySQL server you already h
 create a database with `utf8mb4` and set `DATABASE_URL`; the password goes into
 `DATABASE_PASSWORD_FILE`, never into the URL. With `DB_MIGRATE=auto` the database user
 needs `CREATE, ALTER, INDEX` as well; with `DB_MIGRATE=off`, `SELECT, INSERT, UPDATE` are
-enough and migrations are run by an admin account:
+enough and migrations are run by an admin account, its password in a file of its own:
 
 ```sh
-docker compose run --rm -e DATABASE_URL=... -e DATABASE_PASSWORD=... proxykeep proxykeep migrate
+docker compose run --rm \
+  -e DATABASE_URL=mysql+pymysql://dbadmin@db.example.org:3306/proxykeep \
+  -e DATABASE_PASSWORD_FILE=/run/secrets/db_admin_password \
+  -v ./secrets/db_admin_password:/run/secrets/db_admin_password:ro \
+  proxykeep proxykeep migrate
 ```
 
 MySQL 8.0 and newer are tested. MariaDB is not promised; fixes for it are welcome.

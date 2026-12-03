@@ -10,6 +10,7 @@ Commands:
     hash-password  print a hash for ADMIN_PASSWORD_HASH (password from the terminal or stdin)
     set-password   set the password of an account in the database (creates it if missing)
     check          run the connection test against NPM and the DNS provider
+    healthcheck    exit 0 if the web application answers on LISTEN_PORT (container health check)
     version        print the version
 """
 
@@ -43,7 +44,6 @@ def cmd_serve(settings: config.Settings, _args) -> int:
     import uvicorn
 
     from proxykeep.web.app import create_app
-    os.umask(0o077)            # database, WAL files and app_secret readable only by the service user
     app = create_app(settings)
     uvicorn.run(app, host=settings.listen_host, port=settings.listen_port, log_config=None, access_log=True,
                 proxy_headers=False, server_header=False)
@@ -128,10 +128,24 @@ COMMANDS = {
 }
 
 
+def cmd_healthcheck() -> int:
+    """Ask /healthz on LISTEN_PORT, without any proxy from the environment."""
+    import urllib.request
+    port = os.environ.get("LISTEN_PORT", "8080").strip() or "8080"
+    if not port.isdigit():
+        return 1
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(f"http://127.0.0.1:{port}/healthz", timeout=4) as resp:  # noqa: S310 - fixed local URL
+            return 0 if resp.status == 200 else 1
+    except OSError:
+        return 1
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="proxykeep", description="ProxyKeep " + __version__)
     sub = parser.add_subparsers(dest="command", required=True)
-    for name in ("serve", "migrate", "db-status", "hash-password", "check", "version"):
+    for name in ("serve", "migrate", "db-status", "hash-password", "check", "healthcheck", "version"):
         sub.add_parser(name)
     sp = sub.add_parser("set-password")
     sp.add_argument("--user", help="account name (default: ADMIN_USER)")
@@ -140,6 +154,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "version":
         print(__version__)
         return 0
+    if args.command == "healthcheck":
+        return cmd_healthcheck()
+    os.umask(0o077)       # database, WAL files and app_secret readable only by the service user
     logsetup.setup()
     if args.command == "hash-password":
         return cmd_hash_password(None, args)
@@ -149,6 +166,12 @@ def main(argv: list[str] | None = None) -> int:
     except config.ConfigError as exc:
         print(f"configuration error: {exc}", file=sys.stderr)
         return EXIT_CONFIG
+    except ValueError as exc:
+        from proxykeep.web.auth import AuthError
+        if isinstance(exc, AuthError):            # e.g. a mangled ADMIN_PASSWORD_HASH
+            print(f"configuration error: ADMIN_PASSWORD_HASH: {exc}", file=sys.stderr)
+            return EXIT_CONFIG
+        raise
     except Exception as exc:
         from proxykeep.db.migrate import SchemaOutdated
         if isinstance(exc, SchemaOutdated):

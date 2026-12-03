@@ -93,7 +93,7 @@ def _int(env: Mapping[str, str], name: str, default: int, lo: int, hi: int) -> i
 @dataclass(frozen=True)
 class Settings:
     data_dir: str = "/data"
-    database_url: str = "sqlite:////data/proxykeep.sqlite"
+    database_url: str = field(default="sqlite:////data/proxykeep.sqlite", repr=False)   # may hold a password
     database_password: str | None = field(default=None, repr=False)
     db_migrate: str = "auto"
 
