@@ -5,7 +5,8 @@ Runs after test_switch_live.py (file order).
 1. Measures NPM's certificate API directly, as the non-admin user: what the upload
    answers (only the names of its fields are printed – it holds the key), which keys and
    certificates NPM refuses, whether the chain part may be left out, what the read-back
-   holds, and whether that user may delete.
+   holds, and whether that user may delete. (A key with a password is not sent: it
+   crashes NPM's backend.)
 2. Through the web interface: create → upload (a fullchain.pem with root in one field) →
    preview → switch two hosts → TLS probe → undo.
 3. Deletes the two certificates setup_npm.py gave two minutes of validity, after they
@@ -171,8 +172,9 @@ def test_measure_the_certificate_api():
             ec.SECP256R1())), pem(INTER)))
         created.append(cid)
         assert status >= 400
-        cid, status = try_upload(c, h, "encrypted-key", files_for(pem(lf), key_pem(good, b"ci-pass"), pem(INTER)))
-        created.append(cid)
+        # Not sent again: a key with a password made NPM 2.17.1's backend wait for the passphrase,
+        # crash after ~12 s ("Validation timed out") and restart, answering 502 meanwhile
+        # (measured 2026-12-03, docs/design.md). ProxyKeep refuses such keys before NPM.
         expired_key = ec.generate_private_key(ec.SECP256R1())
         cid, status = try_upload(c, h, "expired", files_for(pem(make_leaf(expired_key, days=-1, start=-30)),
                                                             key_pem(expired_key), pem(INTER)))

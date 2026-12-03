@@ -515,6 +515,13 @@ NPM refuses the other because a redirection host the user cannot see uses it.
   request); NPM also writes it into its own log (also when uploading through the NPM
   interface) – mentioned in the README. NPM checks itself that the certificate has not
   expired and that the key fits, and sets `domain_names` to the certificate's CN only.
+  The `intermediate_certificate` part may be left out (measured: 200). Refusals come as
+  400 with a text (measured: parts without a file name "No files were uploaded"; wrong
+  key "Certificate does not match the Certificate Key").
+- **A private key with a password crashes NPM 2.17.1's backend** (measured in CI
+  2026-12-03): openssl waits for the passphrase, after ~12 s the backend dies with an
+  uncaught "Validation timed out … passphrase-protected" and is restarted ~3 s later;
+  meanwhile NPM answers 502. ProxyKeep refuses such keys before NPM sees them.
 - `DELETE` of a custom certificate is only a soft delete; `privkey.pem` stays on the NPM
   host. `DELETE` refuses while any host uses the certificate (also host types the user
   may not read).
