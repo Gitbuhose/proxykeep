@@ -204,3 +204,51 @@ def test_secret_never_shows():
     import pickle
     with pytest.raises(TypeError):
         pickle.dumps(s)
+
+
+def test_extra_certificates_must_be_cross_signs():
+    """A certificate with a CA's name but another key (or expired) is not sent; a real
+    cross-sign of the root (same key, other issuer) is."""
+    from proxykeep.certcheck import TrustStore
+    rk, ak, lk, other, oldk = (ec.generate_private_key(ec.SECP256R1()) for _ in range(5))
+    root = _ca("Own Root", rk)
+    a = _ca("Own A", ak, root, rk)
+    lf = keyed_leaf(lk, issuer=a, issuer_key=ak)
+    bogus = (x509.CertificateBuilder().subject_name(a.subject)
+             .issuer_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "Nobody")]))
+             .public_key(other.public_key()).serial_number(x509.random_serial_number())
+             .not_valid_before(NOW - timedelta(days=30)).not_valid_after(NOW - timedelta(days=1))
+             .sign(other, hashes.SHA256()))
+    old_root = _ca("Old Root", oldk)
+    cross = (x509.CertificateBuilder().subject_name(root.subject).issuer_name(old_root.subject)
+             .public_key(rk.public_key()).serial_number(x509.random_serial_number())
+             .not_valid_before(NOW - timedelta(days=1)).not_valid_after(NOW + timedelta(days=300))
+             .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
+             .sign(oldk, hashes.SHA256()))
+    tr = TrustStore((root,), 0, 1)
+    c = check(pem(lf), pem(a) + pem(bogus), key_text(lk), tr=tr)
+    assert c.ok and c.chain_pem == pem(a) and [h.key for h in c.hints] == ["extra_dropped"]
+    c = check(pem(lf), pem(a) + pem(cross), key_text(lk), tr=tr)
+    assert c.ok and c.chain_pem == pem(a) + pem(cross) and c.hints == []
+
+
+def test_key_size_limits():
+    block = key_pem()
+    lines = block.splitlines()
+    padded = "\n".join([lines[0], *(lines[1:-1] * 6), lines[-1]])            # > 8 KiB, still one block
+    assert len(padded) > upload.MAX_KEY_BLOCK
+    c = check(pem(leaf(days_left=150)), chain_pem(), padded)
+    assert keys(c) == ["key_large"]
+    import time
+    start = time.monotonic()
+    c = check(pem(leaf(days_left=150)), chain_pem(), "-----BEGIN PRIVATE KEY-----\n" * 2300)
+    assert keys(c) == ["key_many"] and time.monotonic() - start < 0.5
+    start = time.monotonic()
+    c = check(pem(leaf(days_left=150)), chain_pem(), "-----BEGIN PRIVATE KEY-----" + "A" * 60000)
+    assert keys(c) == ["key_unreadable"] and time.monotonic() - start < 0.5
+
+
+def test_name_with_pem_text():
+    c = check(pem(leaf(days_left=150)), chain_pem(), key_pem(), name="-----BEGIN PRIVATE KEY----- MIIEvQIBADAN")
+    assert keys(c) == ["key_wrong_field"]
+    assert upload.clean_name("a\u202eb\u200bc\u2066d") == "a b c d"

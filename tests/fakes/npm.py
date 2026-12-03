@@ -63,6 +63,7 @@ class FakeNpm:
         self.keys: list[str] = []                          # every key NPM received (tests search for it)
         self.upload_fail: int | None = None                # answer uploads with this status
         self.create_fail: int | None = None
+        self.create_lost: str | None = None                # "timeout" or "protocol": created, answer lost
         self.delete_fail: int | None = None
         self.mangle_chain = False                          # store a different chain than sent
         self.get_cert_fail: set[int] = set()
@@ -202,6 +203,10 @@ class FakeNpm:
              "owner_user_id": 2, "provider": body["provider"], "nice_name": body.get("nice_name", ""),
              "domain_names": [], "expires_on": None, "meta": {}}
         self.certs.append(c)
+        if self.create_lost == "timeout":
+            raise httpx.ReadTimeout("answer lost", request=request)
+        if self.create_lost == "protocol":
+            return httpx.Response(201, content=b"<html>proxy error</html>")
         return httpx.Response(201, json=c)
 
     def _parts(self, request: httpx.Request) -> dict[str, tuple[str | None, str, bytes]]:

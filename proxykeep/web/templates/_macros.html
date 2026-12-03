@@ -62,6 +62,7 @@
 {% if a.message %}{{ t(a.message, **tr_params(a.params)) }}{% endif %}
 {%- if a.params.error and a.params.error not in ('internal', 'mismatch') and a.message != 'delete.msg.in_use' %} ({{ t('err.' ~ a.params.error, status=a.params.status) }}){% endif %}
 {%- if a.params.cleanup %} {{ t('upload.cleanup.' ~ a.params.cleanup, id=a.params.id) }}{% endif %}
+{%- if a.params.files_left %} {{ t('delete.files_left', id=a.params.id) }}{% endif %}
 {%- endmacro %}
 
 {% macro action_status(a, stale) -%}

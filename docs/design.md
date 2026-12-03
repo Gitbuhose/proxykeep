@@ -396,38 +396,44 @@ have no name, so a file is never sent, and are cleared after reading; a file wit
 certificates is split up; DER and files over 64 KB are refused in the browser). The
 upload route reads the body itself instead of through `Form()`: only
 `application/x-www-form-urlencoded` (415 otherwise – Starlette may write multipart file
-parts to a temporary file), at most 512 KiB (413, by `Content-Length` and counted while
-reading), each of the five fields at most once, parsed in memory; the raw bytes are
-overwritten afterwards. The key goes into a `Secret` at once (`repr` "<redacted>",
+parts to a temporary file; tested that `Request.form()` is never called), at most 512 KiB
+(413, by `Content-Length` and counted while reading), each of the five fields at most
+once, parsed in memory. The key goes into a `Secret` at once (`repr` "<redacted>",
 cannot be pickled) and from there only into the multipart part to NPM. Python cannot
 overwrite a string, so it lives in the process memory until the request ends – never in
 the database, a log, a file or an answer. After a failed check the page comes back with
 name, certificate and chain (certificate blocks only: a key pasted into the wrong field
-is dropped), never the key. Answers are `no-store` (all pages are). Tested: the key
-appears in no answer, no log record, no database row (and not in the SQLite file), and
-nothing lands in the temporary folder.
+is dropped; a name holding PEM text is refused and not echoed), never the key. Answers
+are `no-store` (all pages are). Tested: the key appears in no answer, no log record
+(also when an exception carries it), no database row and not in the SQLite file.
 
 **Checks before NPM sees anything** (`upload.check`): each field at most 64 KB; name at
 most 100 characters (control characters become spaces; empty = first name of the
-certificate without `*.` plus its start date, `example.org_2026-12-01`); no private key in
-the certificate or chain field; the first certificate in the certificate field is the
+certificate without `*.` plus its start date, `example.org_2026-12-01`; control and
+format characters such as bidi overrides become spaces); no private key or PEM text in
+the name, certificate or chain field; the first certificate in the certificate field is the
 server certificate (`CA:TRUE` there is an error), every further one there or in the chain
 field counts as chain; exactly one private key, without a password (`cryptography` raises
-`TypeError` for an encrypted PKCS#8 or traditional key), readable, RSA from 2048 bits or
-EC P-256/P-384 (decided 2026-12-03; Ed25519 and others are refused – browsers do not
-accept Ed25519 server certificates), with the certificate's public key; valid now; the
+`TypeError` for an encrypted PKCS#8 or traditional key), readable, RSA from 2048 to
+8192 bits or EC P-256/P-384 (decided 2026-12-03; NPM itself accepts Ed25519 – measured –
+but browsers do not accept Ed25519 server certificates), with the certificate's public
+key. The key block is found in linear time and may be at most 8 KiB (loading checks the
+key: RSA-8192 took 3.5 s; a regular expression from BEGIN to END was quadratic on
+crafted input); valid now; the
 chain as before a switch (`certcheck.verify_chain`). **No fixed names required**
 (decided 2026-12-03, unlike HomeKeep's `*.<domain>` and `<domain>`): ProxyKeep handles
 several domains, and the preview shows which hosts the certificate covers.
 
 What goes to NPM: the server certificate and the chain in the order of the path found,
-then cross-signed certificates the path did not use; self-signed roots are left out
-(the clients' trust store holds them). Without any chain the `intermediate_certificate`
-part is left out.
+then cross-signs the path did not use – only if they are valid and carry the key of a CA
+on the path or of the anchor; any other certificate with a CA's name is left out with a
+hint. Self-signed roots are left out (the clients' trust store holds them). Without any
+chain the `intermediate_certificate` part is left out (NPM accepts that, measured).
 
 **Hints that do not stop the upload** (decided 2026-12-03): not valid longer than the
 main certificate (the switch still asks for "longer"), the same certificate (SHA-256) is
-already in NPM, chain reordered, root left out, covers none of the proxy hosts' names.
+already in NPM, chain reordered, root left out, an odd certificate left out, covers none
+of the proxy hosts' names.
 They are stored with the log row and shown in the preview.
 
 **Upload** (`upload.run`): log row `running` (name, SHA-256, expiry, hints) → `POST
@@ -438,9 +444,16 @@ file name). NPM's answer echoes the uploaded fields – the key included (source
 2.17.1) – so only its status is looked at (`request_done`, never decoded; tested). →
 `GET …/{id}`: the certificate and the chain must be the ones sent. If any step after
 creating fails, an unexpected exception or a failure to log the id included, the entry
-is deleted again; if that fails too, the message names it ("delete #N in NPM by hand").
-A row left in `running` longer than five minutes (four NPM calls of at most 30 s) is
-"not finished" on `/runs` and the overview, with the NPM id to look at. No lock: an
+is deleted again (a 404 counts as gone); if that fails too, the message names it ("delete
+#N in NPM by hand"). After a failure past the upload itself the message adds that NPM's
+delete leaves the files with the key in `/data/custom_ssl/npm-<id>/`. If the answer to
+the create was lost (timeout, not JSON), the certificates are listed once and an entry
+that is new since the page was read, carries our name and is still empty is deleted.
+If writing the log fails at the end, the browser still gets the result (the row stays
+`running` and names the entry). Log times come from the database clock on MySQL. A row
+left in `running` longer than five minutes (sign-in, create, upload, read-back, delete,
+each at most 30 s) is "not finished" on `/runs` and the overview, with the NPM id to look
+at. The preview shows the upload message only for a successful upload. No lock: an
 upload changes no host.
 
 **Clean-up** (taken over from HomeKeep): a certificate may be deleted if it is an own
@@ -454,8 +467,12 @@ the NPM host. No lock: a switch or undo never takes an expired certificate as ta
 NPM refuses while a host still uses it.
 
 **Live test** (CI `npm-live`, `tests_live/test_upload_live.py`): measures the certificate
-API as the non-admin user (upload answer by field names only, read-back, refusals, key
-types, the upload without chain part, deleting), then through the web interface: a
+API as the non-admin user (measured on 2.17.1: the upload answer holds `certificate`,
+`certificate_key` and – if sent – `intermediate_certificate`; read-back and list hold no
+key; `domain_names` becomes the CN; without chain part 200; parts without file names,
+a wrong key and an expired certificate 400; RSA 2048/4096, EC P-256 as SEC1, P-384 and
+Ed25519 accepted; the non-admin may delete unused entries; a key with a password is not
+sent, it crashes NPM's backend, see "Known traps"), then through the web interface: a
 `fullchain.pem` with root in one field (own CA added to `EXTRA_CA_FILE`) → preview →
 switch of an enabled and a disabled host → TLS probe → undo; then deletes the two
 certificates `setup_npm.py` gave two minutes of validity once they expired – one goes,

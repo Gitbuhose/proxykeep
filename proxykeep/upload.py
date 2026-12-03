@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import logging
 import re
+import unicodedata
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -38,7 +39,7 @@ from sqlalchemy import Engine
 
 from proxykeep import certactions, certcheck, certs
 from proxykeep.certcheck import Problem
-from proxykeep.providers import ProviderError
+from proxykeep.providers import NOT_FOUND, PROTOCOL, TIMEOUT, ProviderError
 from proxykeep.providers.npm import NpmClient
 from proxykeep.secret import Secret
 
@@ -46,12 +47,12 @@ log = logging.getLogger("proxykeep.upload")
 
 MAX_FIELD = 64 * 1024            # characters per field (a fullchain.pem is 5–8 KB)
 MAX_NAME = 100
+MAX_KEY_BLOCK = 8 * 1024         # an RSA-8192 key in PEM is about 6.4 KB
 MIN_RSA = 2048
+MAX_RSA = 8192                   # loading checks the key: 8192 bits took 3.5 s, more is not worth it
 EC_CURVES = {"secp256r1": "P-256", "secp384r1": "P-384"}
 
-KEY_RE = re.compile(r"-----BEGIN ([A-Z0-9 ]*PRIVATE KEY)-----.*?-----END \1-----", re.DOTALL)
-ANY_KEY_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")
-CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
+ANY_KEY_RE = re.compile(r"-----BEGIN ([A-Z0-9 ]{0,40}PRIVATE KEY)-----")
 
 
 @dataclass(frozen=True)
@@ -88,16 +89,33 @@ def default_name(info: certs.CertInfo) -> str:
 
 
 def clean_name(text: str) -> str:
-    return " ".join(CONTROL_RE.sub(" ", text).split())
+    """Control and format characters (bidi overrides, zero width) become spaces."""
+    return " ".join("".join(" " if unicodedata.category(ch) in ("Cc", "Cf") else ch for ch in text).split())
+
+
+def name_shows_pem(text: str) -> bool:
+    """A name that holds PEM text: a key pasted into the wrong field. Never echoed or used."""
+    return "-----BEGIN" in text or "PRIVATE KEY" in text.upper()
 
 
 def _load_key(key_text: str) -> tuple[object | None, str | None, Problem | None]:
-    blocks = [m.group(0) for m in KEY_RE.finditer(key_text)]
-    if not blocks:
+    """Find the key block in linear time (a regular expression spanning BEGIN to END is
+    quadratic on crafted input) and load it."""
+    starts = []
+    for m in ANY_KEY_RE.finditer(key_text):
+        starts.append(m)
+        if len(starts) > 1:
+            return None, None, Problem("key_many")
+    if not starts:
         return None, None, Problem("key_missing")
-    if len(blocks) > 1:
-        return None, None, Problem("key_many")
-    block = blocks[0]
+    m = starts[0]
+    end_marker = f"-----END {m.group(1)}-----"
+    end = key_text.find(end_marker, m.end())
+    if end < 0:
+        return None, None, Problem("key_unreadable")
+    block = key_text[m.start():end + len(end_marker)]
+    if len(block) > MAX_KEY_BLOCK:
+        return None, None, Problem("key_large", {"max": MAX_RSA})
     try:
         key = serialization.load_pem_private_key(block.encode("ascii"), password=None)
     except TypeError:                                  # "password was not given but the key is encrypted"
@@ -109,6 +127,8 @@ def _load_key(key_text: str) -> tuple[object | None, str | None, Problem | None]
 
 def _key_problem(key) -> Problem | None:
     if isinstance(key, rsa.RSAPrivateKey):
+        if key.key_size > MAX_RSA:
+            return Problem("key_large", {"max": MAX_RSA})
         return Problem("key_weak", {"bits": key.key_size}) if key.key_size < MIN_RSA else None
     if isinstance(key, ec.EllipticCurvePrivateKey):
         return None if key.curve.name in EC_CURVES else Problem("key_type", {"type": f"EC {key.curve.name}"})
@@ -145,11 +165,13 @@ def check(name: str, certificate: str, chain: str, key: Secret, trust: certcheck
     if problems:
         return Checked(problems)
     name = clean_name(name)
+    certificate, chain, key_text = normalise(certificate), normalise(chain), normalise(key.reveal())
+    if ANY_KEY_RE.search(certificate) or ANY_KEY_RE.search(chain) or name_shows_pem(name):
+        problems.append(Problem("key_wrong_field"))
+        if name_shows_pem(name):
+            name = ""
     if len(name) > MAX_NAME:
         problems.append(Problem("name_long", {"max": MAX_NAME}))
-    certificate, chain, key_text = normalise(certificate), normalise(chain), normalise(key.reveal())
-    if ANY_KEY_RE.search(certificate) or ANY_KEY_RE.search(chain):
-        problems.append(Problem("key_wrong_field"))
 
     first = certs.load_all(certificate)
     more = certs.load_all(chain)
@@ -192,19 +214,26 @@ def check(name: str, certificate: str, chain: str, key: Secret, trust: certcheck
     send_chain: list[x509.Certificate] = []
     if result.state == "ok":
         used = list(result.certs)
-        dropped = False
+        dropped = extra = False
+        path_keys = {(c.subject, _spki(c.public_key())) for c in used}
+        path_keys |= {(r.subject, _spki(r.public_key())) for r in trust.roots
+                      if any(u.issuer == r.subject for u in [leaf, *used])}
         for c in certcheck._unique(pool):
             if c in used or c == leaf:
                 continue
             if c.issuer == c.subject:
                 dropped = True                        # a root: the anchor takes its place
+            elif (c.subject, _spki(c.public_key())) in path_keys and certcheck._expired(c, now) is False:
+                used.append(c)                        # a cross-sign of a CA on the path: kept, after it
             else:
-                used.append(c)                        # a cross-signed root: kept, after the path
+                extra = True                          # same name as a CA, but not its key, or expired
         send_chain = used
         if result.reordered:
             hints.append(Problem("reordered"))
         if dropped:
             hints.append(Problem("root_dropped"))
+        if extra:
+            hints.append(Problem("extra_dropped"))
     if inv is not None and getattr(inv, "npm_ok", False):
         main = inv.main_cert
         if main is not None and main.not_after is not None and info.not_after <= main.not_after:
@@ -249,8 +278,37 @@ def _sent_matches(back, checked: Checked) -> bool:
     return [b.split() for b in got] == [b.split() for b in want]
 
 
-def run(engine: Engine, open_npm: Callable[[], NpmClient], checked: Checked, actor: str) -> Result:
-    """Create the entry, upload the files, read it back. Call only with checked.ok."""
+def _finish(engine: Engine, action_id: int, status: str, message: str, params: dict) -> None:
+    """Log the end; if the database fails now, the result still goes back to the browser
+    (the row stays `running` and names the NPM entry)."""
+    try:
+        certactions.finish(engine, action_id, status, message=message, params=params)
+    except Exception:  # noqa: BLE001
+        log.error("certificate action %d: could not log its end (%s)", action_id, message)
+
+
+def _orphans(npm: NpmClient, name: str, known: set[int]) -> list[int]:
+    """Entries NPM created although its answer was lost: new since the page was read,
+    with our name, own and still empty."""
+    return [c.id for c in npm.certificates()
+            if c.id not in known and c.name == name and c.provider == "other" and not c.certificate_given]
+
+
+def _remove(npm: NpmClient, cid: int) -> str:
+    try:
+        npm.delete_certificate(cid)
+    except ProviderError as exc:
+        return "removed" if exc.kind == NOT_FOUND else "failed"
+    except Exception:  # noqa: BLE001
+        return "failed"
+    return "removed"
+
+
+def run(engine: Engine, open_npm: Callable[[], NpmClient], checked: Checked, actor: str,
+        known: set[int] | None = None) -> Result:
+    """Create the entry, upload the files, read it back. Call only with checked.ok.
+    `known` are the certificate ids NPM listed before (to find an entry whose creation
+    answer was lost)."""
     hints = {"hints": [{"key": h.key, "params": {k: (v.isoformat() if isinstance(v, datetime) else v)
                                                   for k, v in h.params.items()}} for h in checked.hints]}
     action_id = certactions.start(engine, kind=certactions.UPLOAD, name=checked.name, actor=actor,
@@ -259,11 +317,19 @@ def run(engine: Engine, open_npm: Callable[[], NpmClient], checked: Checked, act
     with open_npm() as npm:
         try:
             npm_id = npm.create_certificate(checked.name)
-        except Exception as exc:  # noqa: BLE001 - nothing was created (or NPM did not say so)
-            certactions.finish(engine, action_id, certactions.ERROR, message="upload.msg.create_failed",
-                               params=_error(exc))
-            log.warning("certificate upload by %r: NPM did not create the entry (%s)", actor, _error(exc)["error"])
-            return Result(False, action_id, None, "upload.msg.create_failed", _error(exc))
+        except Exception as exc:  # noqa: BLE001 - nothing was created, or NPM's answer was lost
+            params = _error(exc)
+            if known is not None and isinstance(exc, ProviderError) and exc.kind in (TIMEOUT, PROTOCOL):
+                try:
+                    lost = _orphans(npm, checked.name, known)
+                except Exception:  # noqa: BLE001
+                    lost = []
+                if lost:
+                    params["id"] = lost[0]
+                    params["cleanup"] = "removed" if all(_remove(npm, c) == "removed" for c in lost) else "failed"
+            log.warning("certificate upload by %r: NPM did not create the entry (%s)", actor, params["error"])
+            _finish(engine, action_id, certactions.ERROR, "upload.msg.create_failed", params)
+            return Result(False, action_id, None, "upload.msg.create_failed", params)
         step = "upload.msg.refused"
         try:
             certactions.set_npm_id(engine, action_id, npm_id)
@@ -277,19 +343,14 @@ def run(engine: Engine, open_npm: Callable[[], NpmClient], checked: Checked, act
             params = {**_error(exc), "id": npm_id}
             if step == "upload.msg.mismatch":
                 params["error"] = "mismatch"
-            try:
-                npm.delete_certificate(npm_id)
-                params["cleanup"] = "removed"
-            except Exception:  # noqa: BLE001
-                params["cleanup"] = "failed"
+            params["cleanup"] = _remove(npm, npm_id)
+            if step != "upload.msg.refused" and params["cleanup"] == "removed":
+                params["files_left"] = 1              # NPM wrote the files; its delete leaves them
             log.warning("certificate upload by %r failed at %s (%s), NPM entry %d %s", actor, step,
                         params["error"], npm_id, params["cleanup"])
-            try:
-                certactions.finish(engine, action_id, certactions.ERROR, message=step, params=params)
-            except Exception:  # noqa: BLE001 - the row stays `running` and names the entry
-                log.error("certificate upload: could not log the failure of action %d", action_id)
+            _finish(engine, action_id, certactions.ERROR, step, params)
             return Result(False, action_id, npm_id, step, params)
-    certactions.finish(engine, action_id, certactions.OK, message="upload.msg.ok", params={"id": npm_id})
+    _finish(engine, action_id, certactions.OK, "upload.msg.ok", {"id": npm_id})
     log.info("certificate %r uploaded by %r as NPM certificate %d", checked.name, actor, npm_id)
     return Result(True, action_id, npm_id, "upload.msg.ok", {"id": npm_id})
 
@@ -327,9 +388,9 @@ def delete(engine: Engine, open_npm: Callable[[], NpmClient], view, actor: str) 
     except Exception as exc:  # noqa: BLE001
         params = {**_error(exc), "id": view.npm.id}
         message = "delete.msg.in_use" if isinstance(exc, ProviderError) and exc.status == 400 else "delete.msg.failed"
-        certactions.finish(engine, action_id, certactions.ERROR, message=message, params=params)
+        _finish(engine, action_id, certactions.ERROR, message, params)
         log.warning("deleting NPM certificate %d by %r failed (%s)", view.npm.id, actor, params["error"])
         return Result(False, action_id, view.npm.id, message, params)
-    certactions.finish(engine, action_id, certactions.OK, message="delete.msg.ok", params={"id": view.npm.id})
+    _finish(engine, action_id, certactions.OK, "delete.msg.ok", {"id": view.npm.id})
     log.info("NPM certificate %d (%r) deleted by %r", view.npm.id, view.npm.name, actor)
     return Result(True, action_id, view.npm.id, "delete.msg.ok", {"id": view.npm.id})

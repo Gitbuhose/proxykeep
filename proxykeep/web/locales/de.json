@@ -399,7 +399,7 @@
   "problem.key_weak": "Der RSA-Schlüssel hat nur {bits} Bit (mindestens 2048).",
   "problem.key_mismatch": "Der private Schlüssel gehört nicht zum Zertifikat.",
   "hint.reordered": "Die Kette wurde in die richtige Reihenfolge gebracht.",
-  "hint.root_dropped": "Ein Wurzelzertifikat am Ende wurde weggelassen (die Clients haben es in ihrem Zertifikatsspeicher).",
+  "hint.root_dropped": "Ein Wurzelzertifikat wurde weggelassen (die Clients haben es in ihrem Zertifikatsspeicher).",
   "hint.shorter": "Gilt nicht länger als das Hauptzertifikat ({date}, Hauptzertifikat bis {current}): der Wechsel wird es ablehnen.",
   "hint.duplicate": "Dasselbe Zertifikat liegt schon im NPM: {name} (#{id}).",
   "hint.covers_none": "Das Zertifikat deckt keinen Namen der Proxy Hosts ab.",
@@ -454,5 +454,7 @@
   "error.too_large": "Das Formular ist zu groß.",
   "action.status.running": "läuft",
   "action.status.ok": "erledigt",
-  "action.status.error": "fehlgeschlagen"
+  "action.status.error": "fehlgeschlagen",
+  "problem.key_large": "Der Schlüssel ist zu groß (RSA bis {max} Bit).",
+  "hint.extra_dropped": "Ein Zertifikat in der Kette trug den Namen einer CA, aber nicht deren Schlüssel, oder war abgelaufen; es wurde weggelassen."
 }

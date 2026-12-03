@@ -5,7 +5,8 @@ A row is written as `running` *before* the first call to NPM. For an upload, the
 the entry NPM created is stored right after NPM answered, so a row left in `running`
 (the process ended half-way) names the entry to look at in NPM. Keys and certificates
 are never stored, only name, SHA-256 and expiry. Messages are translation keys with JSON
-parameters, never text from NPM. Nothing is deleted; the running user needs SELECT,
+parameters, never text from NPM. Times come from the database clock on MySQL (like the
+switch lock), so `unfinished()` agrees across containers. Nothing is deleted; the running user needs SELECT,
 INSERT and UPDATE only.
 """
 
@@ -16,14 +17,14 @@ from datetime import datetime, timedelta
 
 from sqlalchemy import Connection, Engine, and_, insert, select, update
 
-from proxykeep.db.engine import utcnow
 from proxykeep.db.tables import cert_action
 from proxykeep.runs import _dump, _params, db_now
 
 UPLOAD, DELETE = "upload", "delete"
 RUNNING, OK, ERROR = "running", "ok", "error"
-# Longest an action can take in one request: four NPM calls of at most 30 s each.
-# A row still `running` after this is from a process that ended.
+# Longest an action can take in one request: sign-in, create, upload, read back and
+# delete again (plus one more sign-in and retry), each at most 30 s. A row still `running`
+# after this is from a process that ended.
 STALE = timedelta(minutes=5)
 
 
@@ -58,7 +59,7 @@ def start(engine: Engine, *, kind: str, name: str, actor: str, npm_cert_id: int 
     with engine.begin() as conn:
         return conn.execute(insert(cert_action).values(
             kind=kind, npm_cert_id=npm_cert_id, name=name[:255], sha256=sha256, not_after=_naive(not_after),
-            actor=actor[:64], started_at=utcnow(), finished_at=None, status=RUNNING, message=None,
+            actor=actor[:64], started_at=db_now(conn), finished_at=None, status=RUNNING, message=None,
             params=_dump(params))).inserted_primary_key[0]
 
 
@@ -75,7 +76,7 @@ def finish(engine: Engine, action_id: int, status: str, *, message: str | None =
         merged = {**(_params(row[0]) if row else {}), **(params or {})}
         conn.execute(update(cert_action).where(and_(cert_action.c.id == action_id,
                                                     cert_action.c.status == RUNNING))
-                     .values(status=status, finished_at=utcnow(), message=message, params=_dump(merged)))
+                     .values(status=status, finished_at=db_now(conn), message=message, params=_dump(merged)))
 
 
 def get(conn: Connection, action_id: int) -> Action | None:

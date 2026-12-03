@@ -6,7 +6,6 @@ the hint on the overview – and that the private key shows up nowhere."""
 
 import logging
 import re
-import tempfile
 
 import pytest
 from sqlalchemy import insert, select, text
@@ -128,8 +127,9 @@ def test_problems_come_back_without_the_key(site):
 
 @pytest.mark.parametrize("case", ["refused", "refused_and_stuck", "read_back", "mismatch", "exception",
                                   "log_fails"])
-def test_failures_after_creating_remove_the_entry(site, monkeypatch, case):
+def test_failures_after_creating_remove_the_entry(site, monkeypatch, caplog, case):
     c, npm = site
+    caplog.set_level(logging.DEBUG)
     if case.startswith("refused"):
         npm.upload_fail = 400
     if case == "refused_and_stuck":
@@ -160,6 +160,10 @@ def test_failures_after_creating_remove_the_entry(site, monkeypatch, case):
         assert a.params["cleanup"] == "removed" and npm.deleted == [100] and npm.find_cert(100) is None
         assert "Entry #100 was removed again." in r.text
     assert SECRET_IN_BODY not in r.text and KEY_LINE not in r.text
+    logged = "\n".join(f"{x.getMessage()} {x.exc_text or ''}" for x in caplog.records)
+    assert KEY_LINE not in logged and KEY_LINE not in _everything_in_the_database(c.app.state.pk.engine)
+    files_left = case in ("read_back", "mismatch")            # NPM had written the files
+    assert ("/data/custom_ssl/npm-100/" in r.text) is files_left
     if case == "log_fails":
         assert a.npm_cert_id is None                            # the id never reached the log, the entry is gone
 
@@ -228,12 +232,23 @@ def _everything_in_the_database(engine) -> str:
     return "\n".join(out)
 
 
-def test_the_key_shows_up_nowhere(site, caplog, tmp_path, monkeypatch):
+def test_starlettes_form_parser_is_never_used(site, monkeypatch):
+    """Starlette's multipart parser may spool parts to a temporary file: the upload route
+    must not call it, for neither encoding."""
+    from starlette.requests import Request
     c, npm = site
-    spool = tmp_path / "spool"
-    spool.mkdir()
-    monkeypatch.setenv("TMPDIR", str(spool))
-    monkeypatch.setattr(tempfile, "tempdir", str(spool))
+    data = form(c)
+
+    async def no_form(self, *a, **kw):
+        raise AssertionError("Request.form() called")
+    monkeypatch.setattr(Request, "form", no_form)
+    assert post(c, data).status_code == 303
+    r = c.post("/certificates/upload", files={"key": ("k.pem", KEY.encode())}, data={"csrf_token": data["csrf_token"]})
+    assert r.status_code == 415
+
+
+def test_the_key_shows_up_nowhere(site, caplog):
+    c, npm = site
     caplog.set_level(logging.DEBUG)
     answers = [post(c, form(c, name="first")), ]
     npm.upload_fail = 400
@@ -252,7 +267,6 @@ def test_the_key_shows_up_nowhere(site, caplog, tmp_path, monkeypatch):
     if db_url.startswith("sqlite:///"):
         raw = open(db_url[len("sqlite:///"):], "rb").read()
         assert KEY_LINE.encode() not in raw
-    assert list(spool.iterdir()) == []
 
 
 # --- clean-up -----------------------------------------------------------------------------------
@@ -369,3 +383,72 @@ def test_finished_action_keeps_its_status(engine):
     with engine.connect() as conn:
         a = certactions.get(conn, aid)
     assert (a.status, a.message, a.params) == ("ok", "upload.msg.ok", {"hints": [], "id": 5})
+
+
+# --- review round 1 ---------------------------------------------------------------------------
+
+def test_a_key_in_the_name_field_is_refused_and_not_echoed(site):
+    c, npm = site
+    r = post(c, form(c, name=KEY))
+    assert r.status_code == 400 and "A private key is in the certificate or chain field" in r.text
+    assert KEY_LINE not in r.text and "PRIVATE KEY" not in r.text
+    assert 'id="up-name" name="name" maxlength="100" value=""' in r.text
+    fragment = "-----BEGIN PRIVATE KEY----- " + KEY.splitlines()[1]
+    r = post(c, form(c, name=fragment))
+    assert r.status_code == 400 and KEY.splitlines()[1] not in r.text
+    assert npm.calls.count("POST /api/nginx/certificates") == 0 and actions(c) == []
+
+
+@pytest.mark.parametrize("lost", ["timeout", "protocol"])
+def test_an_entry_whose_creation_answer_was_lost_is_removed(site, lost):
+    c, npm = site
+    npm.cert(90, "same name", None)["meta"] = {}                 # an older empty entry with that name stays
+    npm.create_lost = lost
+    r = post(c, form(c, name="same name"))
+    assert r.status_code == 502 and "Entry #100 was removed again." in r.text
+    assert npm.deleted == [100] and npm.find_cert(90) is not None
+    a = actions(c)[0]
+    assert (a.status, a.message, a.params["cleanup"], a.params["id"]) == ("error", "upload.msg.create_failed",
+                                                                        "removed", 100)
+
+
+def test_a_failed_final_log_write_still_answers(site, monkeypatch):
+    c, npm = site
+    real = certactions.finish
+
+    def flaky(engine, action_id, status, **kw):
+        if status == "ok":
+            raise RuntimeError("database gone")
+        return real(engine, action_id, status, **kw)
+    monkeypatch.setattr(certactions, "finish", flaky)
+    r = post(c, form(c))
+    assert r.status_code == 303 and npm.find_cert(100)["meta"]
+    r = delete(c, 25)
+    assert r.status_code == 303 and npm.deleted == [25]
+    assert [a.status for a in actions(c)] == ["running", "running"]       # left as is, naming the entries
+
+
+def test_cleanup_finding_the_entry_gone_counts_as_removed(site):
+    c, npm = site
+    npm.upload_fail, npm.delete_fail = 400, 404
+    r = post(c, form(c))
+    assert r.status_code == 502 and actions(c)[0].params["cleanup"] == "removed"
+
+
+def test_the_preview_shows_only_a_successful_upload(site):
+    c, npm = site
+    npm.upload_fail, npm.delete_fail = 400, 500                 # the entry stays, the upload failed
+    post(c, form(c))
+    a = actions(c)[0]
+    assert a.status == "error" and npm.find_cert(100) is not None
+    page = c.get(f"/switch?from=26&to=100&upload={a.id}").text
+    assert 'id="sw-uploaded"' not in page
+
+
+def test_only_date_parameters_become_dates(site):
+    c, npm = site
+    npm.find_cert(26)["nice_name"] = "2026-01-01T00:00:00"
+    r = post(c, form(c, certificate=npm.find_cert(26)["meta"]["certificate"]))     # the main certificate again
+    assert r.status_code == 303
+    page = c.get(r.headers["location"]).text
+    assert "already in NPM: 2026-01-01T00:00:00 (#26)" in page

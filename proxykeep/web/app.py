@@ -55,6 +55,7 @@ REFRESH_AFTER = 300          # re-issue the session cookie at most every 5 minut
 # three). Anything bigger is refused before it is read.
 UPLOAD_MAX_BODY = 512 * 1024
 UPLOAD_FIELDS = ("csrf_token", "name", "certificate", "chain", "key")
+DATE_PARAMS = {"date", "current", "until"}
 ISO_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}([+-]\d{2}:\d{2})?$")
 
 
@@ -205,10 +206,11 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
                                                                                      status=exc.status or "")
 
         def tr_params(params: dict) -> dict:
-            """Dates (also as ISO text, as stored in a log row's JSON) in the reader's format."""
+            """Dates (also as ISO text, as stored in a log row's JSON, for the date
+            parameters only) in the reader's format."""
             out = {}
             for k, v in params.items():
-                if isinstance(v, str) and ISO_RE.match(v):
+                if k in DATE_PARAMS and isinstance(v, str) and ISO_RE.match(v):
                     try:
                         v = datetime.fromisoformat(v)
                     except ValueError:
@@ -354,7 +356,6 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
                               max_num_fields=len(UPLOAD_FIELDS) + 1)
         except (UnicodeDecodeError, ValueError):
             pairs = None
-        body[:] = bytes(len(body))           # the raw bytes held the key; the decoded text cannot be wiped
         names = [k for k, _ in pairs] if pairs is not None else []
         if pairs is None or len(set(names)) != len(names) or set(names) - set(UPLOAD_FIELDS):
             return PlainTextResponse(state.translator.t(lang, "error.invalid_form"), status_code=400)
@@ -381,7 +382,8 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
                                       transport=state.npm_transport, tokens=state.tokens)
 
     def upload_work(request: Request, sess, data: dict[str, str], key: Secret) -> Response:
-        form = {"name": upload.clean_name(data.get("name", ""))[:upload.MAX_NAME * 2],
+        name = upload.clean_name(data.get("name", ""))
+        form = {"name": "" if upload.name_shows_pem(name) else name[:upload.MAX_NAME * 2],
                 "certificate": upload.public_text(data.get("certificate", "")[:upload.MAX_FIELD]),
                 "chain": upload.public_text(data.get("chain", "")[:upload.MAX_FIELD])}
         if not settings.npm_configured:
@@ -393,7 +395,7 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
                                state.trust, inv)
         if not checked.ok:
             return certificates_view(request, sess, form=form, checked=checked, status=400)
-        result = upload.run(engine, open_npm, checked, sess[1].name)
+        result = upload.run(engine, open_npm, checked, sess[1].name, known=set(inv.certs))
         if not result.ok:
             with engine.connect() as conn:
                 action = certactions.get(conn, result.action_id)
@@ -532,7 +534,8 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
         if uploaded is not None:
             with engine.connect() as conn:
                 action = certactions.get(conn, uploaded)
-            if action is None or action.kind != certactions.UPLOAD or action.npm_cert_id != to_id:
+            if (action is None or action.kind != certactions.UPLOAD or action.status != certactions.OK
+                    or action.npm_cert_id != to_id):
                 action = None
         inv = load(with_dns=False)
         plan = None

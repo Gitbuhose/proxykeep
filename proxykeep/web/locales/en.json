@@ -399,7 +399,7 @@
   "problem.key_weak": "The RSA key has only {bits} bits (at least 2048).",
   "problem.key_mismatch": "The private key does not belong to the certificate.",
   "hint.reordered": "The chain was sorted into the right order.",
-  "hint.root_dropped": "A root certificate at the end was left out (the trust store of the clients holds it).",
+  "hint.root_dropped": "A root certificate was left out (the trust store of the clients holds it).",
   "hint.shorter": "Not valid longer than the main certificate ({date}, main certificate until {current}): the switch will refuse it.",
   "hint.duplicate": "The same certificate is already in NPM: {name} (#{id}).",
   "hint.covers_none": "The certificate covers none of the proxy hosts' names.",
@@ -454,5 +454,7 @@
   "error.too_large": "The form is too large.",
   "action.status.running": "running",
   "action.status.ok": "done",
-  "action.status.error": "failed"
+  "action.status.error": "failed",
+  "problem.key_large": "The key is too large (RSA up to {max} bits).",
+  "hint.extra_dropped": "A certificate in the chain carried a CA's name but not its key, or had expired; it was left out."
 }
