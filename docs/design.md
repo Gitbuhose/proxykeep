@@ -81,7 +81,8 @@ The tools above are a list of known problems only; nothing is copied from them.
   `cryptography` for certificate checks (from stage 1), SQLAlchemy Core (no ORM) with
   SQLite or MySQL through `PyMySQL` (pure Python, nothing to compile in the slim image).
   Server-rendered pages with Bootstrap 5 and plain JavaScript shipped in the package
-  (`static/vendor/`), no CDN, no Node, no build step. Image based on `python:3.12-slim`.
+  (`static/vendor/`), no CDN, no Node, no build step. Image based on `python:3.15-slim`
+  (decided 2026-12-03); tests run on 3.12 (the minimum) to 3.15, MySQL and live tests on 3.15.
 - **Why Python:** for stage 4, the `acme` library (from the certbot project) is an ACME
   client that can be driven directly – create key and CSR yourself and wait ~25 minutes
   for an order to finish, without certbot's fixed 90 s timeout.
