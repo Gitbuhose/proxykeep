@@ -158,3 +158,33 @@ def test_name_that_does_not_exist_is_an_empty_answer(monkeypatch, code):
 def test_system_lookup_without_network():
     assert system_lookup("a" * 70 + ".example.org") == ()                 # label too long: refused locally
     assert "127.0.0.1" in system_lookup("localhost")
+
+
+def test_overlapping_views_do_not_use_up_slots_for_the_same_names():
+    """Three views of the same names: every name is looked up once, every view gets every
+    answer within its budget (before the fix, waiting views burnt slots of their own)."""
+    calls = []
+    lock = threading.Lock()
+
+    def lookup(name):
+        with lock:
+            calls.append(name)
+        return ("192.0.2.1",)
+
+    r = Resolver(lookup, rate=20, budget=2.0)
+    names = [f"h{i}.example.org" for i in range(20)]               # 1 s of slots for one view
+    results = []
+    threads = [threading.Thread(target=lambda: results.append(r.resolve(names))) for _ in range(3)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert sorted(calls) == sorted(names)
+    assert [res.unchecked for res in results] == [0, 0, 0]
+
+
+def test_names_after_the_deadline_still_come_from_the_cache():
+    r = Resolver(lambda n: ("192.0.2.1",), rate=10, budget=0.15)
+    r.resolve(["late.example.org"])                                # cached now
+    res = r.resolve([f"h{i}.example.org" for i in range(5)] + ["late.example.org"])
+    assert res.get("late.example.org") == ("192.0.2.1",)

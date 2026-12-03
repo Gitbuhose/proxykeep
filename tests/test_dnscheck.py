@@ -86,7 +86,10 @@ def test_cname_to_a_name_without_rewrite():
     assert cmp.npm_ip == "192.0.2.10"
     assert cmp.by_domain()["app.example.org"].category == "ok"
     assert cmp.by_domain()["ext.example.org"].category == "external"
-    assert compare(hosts, rw, "npm.example.org").by_domain()["app.example.org"].category == "unknown_npm"
+    # ending at the rewrite target's name reaches NPM even before its address is known
+    plain = compare(hosts, rw + [Rewrite("gone.example.org", "npm.example.org")], "npm.example.org")
+    assert plain.npm_ip is None and plain.by_domain()["app.example.org"].category == "ok"
+    assert {r.domain: r.category for r in plain.rewrites}["gone.example.org"] == "orphan"
 
 
 def test_ipv6_spelling_and_differs():
@@ -161,3 +164,24 @@ def test_domain_that_is_the_target_and_wildcard_flag():
     by = compare(hosts, rw, "npm.example.org").by_domain()
     assert by["npm.example.org"].category == "target"
     assert by["x.lab.example.org"].category == "ok" and by["x.lab.example.org"].wildcard
+
+
+def test_npm_has_several_addresses():
+    rw = [Rewrite("npm.example.org", "2001:db8::10"), Rewrite("npm.example.org", "192.0.2.10"),
+          Rewrite("app.example.org", "192.0.2.10")]
+    hosts = [parse_proxy_host({"id": 1, "domain_names": ["app.example.org"], "enabled": True})]
+    cmp = compare(hosts, rw, "npm.example.org")
+    assert cmp.npm_ips == ("2001:db8::10", "192.0.2.10")
+    assert cmp.by_domain()["app.example.org"].category == "ip_direct"
+
+
+def test_several_entries_on_the_same_wildcard():
+    rw = [Rewrite("*.example.org", "192.0.2.10"), Rewrite("*.example.org", "2001:db8::10")]
+    assert follow("a.example.org", rw).ips == ("192.0.2.10", "2001:db8::10")
+
+
+def test_ipv4_mapped_ipv6_is_not_compared_as_ipv4():
+    rw = [Rewrite("app.example.org", "::ffff:192.0.2.10")]
+    hosts = [parse_proxy_host({"id": 1, "domain_names": ["app.example.org"], "enabled": True})]
+    cmp = compare(hosts, rw, None, resolve={"app.example.org": ("192.0.2.99",)}.get)
+    assert not cmp.by_domain()["app.example.org"].differs

@@ -81,4 +81,4 @@ EXPECTED = {
     "hidden.example.org": "ok", "new.example.org": "ok",
 }
 EXPECTED_WITHOUT_HOST = {"npm.example.org": "target", "gone.example.org": "orphan", "db.example.org": "own",
-                         "*.lab.example.org": "wildcard", "loop2.example.org": "own"}
+                         "*.lab.example.org": "wildcard", "loop2.example.org": "loop"}

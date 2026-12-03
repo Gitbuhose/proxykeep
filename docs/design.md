@@ -228,8 +228,9 @@ and builds the findings.
   (expected for Let's Encrypt certificates – not measured) does `expires_on` stand in;
   pages mark such dates "NPM", the chain is "unknown", coverage uses NPM's domain list.
   A certificate field that is there but cannot be read stays "unreadable" (a finding if
-  in use). Whatever `cryptography` cannot handle (unknown key type, duplicate extension)
-  makes that one certificate unreadable, never the page. Traffic light: red below 14
+  in use). Whatever goes wrong while reading one certificate (unknown key type, duplicate
+  extension, bad encoding) makes that certificate unreadable, never the page. A
+  certificate without subjectAltName covers no domain (TLS rules). Traffic light: red below 14
   days, yellow below 30 (constants for now).
 - **Certificate covers host:** TLS rules, a wildcard covers exactly one label. A host whose
   certificate does not cover all its domains, or whose `certificate_id` is not in the
@@ -246,7 +247,9 @@ and builds the findings.
   Addresses are compared in one spelling (IPv6). The connection test uses the same rules.
 - **Resolving on `/dns`**, through the container's resolver (`getaddrinfo`, IPv4, no
   trailing dot – glibc then skips `/etc/hosts`, measured): the rewrite target first, at
-  most 15 starts per second shared by all page views, 4 at a time, 3 s per page view.
+  most 15 starts per second shared by all page views, 4 at a time, 3 s per page view. A
+  name is claimed under one lock together with its start slot, so overlapping views wait
+  for the same look-up instead of using up slots of their own.
   Started look-ups finish in the background and fill a 5-minute in-memory cache; names
   not started wait for the next view. A temporary DNS failure (`EAI_AGAIN`, e.g. a query
   dropped by a rate limit) is "not checked", not "no answer", and is not cached.
@@ -256,9 +259,10 @@ and builds the findings.
 - **DNS findings** (from HomeKeep): `ok`, `ip_direct`, `bypass`, `public`, `missing`,
   `no_rewrite`, `disabled`, `upstream`, `external` (chain leaves the rewrites at a host
   name, upstream answers), `loop`, `unknown_npm`, `target`; for rewrites without a host
-  (each entry with its own answer) `orphan` (chain ends at NPM), `own`, `wildcard`. NPM's
-  address is the end of the rewrite target's chain, else what the resolver says for it; a
-  chain ending at the rewrite target counts as reaching NPM. "Differs" marks a domain
+  (each entry with its own answer) `orphan` (chain ends at NPM), `loop`, `own`, `wildcard`.
+  NPM's addresses are all addresses the rewrite target's chain ends at, else what the
+  resolver says for it; a chain ending at the rewrite target's name reaches NPM even when
+  its address is not known yet. "Differs" marks a domain
   whose resolved IPv4 answers share no address with the chain's IPv4 addresses.
 - **Live test:** CI job `npm-live` starts NPM 2.17.1, creates a non-admin user, two custom
   certificates and three hosts through the API (`tests_live/setup_npm.py`) and reads them

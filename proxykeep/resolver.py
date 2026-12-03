@@ -98,18 +98,32 @@ class Resolver:
             hit = self._fresh(name.lower().rstrip("."), self._clock())
         return hit[1] if hit else None
 
-    def _slot(self, deadline: float) -> bool:
-        """Wait for the next start slot (shared by all callers); False if it comes after
-        the deadline."""
+    def _claim(self, name: str, deadline: float) -> tuple[str, object]:
+        """Under one lock: a fresh cache hit ("hit", entry), a look-up another view has
+        claimed ("wait", future), a start slot for this view ("start", (future, at)) or no
+        slot before the deadline ("late", None). Claiming registers the future at once, so
+        overlapping views wait for it instead of using up slots of their own."""
         with self._lock:
+            hit = self._fresh(name, self._clock())
+            if hit:
+                return "hit", hit
+            fut = self._pending.get(name)
+            if fut is not None:
+                return "wait", fut
             at = max(self._next_start, time.monotonic())
             if at >= deadline:
-                return False
+                return "late", None
             self._next_start = at + 1.0 / self.rate
-        wait_for = at - time.monotonic()
-        if wait_for > 0:
-            self._sleep(wait_for)
-        return True
+            fut = Future()
+            self._pending[name] = fut
+            fut.add_done_callback(lambda f, n=name: self._store(n, f))
+            return "start", (fut, at)
+
+    def _run(self, name: str, fut: Future) -> None:
+        try:
+            fut.set_result(self._lookup(name))
+        except Exception as exc:  # noqa: BLE001 - reported as "not checked"
+            fut.set_exception(exc)
 
     def _store(self, name: str, fut: Future) -> None:
         with self._lock:
@@ -132,26 +146,20 @@ class Resolver:
             oldest = hit[0] if oldest is None else min(oldest, hit[0])
 
         for name in todo:
-            with self._lock:                 # checked right before starting: another view may have it now
-                hit = self._fresh(name, self._clock())
-                fut = self._pending.get(name)
-            if hit:
-                take(name, hit)
+            kind, value = self._claim(name, deadline)
+            if kind == "hit":
+                take(name, value)
+            elif kind == "wait":
+                futures[name] = value
+            elif kind == "start":
+                fut, at = value
+                wait_for = at - time.monotonic()
+                if wait_for > 0:
+                    self._sleep(wait_for)
+                self._pool.submit(self._run, name, fut)
+                futures[name] = fut
+            else:                            # no slot left before the deadline; later names may be cached
                 continue
-            if fut is None:
-                if not self._slot(deadline):
-                    break
-                with self._lock:
-                    hit = self._fresh(name, self._clock())
-                    fut = self._pending.get(name)
-                    if hit is None and fut is None:
-                        fut = self._pool.submit(self._lookup, name)
-                        self._pending[name] = fut
-                        fut.add_done_callback(lambda f, n=name: self._store(n, f))
-                if hit:
-                    take(name, hit)
-                    continue
-            futures[name] = fut
         if futures:
             wait(futures.values(), timeout=max(0.0, deadline - time.monotonic()))
         unchecked = 0

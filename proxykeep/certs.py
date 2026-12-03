@@ -29,7 +29,8 @@ LEVELS = {"2.23.140.1.2.1": "DV", "2.23.140.1.2.2": "OV", "2.23.140.1.2.3": "IV"
 PEM_RE = re.compile(r"-----BEGIN CERTIFICATE-----[A-Za-z0-9+/=\s]+?-----END CERTIFICATE-----")
 # What cryptography may raise for a certificate it cannot handle (unknown key type or
 # curve, a duplicate extension, bad encoding). One odd certificate must not break a page.
-BROKEN = (ValueError, TypeError, UnsupportedAlgorithm, x509.DuplicateExtension, x509.UnsupportedGeneralNameType)
+BROKEN = (ValueError, TypeError, UnsupportedAlgorithm, x509.DuplicateExtension, x509.UnsupportedGeneralNameType,
+          x509.InvalidVersion)
 
 
 @dataclass(frozen=True)

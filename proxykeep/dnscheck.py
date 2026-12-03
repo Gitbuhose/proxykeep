@@ -82,7 +82,8 @@ class RewriteRow:
 
 @dataclass(frozen=True)
 class Comparison:
-    npm_ip: str | None
+    npm_ip: str | None                   # first of npm_ips, for display
+    npm_ips: tuple[str, ...]
     domains: list[DomainRow]
     rewrites: list[RewriteRow]           # rewrites without a proxy host
     counts: dict[str, int]               # category -> number, in display order, only > 0
@@ -177,19 +178,19 @@ def compare(hosts: list[ProxyHost], rewrites: list[Rewrite], target: str | None,
     """`resolve(name)` returns the addresses this container gets (() = not resolvable)
     or None (not checked, e.g. the time budget ran out)."""
     look = resolve or (lambda _name: None)
-    npm_ip = None
+    npm_ips: tuple[str, ...] = ()
     if target:
-        npm_ip = follow(target, rewrites).ip
-        if npm_ip is None and resolve is not None:
-            got = look(target)
-            npm_ip = norm_ip(got[0]) if got else None
+        npm_ips = follow(target, rewrites).ips
+        if not npm_ips and resolve is not None:
+            npm_ips = tuple(norm_ip(a) for a in (look(target) or ()))
+    npm_ip = npm_ips[0] if npm_ips else None
 
     def reaches_npm(chain: Chain) -> bool:
-        """The chain ends at NPM: at its address, or at the rewrite target whose address
-        comes from upstream."""
-        if npm_ip is None:
-            return False
-        return npm_ip in chain.ips or (chain.end == "external" and bool(chain.hops) and chain.hops[-1] == target)
+        """The chain ends at NPM: at one of its addresses, or at the rewrite target's
+        name whose address comes from upstream (known or not)."""
+        if set(chain.ips) & set(npm_ips):
+            return True
+        return chain.end == "external" and bool(chain.hops) and chain.hops[-1] == target
 
     rows: list[DomainRow] = []
     npm_names: set[str] = set()
@@ -223,7 +224,7 @@ def compare(hosts: list[ProxyHost], rewrites: list[Rewrite], target: str | None,
             else:
                 cat = "bypass"
             # this container resolves IPv4 only: compare only where the chain gives one
-            v4 = tuple(ip for ip in chain.ips if "." in ip)
+            v4 = tuple(ip for ip in chain.ips if ipaddress.ip_address(ip).version == 4)
             rows.append(DomainRow(
                 domain=domain, host_id=host.id, host_enabled=host.enabled, category=cat, rewrite=rw, chain=chain,
                 resolved=got, differs=bool(v4) and got is not None and not set(v4) & set(got),
@@ -241,6 +242,8 @@ def compare(hosts: list[ProxyHost], rewrites: list[Rewrite], target: str | None,
             cat = "wildcard"
         elif rw.domain == target:
             cat = "target"
+        elif chain.end == "loop":
+            cat = "loop"
         elif reaches_npm(chain):
             cat = "orphan"
         else:
@@ -252,5 +255,5 @@ def compare(hosts: list[ProxyHost], rewrites: list[Rewrite], target: str | None,
     for item in [*rows, *others]:
         counts[item.category] = counts.get(item.category, 0) + 1
     counts = {c: counts[c] for c in CATEGORIES if c in counts}
-    return Comparison(npm_ip=npm_ip, domains=rows, rewrites=others, counts=counts,
+    return Comparison(npm_ip=npm_ip, npm_ips=npm_ips, domains=rows, rewrites=others, counts=counts,
                       differs=sum(1 for r in rows if r.differs), resolved=resolve is not None)

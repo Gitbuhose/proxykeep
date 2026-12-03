@@ -269,3 +269,26 @@ def test_odd_numbers_and_times_from_npm():
     assert parse_time("2027-03-03 11:25:09") == datetime(2027, 3, 3, 11, 25, 9, tzinfo=UTC)
     assert parse_time("2027-03-03T11:25:09.000Z") == datetime(2027, 3, 3, 11, 25, 9, tzinfo=UTC)
     assert parse_time("soon") is None and parse_time(None) is None
+
+
+def test_whatever_breaks_while_reading_one_certificate_stays_with_it(monkeypatch):
+    from proxykeep import certs as certs_mod
+
+    def boom(*a):
+        raise ValueError("badly encoded issuer")
+    monkeypatch.setattr(certs_mod, "chain_state", boom)
+    f = scenario.npm()
+    _views, certs, main = inventory.build([parse_proxy_host(h) for h in f.hosts],
+                                          [parse_certificate(c) for c in f.certs])
+    assert {c.status for c in certs.values()} == {"unreadable"} and main == 26     # still the one most hosts use
+
+
+def test_certificate_without_names_covers_nothing_and_without_anything_has_no_chain():
+    f = FakeNpm()
+    f.cert(1, "no-san", pem(leaf(names=())))
+    raw = f.cert(2, "empty", None)
+    raw["expires_on"] = None
+    f.host(1, ["a.example.org"], cert=1)
+    views, certs, _ = inventory.build([parse_proxy_host(h) for h in f.hosts], [parse_certificate(c) for c in f.certs])
+    assert views[0].uncovered == ("a.example.org",)
+    assert certs[2].status == "unreadable" and certs[2].chain == "unknown"

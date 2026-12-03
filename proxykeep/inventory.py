@@ -43,10 +43,11 @@ class CertView:
 
     def covers(self, domain: str) -> bool | None:
         """None if unknown (no names to compare with)."""
-        names = self.info.names if self.info else (self.npm.domains if self.from_npm else ())
-        if not names:
-            return None
-        return any(certs.name_matches(n, domain) for n in names)
+        if self.info is not None:                # no subjectAltName: covers nothing (TLS rules)
+            return any(certs.name_matches(n, domain) for n in self.info.names)
+        if self.from_npm and self.npm.domains:
+            return any(certs.name_matches(n, domain) for n in self.npm.domains)
+        return None
 
 
 @dataclass(frozen=True)
@@ -88,6 +89,13 @@ class Finding:
 
 
 def _view(c: NpmCertificate, hosts: int, now: datetime) -> CertView:
+    try:
+        return _read_view(c, hosts, now)
+    except Exception:  # noqa: BLE001 - one odd certificate must never break a page
+        return CertView(c, None, "unreadable", 0, hosts, "unreadable", None, False)
+
+
+def _read_view(c: NpmCertificate, hosts: int, now: datetime) -> CertView:
     info = certs.read(c.certificate_pem)
     chain, chain_len = certs.chain_state(c.certificate_pem, c.chain_pem)
     if info is not None:
@@ -97,6 +105,8 @@ def _view(c: NpmCertificate, hosts: int, now: datetime) -> CertView:
         chain, chain_len = "unknown", 0
     else:
         not_after, from_npm = None, False
+        if not c.certificate_given:
+            chain, chain_len = "unknown", 0       # nothing to judge a chain by
     if not_after is None:
         status = "unreadable"
     elif hosts:
