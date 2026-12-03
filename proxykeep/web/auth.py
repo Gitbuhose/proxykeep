@@ -91,7 +91,7 @@ def parse_hash(stored: str) -> tuple[int, int, int, bytes, bytes]:
         salt_b, digest_b = _unb64(salt), _unb64(digest)
     except (ValueError, TypeError):
         raise AuthError("not a ProxyKeep password hash") from None
-    if kind != "scrypt" or n_i < 2 ** 14 or n_i > SCRYPT_MAX_N or n_i & (n_i - 1) or not 1 <= r_i <= 32 \
+    if kind != "scrypt" or n_i < 2 ** 14 or n_i > SCRYPT_MAX_N or n_i & (n_i - 1) or not 8 <= r_i <= 32 \
             or not 1 <= p_i <= 4 or len(salt_b) < 16 or len(digest_b) < 32:
         raise AuthError("not a ProxyKeep password hash")
     if 129 * n_i * r_i * p_i > MAXMEM:          # scrypt needs about 128 * n * r * p bytes

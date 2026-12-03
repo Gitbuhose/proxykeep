@@ -89,6 +89,34 @@ def test_parallel_migration_on_sqlite(tmp_path):
     e.dispose()
 
 
+def test_alter_that_ran_before_counts_as_applied(engine, monkeypatch):
+    """The process died after an ALTER and before the version row: the re-run goes on."""
+    migrate.migrate(engine)
+    n = migrate.latest(engine.dialect.name) + 1
+    extra = migrate.Migration(n, f"{n:04d}_test.sql", "ALTER TABLE setting ADD extra_col INT NULL;")
+    real = migrate.available
+    monkeypatch.setattr(migrate, "available", lambda d: [*real(d), extra])
+    from sqlalchemy import text
+    with engine.begin() as conn:
+        conn.execute(text("ALTER TABLE setting ADD extra_col INT NULL"))    # ran, version row missing
+    assert migrate.migrate(engine) == [n]
+    with engine.begin() as conn:                                             # clean up for the next test
+        conn.execute(text("DELETE FROM schema_version WHERE version = :v"), {"v": n})
+        conn.execute(text("ALTER TABLE setting DROP COLUMN extra_col"))
+
+
+def test_other_errors_still_stop_the_migration(engine, monkeypatch):
+    from sqlalchemy.exc import OperationalError
+    migrate.migrate(engine)
+    n = migrate.latest(engine.dialect.name) + 1
+    extra = migrate.Migration(n, f"{n:04d}_test.sql", "ALTER TABLE no_such_table ADD x INT NULL;")
+    real = migrate.available
+    monkeypatch.setattr(migrate, "available", lambda d: [*real(d), extra])
+    with pytest.raises((OperationalError, Exception)):
+        migrate.migrate(engine)
+    assert migrate.status(engine)[0] == n - 1
+
+
 def test_every_file_has_spdx_line():
     for d in ("sqlite", "mysql"):
         for entry in (resources.files("proxykeep.db") / "migrations" / d).iterdir():

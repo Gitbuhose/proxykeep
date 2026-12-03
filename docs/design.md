@@ -142,8 +142,10 @@ and SBOM from the workflow; cosign signatures as an option. The image runs as us
   over a random cookie), plus an origin check (`Origin`, else `Referer`, must name the
   requested host). Requests without either header are refused.
 - **Brake on failures:** per address 3 free failures, then waits of 5 s, 10 s, 20 s ... up
-  to 5 minutes; per user name 10 free failures and at most 1 minute, so strangers can slow
-  the administrator down but not lock them out. The attempt is booked *before* the
+  to 5 minutes; per user name 10 free failures and at most 1 minute, so a single address
+  cannot lock the administrator out. Several addresses guessing in turn can keep the
+  per-name brake busy; against that, CrowdSec or fail2ban on the log line below block the
+  addresses themselves. The attempt is booked *before* the
   password is checked, so parallel requests cannot slip past. Each failure is logged in
   one fixed line for CrowdSec and similar tools:
   `proxykeep: login failed from=<ip> user="<name>"`. Behind Docker's userland proxy all

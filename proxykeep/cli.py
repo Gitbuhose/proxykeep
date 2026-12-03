@@ -132,11 +132,16 @@ def cmd_healthcheck() -> int:
     """Ask /healthz on LISTEN_PORT, without any proxy from the environment."""
     import urllib.request
     port = os.environ.get("LISTEN_PORT", "8080").strip() or "8080"
+    host = os.environ.get("LISTEN_HOST", "").strip()
+    if host in ("", "0.0.0.0", "::"):  # noqa: S104 - wildcard: ask loopback
+        host = "127.0.0.1"
     if not port.isdigit():
         return 1
+    if ":" in host:
+        host = f"[{host}]"
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
-        with opener.open(f"http://127.0.0.1:{port}/healthz", timeout=4) as resp:  # noqa: S310 - fixed local URL
+        with opener.open(f"http://{host}:{port}/healthz", timeout=4) as resp:  # noqa: S310 - local URL
             return 0 if resp.status == 200 else 1
     except OSError:
         return 1

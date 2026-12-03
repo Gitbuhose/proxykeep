@@ -71,7 +71,8 @@ With a MySQL container in the same stack, also fetch `compose.mysql.yaml`, add
 - **Sign-in protection:** after 3 failed attempts from one address, each further attempt
   waits (5 s, doubling up to 5 minutes); per user name the brake starts after 10 failures
   and waits at most a minute. Every failure is logged as
-  `proxykeep: login failed from=<ip> user="<name>"` for CrowdSec or fail2ban. Signing out
+  `proxykeep: login failed from=<ip> user="<name>"` – let CrowdSec or fail2ban block
+  addresses that keep guessing, especially if several addresses take turns. Signing out
   ends all sessions of the account. Where Docker publishes the port through its userland
   proxy (rootless Docker, Docker Desktop, some IPv6 set-ups), ProxyKeep sees the Docker
   gateway as the client address for everyone; use host networking or a macvlan address

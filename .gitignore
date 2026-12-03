@@ -28,3 +28,4 @@ secrets/*
 .idea/
 .vscode/
 *.swp
+*.migrate-lock

@@ -100,7 +100,8 @@ jobs:
           healthy pk
           [ "$(docker exec pk id -u)" = 10001 ]
           curl -fsS http://127.0.0.1:8080/healthz
-          docker logs pk 2>&1 | grep -q "setup code"
+          docker logs pk > pk.log 2>&1        # no pipe: grep -q would end docker logs with SIGPIPE
+          grep -q "setup code" pk.log
           if docker exec pk touch /usr/local/x 2>/dev/null; then echo "::error::root fs is writable"; exit 1; fi
           docker rm -f pk
           # the health check follows LISTEN_PORT

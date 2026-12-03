@@ -23,6 +23,7 @@ SALT, DIGEST = "A" * 22, "A" * 43
                                  f"scrypt:4194304:8:1:{SALT}:{DIGEST}",       # n too large
                                  f"scrypt:131072:8:1:{SALT}:{DIGEST}",        # needs more than MAXMEM
                                  f"scrypt:65536:16:1:{SALT}:{DIGEST}",        # likewise
+                                 f"scrypt:65536:1:1:{SALT}:{DIGEST}",         # OpenSSL refuses r=1 here
                                  "scrypt:32768:8:1:!!:!!", f"scrypt:30000:8:1:{SALT}:{DIGEST}",
                                  f"scrypt$32768$8$1${SALT}${DIGEST}",         # old separator
                                  "scrypt:32768:8:1-1-9_z"])                   # what Compose made of a "$" hash

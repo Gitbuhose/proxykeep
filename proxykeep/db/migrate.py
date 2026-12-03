@@ -26,7 +26,6 @@ GET_LOCK, SQLite an flock on `<database file>.migrate-lock`.
 
 from __future__ import annotations
 
-import fcntl
 import logging
 import os
 import re
@@ -36,6 +35,7 @@ from dataclasses import dataclass
 from importlib import resources
 
 from sqlalchemy import Connection, Engine, func, insert, inspect, select, text
+from sqlalchemy.exc import OperationalError
 
 from proxykeep.db.engine import utcnow
 from proxykeep.db.tables import schema_version
@@ -118,6 +118,8 @@ def _sqlite_lock(engine: Engine) -> Iterator[None]:
     if engine.dialect.name != "sqlite":
         yield
         return
+    import fcntl  # POSIX only; imported here so the module loads elsewhere too
+
     path = f"{engine.url.database}.migrate-lock"
     fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
     try:
@@ -126,6 +128,13 @@ def _sqlite_lock(engine: Engine) -> Iterator[None]:
     finally:
         fcntl.flock(fd, fcntl.LOCK_UN)
         os.close(fd)
+
+
+def _already_added(exc: OperationalError) -> bool:
+    """MySQL error 1060 / SQLite 'duplicate column name': an ALTER ... ADD that ran before."""
+    orig = exc.orig
+    code = orig.args[0] if orig is not None and orig.args else None
+    return code == 1060 or "duplicate column name" in str(orig).lower()
 
 
 def migrate(engine: Engine) -> list[int]:
@@ -144,7 +153,14 @@ def migrate(engine: Engine) -> list[int]:
                 if mg.version <= have:
                     continue
                 for stmt in mg.statements():
-                    conn.exec_driver_sql(stmt)
+                    try:
+                        conn.exec_driver_sql(stmt)
+                    except OperationalError as exc:
+                        if not _already_added(exc):
+                            raise
+                        # the process died after this ALTER and before the version row
+                        log.warning("%s: column exists already, counting the migration as applied", mg.name)
+                        conn.rollback()
                 conn.execute(insert(schema_version).values(version=mg.version, applied_at=utcnow()))
                 conn.commit()
                 applied.append(mg.version)
