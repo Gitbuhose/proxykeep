@@ -16,8 +16,9 @@ Ein kleiner Container neben **Nginx Proxy Manager** und **AdGuard Home**:
 3. **Später: Zertifikate per ACME mit EAB** (gekaufte Zertifikate z. B. bei IONOS) holen
    und automatisch verteilen.
 
-> **Stand:** frühe Entwicklung (Stufe 0). Der Container läuft, hat eine eigene Anmeldung
-> und prüft die Verbindungen zu NPM und AdGuard. Noch nicht für den Betrieb gedacht.
+> **Stand:** frühe Entwicklung (Stufe 1). ProxyKeep liest nur: Übersicht, Proxy Hosts,
+> Zertifikate und DNS-Abgleich. Der Zertifikatswechsel folgt in der nächsten Stufe. Noch
+> nicht für den Betrieb gedacht.
 
 Die ausführliche Anleitung steht in der [englischen README](README.md). Das Wichtigste:
 
@@ -28,6 +29,8 @@ Die ausführliche Anleitung steht in der [englischen README](README.md). Das Wic
   Hosts“ und „Certificates“ verwalten, Sichtbarkeit „Alle Elemente“.
 - Passwörter gehören in Dateien unter `secrets/` (siehe `secrets/README.md`), alle
   übrigen Einstellungen in `.env` (Vorlage `.env.example`).
+- Der DNS-Abgleich löst Namen über den Resolver des Containers auf. Fragt der Docker-Host
+  nicht den internen DNS-Server, `dns:` für den Dienst in `compose.yaml` setzen.
 - Beim ersten Start steht ein Einrichtungscode im Log (`docker compose logs proxykeep`);
   damit legt man unter `/setup` das Administrator-Konto an.
 

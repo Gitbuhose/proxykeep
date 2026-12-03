@@ -1,0 +1,63 @@
+{% extends "base.html" %}
+{% from "_macros.html" import source_errors, days with context %}
+{% block title %}{{ t('certs.title') }}{% endblock %}
+{% block content %}
+<h1 class="h3 mb-2">{{ t('certs.title') }}</h1>
+<p class="text-body-secondary small mb-3">{{ t('certs.intro') }}</p>
+{{ source_errors(inv) }}
+{% if inv.npm_ok %}
+<div data-pk-filter-group data-pk-hash="f">
+  <div class="d-flex flex-wrap gap-2 align-items-center mb-3">
+    <div class="btn-group btn-group-sm flex-wrap" role="group">
+      {% for f in ['all', 'in_use', 'in_use_expired', 'valid_unused', 'expired_unused', 'unreadable'] %}
+      <button type="button" class="btn btn-outline-secondary{% if f == 'all' %} active{% endif %}" data-pk-filter="{{ f }}">{{ t('certs.filter.' ~ f) }}</button>
+      {% endfor %}
+    </div>
+    <span class="small text-body-secondary" data-pk-count></span>
+  </div>
+  <div class="table-responsive">
+  <table class="table table-sm align-middle">
+    <thead><tr>
+      <th>{{ t('certs.name') }}</th><th>{{ t('certs.names') }}</th><th>{{ t('certs.validity') }}</th>
+      <th>{{ t('certs.issuer') }}</th><th>{{ t('certs.chain') }}</th><th>{{ t('certs.hosts') }}</th><th>{{ t('certs.status') }}</th>
+    </tr></thead>
+    <tbody>
+    {% for c in inv.certs.values() %}
+      <tr data-pk-tags="{{ c.status }}">
+        <td>
+          <div class="text-break">{{ c.npm.name or '–' }}{% if c.npm.id == inv.main_cert_id %} <span class="badge pk-lvl-target">{{ t('hosts.main') }}</span>{% endif %}</div>
+          <div class="small text-body-secondary">#{{ c.npm.id }} · {{ c.npm.provider }}</div>
+        </td>
+        <td class="small text-break">
+          {% if c.info %}{{ c.info.names | join(', ') or c.info.subject_cn }}{% else %}{{ c.npm.domains | join(', ') }}{% endif %}
+        </td>
+        <td class="small text-nowrap">
+          {% if c.info %}
+          {{ fmt_date(c.info.not_before) }} – {{ fmt_date(c.info.not_after) }}
+          <div>{{ days(c.info) }}</div>
+          {% else %}<span class="badge pk-lvl-warn">{{ t('cert.unreadable') }}</span>{% endif %}
+        </td>
+        <td class="small">
+          {% if c.info %}
+          <div class="text-break">{{ c.info.issuer or '–' }}{% if c.info.self_signed %} <span class="badge pk-lvl-warn">{{ t('certs.self_signed') }}</span>{% endif %}</div>
+          <div class="text-body-secondary">{{ c.info.level or t('certs.level_unknown') }} · {{ c.info.key }}</div>
+          <div class="font-monospace text-body-secondary pk-fp" title="SHA-256">{{ c.info.sha256 }}</div>
+          {% endif %}
+        </td>
+        <td class="small">
+          <span class="badge pk-lvl-{{ {'ok': 'ok', 'missing': 'warn', 'mismatch': 'danger', 'unreadable': 'warn'}[c.chain] }}">{{ t('certs.chain.' ~ c.chain, count=c.chain_len) }}</span>
+        </td>
+        <td>{{ c.hosts }}</td>
+        <td><span class="badge pk-lvl-{{ {'in_use': 'ok', 'in_use_expired': 'danger', 'valid_unused': 'info', 'expired_unused': 'muted', 'unreadable': 'warn'}[c.status] }}">{{ t('certs.status.' ~ c.status) }}</span></td>
+      </tr>
+    {% else %}
+      <tr><td colspan="7" class="text-body-secondary">{{ t('certs.none') }}</td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  </div>
+</div>
+{% elif not inv.npm_configured %}
+<p class="text-body-secondary">{{ t('page.npm_not_configured') }}</p>
+{% endif %}
+{% endblock %}

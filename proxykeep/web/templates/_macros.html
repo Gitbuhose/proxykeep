@@ -1,0 +1,19 @@
+{# Shared pieces of the read-only pages. #}
+
+{% macro source_errors(inv) -%}
+{% for e in inv.errors %}
+<div class="alert alert-warning py-2" role="alert">{{ err_text(e) }}</div>
+{% endfor %}
+{%- endmacro %}
+
+{% macro days(info) -%}
+{% if info %}{% set d = info.days_left(now) %}<span class="badge pk-lvl-{{ light(d) }}">{% if d < 0 %}{{ t('cert.expired') }}{% else %}{{ t('cert.days', count=d) }}{% endif %}</span>{% endif %}
+{%- endmacro %}
+
+{% macro cat_badge(cat) -%}
+<span class="badge pk-lvl-{{ levels[cat] }}" title="{{ t('cat.' ~ cat ~ '.help') }}">{{ t('cat.' ~ cat) }}</span>
+{%- endmacro %}
+
+{% macro chain_text(start, chain) -%}
+<span class="font-monospace small">{{ start }}{% for hop in chain.hops %} → {{ hop }}{% endfor %}</span>
+{%- endmacro %}

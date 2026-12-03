@@ -1,0 +1,83 @@
+{% extends "base.html" %}
+{% from "_macros.html" import source_errors, days, cat_badge with context %}
+{% block title %}{{ t('hosts.title') }}{% endblock %}
+{% block content %}
+<h1 class="h3 mb-3">{{ t('hosts.title') }}</h1>
+{{ source_errors(inv) }}
+{% if inv.npm_ok %}
+<div data-pk-filter-group data-pk-hash="f">
+  <div class="d-flex flex-wrap gap-2 align-items-center mb-3">
+    <input type="search" class="form-control form-control-sm pk-search" data-pk-search placeholder="{{ t('filter.search') }}" aria-label="{{ t('filter.search') }}">
+    <div class="btn-group btn-group-sm flex-wrap" role="group">
+      {% for f in ['all', 'warn', 'nginx', 'cert', 'other', 'nocert', 'noacl', 'norewrite', 'off'] %}
+      <button type="button" class="btn btn-outline-secondary{% if f == 'all' %} active{% endif %}" data-pk-filter="{{ f }}">{{ t('hosts.filter.' ~ f) }}</button>
+      {% endfor %}
+    </div>
+    <span class="small text-body-secondary" data-pk-count></span>
+  </div>
+  <div class="table-responsive">
+  <table class="table table-sm align-middle">
+    <thead><tr>
+      <th>{{ t('hosts.domains') }}</th><th>{{ t('hosts.target') }}</th><th>{{ t('hosts.cert') }}</th>
+      <th>{{ t('hosts.acl') }}</th><th>{{ t('hosts.options') }}</th><th>{{ t('hosts.state') }}</th>
+    </tr></thead>
+    <tbody>
+    {% for hv in inv.hosts %}
+      {% set h = hv.host %}
+      {% set rows = [] %}{% for d in h.domains %}{% if dns.get(d) %}{% set _ = rows.append(dns[d]) %}{% endif %}{% endfor %}
+      {% set cert_bad = hv.cert_unknown or hv.uncovered or (hv.cert and hv.cert.info and hv.cert.info.expired(now)) or (hv.cert and not hv.cert.info) %}
+      {% set dns_bad = rows | selectattr('category', 'in', ['open', 'missing', 'disabled', 'ip_direct']) | list %}
+      {% set norewrite = rows | selectattr('category', 'in', ['no_rewrite', 'missing', 'public']) | list %}
+      {% set tags = [] %}
+      {% if h.nginx_online is false %}{% set _ = tags.append('nginx') %}{% endif %}
+      {% if cert_bad %}{% set _ = tags.append('cert') %}{% endif %}
+      {% if h.certificate_id and h.certificate_id != inv.main_cert_id %}{% set _ = tags.append('other') %}{% endif %}
+      {% if not h.certificate_id %}{% set _ = tags.append('nocert') %}{% endif %}
+      {% if not h.access_list_id %}{% set _ = tags.append('noacl') %}{% endif %}
+      {% if norewrite %}{% set _ = tags.append('norewrite') %}{% endif %}
+      {% if not h.enabled %}{% set _ = tags.append('off') %}{% endif %}
+      {% if h.nginx_online is false or cert_bad or dns_bad %}{% set _ = tags.append('warn') %}{% endif %}
+      <tr data-pk-tags="{{ tags | join(' ') }}"{% if not h.enabled %} class="text-body-secondary"{% endif %}>
+        <td>
+          {% for d in h.domains %}
+          <div class="text-break">{{ d }}{% if dns.get(d) %} {{ cat_badge(dns[d].category) }}{% endif %}{% if d in hv.uncovered %} <span class="badge pk-lvl-warn">{{ t('hosts.not_covered') }}</span>{% endif %}</div>
+          {% endfor %}
+          <div class="small text-body-secondary">#{{ h.id }}</div>
+        </td>
+        <td class="font-monospace small text-break">{{ h.forward_scheme }}://{{ h.forward_host }}:{{ h.forward_port }}</td>
+        <td>
+          {% if hv.cert %}
+          <div class="text-break">{{ hv.cert.npm.name or ('#' ~ hv.cert.npm.id) }}{% if h.certificate_id == inv.main_cert_id %} <span class="badge pk-lvl-target">{{ t('hosts.main') }}</span>{% endif %}</div>
+          <div>{% if hv.cert.info %}{{ days(hv.cert.info) }}{% else %}<span class="badge pk-lvl-warn">{{ t('cert.unreadable') }}</span>{% endif %}</div>
+          {% elif hv.cert_unknown %}
+          <span class="badge pk-lvl-warn">{{ t('hosts.cert_unknown', id=h.certificate_id) }}</span>
+          {% else %}
+          <span class="text-body-secondary">{{ t('hosts.no_cert') }}</span>
+          {% endif %}
+        </td>
+        <td class="small">
+          {% if h.access_list_id %}{{ h.access_list_name or ('#' ~ h.access_list_id) }}
+          {% else %}<span class="text-body-secondary">{{ t('hosts.no_acl') }}</span>{% if norewrite %} <span class="badge pk-lvl-warn" title="{{ t('hosts.open_help') }}">{{ t('hosts.open') }}</span>{% endif %}{% endif %}
+        </td>
+        <td class="small">
+          {% for flag, key in [(h.ssl_forced, 'ssl'), (h.http2, 'http2'), (h.hsts, 'hsts'), (h.websocket, 'ws'), (h.block_exploits, 'exploits'), (h.caching, 'cache'), (h.advanced_config, 'custom'), (h.locations > 0, 'locations')] %}
+          {% if flag %}<span class="badge text-bg-light border" title="{{ t('hosts.opt.' ~ key ~ '.help') }}">{{ t('hosts.opt.' ~ key) }}</span>{% endif %}
+          {% endfor %}
+        </td>
+        <td class="small">
+          {% if h.enabled %}<span class="badge pk-lvl-ok">{{ t('hosts.on') }}</span>{% else %}<span class="badge pk-lvl-muted">{{ t('hosts.off') }}</span>{% endif %}
+          {% if h.nginx_online is false %}<span class="badge pk-lvl-danger">{{ t('hosts.nginx_error') }}</span>{% endif %}
+        </td>
+      </tr>
+    {% else %}
+      <tr><td colspan="6" class="text-body-secondary">{{ t('hosts.none') }}</td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  </div>
+  {% if not dns %}<p class="small text-body-secondary">{{ t('hosts.no_dns') }}</p>{% endif %}
+</div>
+{% elif not inv.npm_configured %}
+<p class="text-body-secondary">{{ t('page.npm_not_configured') }}</p>
+{% endif %}
+{% endblock %}

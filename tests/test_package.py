@@ -19,7 +19,7 @@ TEMPLATES = resources.files("proxykeep.web") / "templates"
 
 
 def _py_files():
-    for top in ("proxykeep", "tools", "tests"):
+    for top in ("proxykeep", "tools", "tests", "tests_live"):
         for dirpath, _dirs, files in os.walk(os.path.join(ROOT, top)):
             for f in files:
                 if f.endswith(".py"):
@@ -125,3 +125,33 @@ def test_healthcheck_command_without_server():
     assert subprocess.run([sys.executable, "-m", "proxykeep", "healthcheck"], env=env).returncode == 1
     env["LISTEN_PORT"] = "x"
     assert subprocess.run([sys.executable, "-m", "proxykeep", "healthcheck"], env=env).returncode == 1
+
+
+def test_dynamic_translation_keys_of_the_read_only_pages():
+    """Keys built at run time (t('cat.' ~ c), finding.<key>, filters, statuses) exist."""
+    en = json.loads((resources.files("proxykeep.web") / "locales" / "en.json").read_text())
+    from proxykeep import dnscheck
+    keys = [f"cat.{c}" for c in dnscheck.CATEGORIES] + [f"cat.{c}.help" for c in dnscheck.CATEGORIES]
+    src = open(os.path.join(ROOT, "proxykeep", "inventory.py"), encoding="utf-8").read()
+    findings = set(re.findall(r'Finding\("\w+", "([a-z_]+)"', src))
+    findings |= {f"dns_{c}" for c, _lvl in re.findall(r'\("([a-z_]+)", "(danger|warn|info)"\)', src)}
+    assert {"nginx_error", "dns_open", "dns_disabled", "newer_cert"} <= findings
+    keys += [f"finding.{k}" for k in findings]
+    keys += [f"level.{lv}" for lv in ("danger", "warn", "info", "ok")]
+    # lists the templates loop over: `{% for x in ['a', 'b'] %} ... t('prefix.' ~ x)`
+    for entry in TEMPLATES.iterdir():
+        html = entry.read_text()
+        for var, items in re.findall(r"{%\s*for (\w+) in \[([^\]]*)\]\s*%}", html):
+            for prefix in re.findall(rf"t\('([a-z_.]+\.)' ~ {var}\)", html):
+                keys += [prefix + v for v in re.findall(r"'([a-z_]+)'", items)]
+        for _flag, var, items in re.findall(r"{%\s*for (\w+), (\w+) in \[(.*?)\]\s*%}", html, re.S):
+            for prefix in re.findall(rf"t\('([a-z_.]+\.)' ~ {var}( ~ '\.help')?\)", html):
+                for v in re.findall(r"'([a-z0-9_]+)'\)", items):
+                    keys.append(prefix[0] + v + prefix[1].replace(" ~ '", "").replace("'", ""))
+    for status in ("in_use", "in_use_expired", "valid_unused", "expired_unused", "unreadable"):
+        keys.append(f"certs.status.{status}")
+    for chain in ("ok", "missing", "mismatch", "unreadable"):
+        keys.append(f"certs.chain.{chain}")
+    missing = sorted(k for k in set(keys) if k not in en)
+    assert missing == []
+    assert any(k.startswith("hosts.filter.") for k in keys) and "hosts.opt.ssl.help" in keys

@@ -40,3 +40,15 @@
 .pk-state-warn { background: #9A5A00; }
 .pk-state-fail { background: #B3321C; }
 .pk-state-unknown { background: #5C6B69; }
+
+/* Levels on the read-only pages (badges); text stays readable in light and dark mode */
+.pk-lvl-ok { background: #2F7A1B; color: #fff; }
+.pk-lvl-warn { background: #9A5A00; color: #fff; }
+.pk-lvl-danger { background: #B3321C; color: #fff; }
+.pk-lvl-info { background: #1F5F99; color: #fff; }
+.pk-lvl-muted { background: #5C6B69; color: #fff; }
+.pk-lvl-target { background: var(--pk-keep); color: #fff; }
+[data-bs-theme="dark"] .pk-lvl-target { color: var(--pk-ink); }
+.pk-tile:hover { border-color: var(--pk-teal); }
+.pk-search { max-width: 16rem; }
+.pk-fp { font-size: .7rem; word-break: break-all; max-width: 18rem; }

@@ -66,8 +66,40 @@ jobs:
           pytest -q -rs | tee pytest.log
           if grep -q "SKIPPED" pytest.log; then echo "::error::MySQL tests were skipped"; exit 1; fi
 
+  npm-live:
+    # Read test against a real NPM, the version the known traps were measured on.
+    runs-on: ubuntu-latest
+    services:
+      npm:
+        image: jc21/nginx-proxy-manager:2.17.1
+        env:
+          INITIAL_ADMIN_EMAIL: proxykeep-ci@example.org      # lower case, NPM compares it that way
+          INITIAL_ADMIN_PASSWORD: ci-npm-admin-password
+          DISABLE_IPV6: "true"
+        ports: ["8181:81"]
+    env:
+      PROXYKEEP_LIVE_NPM_URL: http://127.0.0.1:8181
+      PROXYKEEP_LIVE_NPM_ADMIN: proxykeep-ci@example.org
+      PROXYKEEP_LIVE_NPM_ADMIN_PASSWORD: ci-npm-admin-password
+      PROXYKEEP_LIVE_NPM_USER: proxykeep@example.org
+      PROXYKEEP_LIVE_NPM_PASSWORD: ci-npm-user-password
+      PROXYKEEP_LIVE_EXPECT: npm-expect.json         # in the workspace, holds no secrets
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - run: pip install -e ".[web,mysql,dev]"
+      - name: Prepare NPM (user, certificates, proxy hosts)
+        run: python tests_live/setup_npm.py
+      - name: Read test against the real NPM (no test may be skipped)
+        shell: bash
+        run: |
+          pytest -q -rs tests_live | tee live.log
+          if grep -q "SKIPPED" live.log; then echo "::error::live tests were skipped"; exit 1; fi
+
   image:
-    needs: [lint, test-sqlite, test-mysql]
+    needs: [lint, test-sqlite, test-mysql, npm-live]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -126,6 +158,9 @@ jobs:
         uses: docker/metadata-action@v6
         with:
           images: ghcr.io/gitbuhose/proxykeep   # ghcr needs a lower-case name
+          # GitHub reports the repository licence as "GPL-3.0"; the project is GPL-3.0-or-later
+          labels: |
+            org.opencontainers.image.licenses=GPL-3.0-or-later
           tags: |
             type=edge,branch=main
             type=semver,pattern={{version}}

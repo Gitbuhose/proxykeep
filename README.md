@@ -21,9 +21,28 @@ does what neither interface can:
 
 [Deutsche Kurzfassung](README.de.md)
 
-> **Status:** early development (stage 0 of the [design](docs/design.md)). The container
-> runs, has its own sign-in and tests the connections to NPM and AdGuard. Reading and
-> switching certificates follow in the next stages. Not for production use yet.
+> **Status:** early development (stage 1 of the [design](docs/design.md)). ProxyKeep
+> reads only: overview, proxy hosts, certificates and the DNS comparison. Switching
+> certificates follows in the next stage. Not for production use yet.
+
+## What it shows (read only)
+
+- **Overview:** the certificate most proxy hosts use, with days left; hosts, rewrites and
+  a list of what needs attention (nginx errors, certificates that are expired or do not
+  cover a host's domains, broken rewrite chains, orphaned rewrites, expired unused
+  certificates, a newer certificate waiting to be rolled out).
+- **Proxy hosts:** domains with their DNS finding, target, certificate, access list,
+  options; filters for hosts that need attention.
+- **Certificates:** validity read from the certificate itself (NPM's own expiry field is
+  an hour off), names, issuer, validation level, key, chain, fingerprint, use.
+- **DNS comparison:** every proxy host domain with its rewrite chain and what the
+  container's resolver answers, plus rewrites without a proxy host. Names are resolved
+  through the container's own resolver (IPv4), at most 15 per second and for at most 3
+  seconds per page view; answers are kept for 5 minutes. If the Docker host does not ask
+  your internal DNS server, set `dns:` for the service in `compose.yaml`.
+
+Tested against NPM 2.17.1: the CI reads from a real NPM of that version. AdGuard Home is
+replaced by a stand-in shaped after answers measured on a live installation.
 
 ## Why
 
@@ -64,6 +83,9 @@ With a MySQL container in the same stack, also fetch `compose.mysql.yaml`, add
 - **Give ProxyKeep its own NPM user**, not an administrator: permissions "Proxy Hosts" and
   "Certificates" set to *manage*, visibility *All Items*. Accounts with two-factor
   sign-in cannot be used through the API.
+- **AdGuard Home drops DNS queries above `ratelimit` (default 20 per second and /24)**
+  without an answer. ProxyKeep stays below that, but other clients in the same subnet
+  count as well; names that time out show as "not checked".
 - **NPM writes uploaded private keys into its own log** (also when you upload through the
   NPM interface). This is NPM's behaviour; keep NPM's logs private.
 - AdGuard Home has no permission levels. ProxyKeep reads its password from a secret file

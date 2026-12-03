@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Nginx Proxy Manager API client (stage 0: version, sign-in, own user and permissions).
+"""Nginx Proxy Manager API client: version, sign-in, own user and permissions (stage 0),
+proxy hosts and certificates read only (stage 1).
 
 Measured against NPM 2.17.1:
 - GET  /api/            -> {status, setup, version: {major, minor, revision}}, no sign-in
@@ -8,24 +9,181 @@ Measured against NPM 2.17.1:
 - GET  /api/users/me?expand=permissions -> {id, name, email, roles, permissions: {...}}
   Without expand the permissions are missing. A non-admin user needs visibility "all"
   and "manage" on proxy hosts and certificates.
+- GET  /api/nginx/proxy-hosts?expand=access_list -> [{id, enabled, domain_names, forward_*,
+                        certificate_id, ssl_forced, ..., meta: {nginx_online, nginx_err}}]
+- GET  /api/nginx/certificates -> [{id, provider, nice_name, domain_names, expires_on, ...,
+                        meta: {certificate, intermediate_certificate}}]
+  `expires_on` is one hour off the real expiry; the expiry is always read from the
+  certificate itself (proxykeep.certs). Other NPM versions may put more into `meta`
+  (a private key); only the two public PEM fields are ever kept.
+
+The token from POST /api/tokens lives 24 h. TokenCache keeps it in memory (never on disk)
+so a page view does not sign in again each time.
 """
 
 from __future__ import annotations
 
+import threading
+import time
+from dataclasses import dataclass
+from datetime import datetime
+
 import httpx
 
-from proxykeep.providers import PROTOCOL, TWO_FACTOR, Check, ProviderError, error_check, make_client, request_json
+from proxykeep.providers import (
+    AUTH,
+    PROTOCOL,
+    TWO_FACTOR,
+    Check,
+    ProviderError,
+    error_check,
+    make_client,
+    request_json,
+)
 
 SYSTEM = "npm"
 NEEDED = {"visibility": "all", "proxy_hosts": "manage", "certificates": "manage"}
+TOKEN_MAX_AGE = 3600         # use a cached token at most this long ...
+TOKEN_MARGIN = 300           # ... and never closer than this to its expiry
+
+
+class TokenCache:
+    """One NPM token per (URL, user), in memory only. Thread-safe: FastAPI runs page
+    handlers in a thread pool."""
+
+    def __init__(self, clock=time.time):
+        self._lock = threading.Lock()
+        self._clock = clock
+        self._entries: dict[tuple[str, str], tuple[str, float]] = {}
+
+    def get(self, key: tuple[str, str]) -> str | None:
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is None:
+                return None
+            if self._clock() >= entry[1]:
+                del self._entries[key]
+                return None
+            return entry[0]
+
+    def put(self, key: tuple[str, str], token: str, expires: object) -> None:
+        now = self._clock()
+        until = now + TOKEN_MAX_AGE
+        if isinstance(expires, str):
+            try:
+                until = min(until, datetime.fromisoformat(expires.replace("Z", "+00:00")).timestamp() - TOKEN_MARGIN)
+            except ValueError:
+                until = now + TOKEN_MARGIN
+        if until <= now:
+            return
+        with self._lock:
+            self._entries[key] = (token, until)
+
+    def drop(self, key: tuple[str, str], token: str) -> None:
+        with self._lock:
+            if self._entries.get(key, ("",))[0] == token:
+                del self._entries[key]
+
+
+@dataclass(frozen=True)
+class ProxyHost:
+    id: int
+    enabled: bool
+    domains: tuple[str, ...]           # lower case
+    forward_scheme: str
+    forward_host: str
+    forward_port: int
+    certificate_id: int                # 0 = no certificate
+    ssl_forced: bool
+    http2: bool
+    hsts: bool
+    websocket: bool
+    block_exploits: bool
+    caching: bool
+    access_list_id: int                # 0 = none
+    access_list_name: str | None
+    nginx_online: bool | None          # None = NPM did not say
+    advanced_config: bool              # only whether there is one, never its content
+    locations: int
+
+
+@dataclass(frozen=True)
+class NpmCertificate:
+    id: int
+    name: str
+    provider: str
+    domains: tuple[str, ...]           # lower case, as NPM lists them
+    certificate_pem: str | None        # public parts only
+    chain_pem: str | None
+
+
+def _int(value, default: int = 0) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _names(value) -> tuple[str, ...]:
+    if not isinstance(value, list):
+        return ()
+    return tuple(str(d).strip().lower().rstrip(".") for d in value if isinstance(d, str) and d.strip())
+
+
+def _pem(value) -> str | None:
+    return value if isinstance(value, str) and "-----BEGIN CERTIFICATE-----" in value else None
+
+
+def parse_proxy_host(item: dict) -> ProxyHost:
+    meta = item.get("meta") if isinstance(item.get("meta"), dict) else {}
+    online = meta.get("nginx_online")
+    acl = item.get("access_list") if isinstance(item.get("access_list"), dict) else {}
+    acl_id = _int(item.get("access_list_id"))
+    acl_name = acl.get("name") if isinstance(acl.get("name"), str) else None
+    locations = item.get("locations")
+    return ProxyHost(
+        id=_int(item.get("id")),
+        enabled=bool(item.get("enabled")),
+        domains=_names(item.get("domain_names")),
+        forward_scheme=str(item.get("forward_scheme") or "")[:10],
+        forward_host=str(item.get("forward_host") or "")[:255],
+        forward_port=_int(item.get("forward_port")),
+        certificate_id=max(0, _int(item.get("certificate_id"))),
+        ssl_forced=bool(item.get("ssl_forced")),
+        http2=bool(item.get("http2_support")),
+        hsts=bool(item.get("hsts_enabled")),
+        websocket=bool(item.get("allow_websocket_upgrade")),
+        block_exploits=bool(item.get("block_exploits")),
+        caching=bool(item.get("caching_enabled")),
+        access_list_id=acl_id,
+        access_list_name=(acl_name[:100] if acl_name else None) if acl_id else None,
+        nginx_online=online if isinstance(online, bool) else None,
+        advanced_config=bool(str(item.get("advanced_config") or "").strip()),
+        locations=len(locations) if isinstance(locations, list) else 0,
+    )
+
+
+def parse_certificate(item: dict) -> NpmCertificate:
+    meta = item.get("meta") if isinstance(item.get("meta"), dict) else {}
+    return NpmCertificate(
+        id=_int(item.get("id")),
+        name=str(item.get("nice_name") or "")[:255],
+        provider=str(item.get("provider") or "")[:40],
+        domains=_names(item.get("domain_names")),
+        certificate_pem=_pem(meta.get("certificate")),
+        chain_pem=_pem(meta.get("intermediate_certificate")),
+    )
 
 
 class NpmClient:
-    def __init__(self, base_url: str, user: str, password: str, *, verify: bool = True, timeout: float = 10.0,
-                 transport: httpx.BaseTransport | None = None):
+    def __init__(self, base_url: str, user: str, password: str, *, verify: bool = True,
+                 timeout: float | httpx.Timeout = 10.0, transport: httpx.BaseTransport | None = None,
+                 tokens: TokenCache | None = None):
         self._user = user
         self._password = password
         self._token: str | None = None
+        self._tokens = tokens
+        self._key = (base_url, user)
         self._http = make_client(base_url, verify=verify, timeout=timeout, transport=transport)
 
     def __enter__(self) -> NpmClient:
@@ -53,13 +211,40 @@ class NpmClient:
         if not isinstance(token, str) or not token:
             raise ProviderError(SYSTEM, PROTOCOL)
         self._token = token
+        if self._tokens is not None:
+            self._tokens.put(self._key, token, data.get("expires"))
         return ms
 
     def _get(self, path: str):
+        cached = False
+        if self._token is None and self._tokens is not None:
+            self._token = self._tokens.get(self._key)
+            cached = self._token is not None
         if self._token is None:
             self.login()
-        data, _ = request_json(self._http, SYSTEM, "GET", path, headers={"Authorization": f"Bearer {self._token}"})
+        try:
+            data, _ = request_json(self._http, SYSTEM, "GET", path,
+                                   headers={"Authorization": f"Bearer {self._token}"})
+        except ProviderError as exc:
+            if not (cached and exc.kind == AUTH):
+                raise
+            self._tokens.drop(self._key, self._token)       # revoked or NPM restarted: sign in once more
+            self.login()
+            data, _ = request_json(self._http, SYSTEM, "GET", path,
+                                   headers={"Authorization": f"Bearer {self._token}"})
         return data
+
+    def _list(self, path: str) -> list[dict]:
+        data = self._get(path)
+        if not isinstance(data, list) or not all(isinstance(i, dict) for i in data):
+            raise ProviderError(SYSTEM, PROTOCOL)
+        return data
+
+    def proxy_hosts(self) -> list[ProxyHost]:
+        return [parse_proxy_host(i) for i in self._list("/api/nginx/proxy-hosts?expand=access_list")]
+
+    def certificates(self) -> list[NpmCertificate]:
+        return [parse_certificate(i) for i in self._list("/api/nginx/certificates")]
 
     def me(self) -> dict:
         data = self._get("/api/users/me?expand=permissions")
