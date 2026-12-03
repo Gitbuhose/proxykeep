@@ -1,0 +1,141 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install "ruff>=0.6"
+      - run: ruff check .
+
+  test-sqlite:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python: ["3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: pip install -e ".[web,mysql,dev]"
+      - run: pytest -q
+
+  test-mysql:
+    runs-on: ubuntu-latest
+    services:
+      mysql:
+        image: mysql:8.0
+        env:
+          MYSQL_ROOT_PASSWORD: ci-root-password
+          MYSQL_DATABASE: proxykeep_test
+        ports: ["3306:3306"]
+        options: >-
+          --health-cmd "mysqladmin ping -h 127.0.0.1 --silent"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+    env:
+      PROXYKEEP_TEST_MYSQL_URL: mysql+pymysql://root@127.0.0.1:3306/proxykeep_test
+      PROXYKEEP_TEST_MYSQL_PASSWORD: ci-root-password
+      PROXYKEEP_TEST_MYSQL_ADMIN: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -e ".[web,mysql,dev]"
+      - name: Tests against SQLite and MySQL (no MySQL test may be skipped)
+        run: |
+          pytest -q -rs | tee pytest.log
+          ! grep -q "SKIPPED" pytest.log
+
+  image:
+    needs: [lint, test-sqlite, test-mysql]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build for the smoke test (amd64)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          load: true
+          tags: proxykeep:ci
+          build-args: |
+            VERSION=ci
+            REVISION=${{ github.sha }}
+      - name: Smoke test - starts, healthy, not root, read-only root file system
+        run: |
+          docker run -d --name pk --read-only --tmpfs /tmp --cap-drop ALL -p 8080:8080 proxykeep:ci
+          for i in $(seq 1 30); do
+            state=$(docker inspect -f '{{.State.Health.Status}}' pk)
+            [ "$state" = healthy ] && break
+            sleep 2
+          done
+          docker logs pk
+          [ "$(docker inspect -f '{{.State.Health.Status}}' pk)" = healthy ]
+          [ "$(docker exec pk id -u)" = 10001 ]
+          curl -fsS http://127.0.0.1:8080/healthz
+          docker logs pk 2>&1 | grep -q "setup code"
+          ! docker exec pk sh -c 'touch /usr/local/x' 2>/dev/null
+          docker rm -f pk
+      - name: Compose files are valid
+        run: |
+          cp .env.example .env
+          for f in npm_password adguard_password db_password db_root_password; do printf x > secrets/$f; done
+          docker compose -f compose.yaml config -q
+          docker compose -f compose.yaml -f compose.mysql.yaml config -q
+
+      - uses: docker/login-action@v3
+        if: github.event_name != 'pull_request'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/gitbuhose/proxykeep   # ghcr needs a lower-case name
+          tags: |
+            type=edge,branch=main
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=semver,pattern={{major}}
+            type=ref,event=pr
+      - name: Build amd64 + arm64 (push on main and tags)
+        id: push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: ${{ github.event_name != 'pull_request' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            VERSION=${{ steps.meta.outputs.version }}
+            REVISION=${{ github.sha }}
+          provenance: mode=max
+          sbom: true

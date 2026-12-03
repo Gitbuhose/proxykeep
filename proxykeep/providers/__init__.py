@@ -1,0 +1,80 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Clients for the systems ProxyKeep talks to (NPM, DNS providers).
+
+Rules for every client:
+- A response body is never logged, printed or put into an exception; errors carry a kind
+  and the HTTP status only. NPM answers can contain private keys.
+- Only the configured base URL is contacted; redirects are not followed and proxy
+  settings from the environment are ignored (trust_env=False).
+"""
+
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass, field
+
+import httpx
+
+from proxykeep import __version__
+
+USER_AGENT = f"ProxyKeep/{__version__}"
+
+# Error kinds, also used as translation keys (err.<kind>)
+UNREACHABLE, TIMEOUT, TLS, AUTH, FORBIDDEN, NOT_FOUND, HTTP, PROTOCOL, TWO_FACTOR, REDIRECT = (
+    "unreachable", "timeout", "tls", "auth", "forbidden", "not_found", "http", "protocol", "two_factor", "redirect")
+
+
+class ProviderError(RuntimeError):
+    def __init__(self, system: str, kind: str, status: int | None = None):
+        self.system, self.kind, self.status = system, kind, status
+        super().__init__(f"{system}: {kind}" + (f" (HTTP {status})" if status else ""))
+
+
+@dataclass(frozen=True)
+class Check:
+    """One line of the connection test. state: ok, warn, fail or unknown.
+    `detail` is a translation key, `params` fill it in."""
+    area: str
+    name: str
+    state: str
+    detail: str
+    params: dict = field(default_factory=dict)
+
+
+def error_check(area: str, name: str, exc: ProviderError) -> Check:
+    return Check(area, name, "fail", f"err.{exc.kind}", {"status": exc.status or ""})
+
+
+def make_client(base_url: str, *, verify: bool, timeout: float,
+                transport: httpx.BaseTransport | None, auth=None) -> httpx.Client:
+    return httpx.Client(base_url=base_url, timeout=timeout, verify=verify, transport=transport, auth=auth,
+                        follow_redirects=False, trust_env=False, headers={"User-Agent": USER_AGENT})
+
+
+def request_json(client: httpx.Client, system: str, method: str, path: str, **kw):
+    """Send a request and return (decoded JSON, milliseconds). Errors never include the body."""
+    start = time.monotonic()
+    try:
+        resp = client.request(method, path, **kw)
+    except httpx.TimeoutException:
+        raise ProviderError(system, TIMEOUT) from None
+    except httpx.ConnectError as exc:
+        kind = TLS if "SSL" in type(exc.__cause__ or exc).__name__ or "CERTIFICATE" in str(exc).upper() else UNREACHABLE
+        raise ProviderError(system, kind) from None
+    except httpx.HTTPError:
+        raise ProviderError(system, UNREACHABLE) from None
+    ms = int((time.monotonic() - start) * 1000)
+    if resp.is_redirect:
+        raise ProviderError(system, REDIRECT, resp.status_code)
+    if resp.status_code == 401:
+        raise ProviderError(system, AUTH, 401)
+    if resp.status_code == 403:
+        raise ProviderError(system, FORBIDDEN, 403)
+    if resp.status_code == 404:
+        raise ProviderError(system, NOT_FOUND, 404)
+    if resp.status_code >= 300:
+        raise ProviderError(system, HTTP, resp.status_code)
+    try:
+        return resp.json(), ms
+    except ValueError:
+        raise ProviderError(system, PROTOCOL, resp.status_code) from None

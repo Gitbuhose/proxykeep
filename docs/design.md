@@ -1,0 +1,274 @@
+# ProxyKeep – design
+
+_Status: stage 0 (skeleton) · started 2026-12-03 · Python · SQLite/MySQL · GPL-3.0-or-later.
+Origin: the "proxy & certificates" module of the maintainer's HomeKeep dashboard (PHP),
+whose measurements and logic are taken over; no code is copied._
+
+This document is written for the public: no real domains, addresses, host names or
+people. The placeholder domain is `example.org`.
+
+---
+
+## The idea in one sentence
+
+A small container next to **Nginx Proxy Manager** (NPM) and **AdGuard Home** that does
+three things neither interface can:
+
+1. **Swap your own certificate (not Let's Encrypt) in one step** – upload, check, switch
+   all proxy hosts, log, undo.
+2. **Create a proxy host and its DNS rewrite in one step** – plus a comparison showing
+   where NPM and DNS have drifted apart.
+3. **Later: certificates via ACME with external account binding** (bought certificates
+   from providers such as IONOS, Sectigo, ZeroSSL) fetched and rolled out automatically.
+
+## Why another tool
+
+| Existing | does | does not |
+|---|---|---|
+| PlugNPiN | Docker labels → NPM host + Pi-hole/AdGuard | no certificates, only Docker containers |
+| npm-dns-sync, npm-technitium-dns-sync | NPM hosts → DNS entries | no interface, no certificates |
+| adguardhome-sync | AdGuard ↔ AdGuard | no NPM |
+| NPM itself | upload a custom certificate | assign it to each host by hand, no check, no undo, no ACME CA of your choice |
+
+**The gap:** whoever uses a bought wildcard certificate in NPM has to assign it to every
+host by hand at each renewal. From March 2027 (at most 100 days of validity) that means
+about four times a year. That is the core.
+
+**Audience:** home labs and small companies with NPM, an internal DNS server (AdGuard,
+later Pi-hole/Technitium) and their own domain, especially with certificates that do not
+come from Let's Encrypt.
+
+The tools above are a list of known problems only; nothing is copied from them.
+
+---
+
+## Taken over from HomeKeep – and what not
+
+**Taken over (logic and findings, no code):**
+- Overview, proxy host list, certificate list, DNS comparison with all finding categories
+- Switching with checks, order, per-host log, undo, lock against parallel runs
+- Upload (certificate, chain, key) in memory only; clean-up of expired, unused certificates
+- All measured NPM/AdGuard traps (section "Known traps")
+
+**Not taken over:**
+- The HomeKeep page framework → a lean framework of its own
+- MySQL as the only database → **SQLite by default, MySQL optional**
+- Apache basic auth → **own sign-in**
+- Look-ups in other HomeKeep modules → dropped (maybe later as an optional webhook)
+- Assumptions of one installation (one domain, rewrite target `npm.<domain>`) → configurable
+
+## Language
+
+- **Interface:** English and German (one JSON file per language, language from the
+  browser, switchable).
+- **Repository:** README, docs, code, comments and commit messages in English; a short
+  `README.de.md` in addition.
+
+---
+
+## Architecture
+
+```
+ ┌──────────── container ─────────────┐
+ │ web (FastAPI + uvicorn, port 8080) │──► NPM API       (proxy hosts, certificates)
+ │ CLI (migrate, check, passwords)    │──► DNS provider  (AdGuard; later Pi-hole, Technitium)
+ │ SQLite /data/proxykeep.sqlite      │──► ACME CA with EAB (stage 4)
+ └──────────────┬─────────────────────┘
+                └─ or external: MySQL 8.0+ (optional)
+```
+
+- **Stack:** Python ≥ 3.12, FastAPI + uvicorn + Jinja2, `httpx` for NPM/AdGuard,
+  `cryptography` for certificate checks (from stage 1), SQLAlchemy Core (no ORM) with
+  SQLite or MySQL through `PyMySQL` (pure Python, nothing to compile in the slim image).
+  Server-rendered pages with Bootstrap 5 and plain JavaScript shipped in the package
+  (`static/vendor/`), no CDN, no Node, no build step. Image based on `python:3.12-slim`.
+- **Why Python:** for stage 4, the `acme` library (from the certbot project) is an ACME
+  client that can be driven directly – create key and CSR yourself and wait ~25 minutes
+  for an order to finish, without certbot's fixed 90 s timeout.
+- **Configuration through environment variables**, secrets optionally as `*_FILE`
+  (Docker secrets); see `.env.example`. An empty secret file counts as "not set".
+- **Providers as building blocks:** an interface `DnsProvider` (`list`, `add`, `delete`,
+  `update`), AdGuard first. Pi-hole and Technitium follow without touching the core.
+  Stage 0 implements reading only.
+- **Several domains:** a switch works per certificate (all hosts on certificate A → B),
+  not per domain, so it works with several domains and certificates.
+- **Operation: Docker is the main way.** One container, one process (uvicorn), one volume
+  `/data` (only needed with SQLite), shipped with ready Compose files.
+- **Later also: an official installation for an LXC** (any Debian/Ubuntu machine without
+  Docker): own system user, venv under `/opt/proxykeep`, configuration in
+  `/etc/proxykeep/`, systemd unit, data under `/var/lib/proxykeep`, files under
+  `deploy/lxc/`. Same environment variables (in an `EnvironmentFile`).
+- **Timed work runs inside the app process** (a background task in uvicorn), not via
+  cron or systemd timers. A lock in the database keeps two containers from switching at
+  the same time. The CLI stays for manual work, migrations and emergencies.
+- **Reachability:** call the container directly on its port in the LAN, not through NPM.
+  A broken roll-out would otherwise lock the tool out of itself.
+
+## Docker Compose and image
+
+| File | Content |
+|---|---|
+| `compose.yaml` | ProxyKeep with SQLite in a named volume, port 8080, `restart: unless-stopped`, read-only root file system, all capabilities dropped |
+| `compose.mysql.yaml` | adds a MySQL 8.0 container with volume and health check; ProxyKeep waits for `service_healthy` |
+| `.env.example` | every variable with a comment |
+| `secrets/README.md` | how passwords are stored as files; the folder is git-ignored |
+
+**Image** (decided 2026-12-03): `ghcr.io/gitbuhose/proxykeep`, built and pushed by GitHub
+Actions with the built-in token. A Docker Hub mirror can be added to the same workflow
+later. Tags: `latest`, `1`, `1.2`, `1.2.3` from git tags, `edge` from `main`; the docs
+recommend a fixed version. Platforms `linux/amd64` and `linux/arm64`. Build provenance
+and SBOM from the workflow; cosign signatures as an option. The image runs as user
+10001, health check `/healthz` without sign-in that answers only "ok".
+
+## Security (the most important part – the tool may change proxy, DNS and keys)
+
+- **Own sign-in is required:** one administrator. Without `ADMIN_PASSWORD_HASH` the first
+  start shows `/setup`, protected by a one-time **setup code** printed to the container
+  log, so nobody who merely reaches the port first can claim the instance. Alternatively
+  the hash comes from the environment (`proxykeep hash-password`).
+- **Password hashes:** scrypt from the Python standard library (n=2^15, r=8, p=1),
+  format `scrypt$n$r$p$salt$hash` – no compiled dependency (decided 2026-12-03, instead of
+  bcrypt).
+- **Sessions** in signed cookies (HMAC-SHA256, key derived from `APP_SECRET`), HttpOnly,
+  SameSite=Strict, Secure on https or with `COOKIE_SECURE=true`. They end after
+  `SESSION_IDLE_HOURS` idle and at the latest `SESSION_MAX_DAYS` after sign-in; a new
+  password ends all sessions (generation counter). No sessions in the database.
+- **CSRF:** a token per form (HMAC over the session and the form's path; before sign-in
+  over a random cookie), plus an origin check (`Origin`, else `Referer`, must name the
+  requested host). Requests without either header are refused.
+- **Brake on failures:** after 3 failed sign-ins per address or user name, waits of 5 s,
+  10 s, 20 s ... up to 5 minutes. Each failure is logged in one fixed line for CrowdSec
+  and similar tools: `proxykeep: login failed from=<ip> user="<name>"`.
+- **Optional (later):** trust a header from a sign-in proxy in front (Authelia,
+  Authentik), only when switched on explicitly and only from a configured proxy address.
+- **Private keys never go into the database, a log or onto the disk.** Upload as a text
+  field ("choose file" fills it in the browser), not as `UploadFile` – Starlette writes
+  larger uploads to a temporary file. To NPM the key goes as a multipart part with a file
+  name, from memory. Logging never shows request bodies; NPM answers are never shown raw.
+  Errors from the HTTP clients carry a kind and a status code, never the body.
+- The container runs **as a non-root user**, writes only to `/data`, works with a
+  read-only root file system. Content-Security-Policy without inline scripts or styles.
+- No outbound access except to the configured addresses (no redirects followed, proxy
+  environment variables ignored); no telemetry.
+- README: **do not expose to the internet**; create an NPM user with minimal rights.
+- `SECURITY.md` with a private reporting route.
+
+## Data
+
+Tables: `schema_version`, `account`, `setting` (stage 0); from stage 2 `run`,
+`run_host`, `cert_action`. Proxy hosts, certificates and rewrites are **never mirrored**;
+they are always read live.
+
+| | Example | For |
+|---|---|---|
+| SQLite (default) | `sqlite:////data/proxykeep.sqlite` | one container, nothing to set up |
+| MySQL | `mysql+pymysql://proxykeep@db.example.org:3306/proxykeep?charset=utf8mb4` | a separate database on a database host, backed up there |
+
+- Password **not in the URL** but in `DATABASE_PASSWORD` / `DATABASE_PASSWORD_FILE`.
+- **Supported:** MySQL 8.0 and newer (tested in CI). MariaDB is not promised.
+- Same queries for both through SQLAlchemy Core; `pool_pre_ping` so a MySQL restart or
+  timeout does not surface as an error. MySQL sessions run with `time_zone = '+00:00'`.
+- **Times in the database are always UTC**, displayed in the zone from `TZ`.
+
+**Migrations:** numbered SQL files, only adding, one folder per database
+(`migrations/sqlite/`, `migrations/mysql/`) with the same numbers, plus `schema_version`.
+MySQL does not know `ADD COLUMN IF NOT EXISTS`, so repeat safety comes from the version
+table and a `GET_LOCK` around the run.
+
+- `DB_MIGRATE=auto` (default): apply at start-up; the database user needs `CREATE`,
+  `ALTER`, `INDEX`.
+- `DB_MIGRATE=off`: only check; the container refuses to start with an older schema. An
+  admin account runs `proxykeep migrate`. The running user then needs only
+  **`SELECT, INSERT, UPDATE`** (checked by `tests/test_mysql_rights.py`). Logs are never
+  deleted and sessions live in cookies, so no `DELETE` is needed.
+- A schema newer than the code is accepted with a warning (migrations only add).
+
+**Later (optional):** `proxykeep db copy` to move from SQLite to MySQL.
+
+---
+
+## Stages (each one is usable on its own)
+
+0. **Skeleton:** repository, licence, Dockerfile, Compose, sign-in, connection test
+   NPM/AdGuard, CI (lint, tests on SQLite and MySQL, image build). Repository stays
+   **private**.
+1. **Read only:** overview, proxy hosts, certificates, DNS comparison.
+2. **Certificate switch:** switch hosts, upload, log, undo, clean-up.
+   → **v0.1 and public** after a security review.
+3. **Create host with DNS rewrite**, buttons in the comparison (create, switch, delete).
+4. **ACME with EAB:** certificate via DNS-01 (`acme` library, DNS providers as building
+   blocks, IONOS first), rolled out automatically on a timer. Long completion times
+   (measured at IONOS: ~25 min) must work.
+5. **LXC installation**, official: guide, systemd unit, update path, run once in CI in a
+   Debian/Ubuntu container.
+6. *(optional)* more DNS providers, expiry warnings by webhook (Home Assistant, ntfy,
+   mail), "days until expiry" endpoint, more languages.
+
+## Tests
+
+- `pytest` + `httpx`. NPM and AdGuard are replaced by stand-ins (`tests/fakes/`) shaped
+  after measured answers; from stage 1/2 a real NPM in a CI container for one run
+  "create → upload → switch → undo".
+- The whole suite runs **against SQLite and MySQL 8.0** (MySQL as a CI service), including
+  migrations from empty, so the two SQL folders cannot drift apart. In CI no MySQL test
+  may be skipped.
+- Every fix gets a counter-check (the test fails without it).
+- Test certificates are created during the test run (own CA), never checked in.
+- Tested NPM versions are listed in the README; an NPM upgrade is the most common cause
+  of breakage.
+
+---
+
+## Known traps (measured in HomeKeep, NPM 2.17.1 / AdGuard Home)
+
+- `PUT /api/nginx/proxy-hosts/{id}` with **only `{"certificate_id": N}`** is enough; all
+  other fields stay. **Never send the whole host back:** non-admins may not change
+  `advanced_config`.
+- The new `certificate_id` is saved **before** the nginx test. Per host: log first, then
+  PUT, then read `nginx_online` back, stop at the first error.
+- NPM accepts **expired certificates** on PUT – the tool has to check.
+- `expires_on` is **one hour** off the real expiry → always read the expiry from the
+  certificate.
+- Upload (`/certificates/{id}/upload`) accepts only **multipart parts with file names**;
+  the answer contains the **private key**; NPM also writes it into its own log (also when
+  uploading through the NPM interface) – mentioned in the README.
+- `DELETE` of a custom certificate is only a soft delete; `privkey.pem` stays on the NPM
+  host. `DELETE` refuses while any host uses the certificate (also host types the user
+  may not read).
+- Non-admin users need visibility "All Items", otherwise they see only their own entries.
+- `GET /api/users/me` reports permissions only with `?expand=permissions`.
+- Accounts with two-factor sign-in get `requires_2fa` instead of a token – unusable for
+  the API.
+- Domain names in NPM partly in upper case → always compare in lower case.
+- AdGuard: the default `ratelimit: 20` per /24 silently drops queries → a comparison with
+  many look-ups looks randomly broken. Document, throttle and cache look-ups.
+- AdGuard: `/control/rewrite/settings` (global switch) exists only in newer versions
+  (404 before); older versions return rewrites without `enabled`.
+- AdGuard has no permission levels → store its credentials only as a secret.
+- ACME at IONOS: completion ~25 min, only one order at a time (`400 serverInternal` for
+  the second), certbot gives up after 90 s and loses the key → create key and CSR
+  yourself.
+
+---
+
+## Decided (2026-12-03)
+
+- **Name:** ProxyKeep (`proxykeep`), logo in the style of the Keep family (shield with
+  padlock, `docs/brand/`).
+- **Language:** interface English + German, repository English.
+- **Stack:** Python with FastAPI/Jinja2, structure like the maintainer's AmberKeep.
+- **Database:** SQLite by default, MySQL 8.0+ optional through `DATABASE_URL`.
+- **Operation:** Docker is the main way; an official LXC installation follows.
+- **Docker Compose** ships from the start (SQLite default, add-on file with MySQL).
+- **Image registry:** `ghcr.io`, Docker Hub as a mirror later.
+- **Password hashes:** scrypt (standard library) instead of bcrypt.
+- **Lint:** ruff (in the `dev` extra and in CI).
+- **First start:** setup page protected by a setup code from the container log.
+- **Licence:** GPL-3.0-or-later (`LICENSE`, `license = "GPL-3.0-or-later"` in
+  `pyproject.toml`, SPDX line in the source files).
+
+## Open decisions
+
+- **Relation to HomeKeep:** the module stays for now. Later decide whether it is
+  replaced by a tile linking to the container.
+- **Sign-in proxy header** (Authelia/Authentik): design when needed.

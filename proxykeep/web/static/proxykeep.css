@@ -1,0 +1,42 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+@font-face {
+  font-family: "Bricolage Grotesque";
+  font-weight: 700;
+  font-style: normal;
+  font-display: swap;
+  src: url("fonts/bricolage-grotesque-latin-700-normal.woff2") format("woff2");
+}
+
+:root, [data-bs-theme="light"] {
+  --pk-teal: #22B8A6; --pk-teal-deep: #12857A; --pk-ink: #0C1A19; --pk-keep: #0F7A6E;
+  --bs-primary: #0F7A6E; --bs-primary-rgb: 15, 122, 110;
+  --bs-link-color: #0F7A6E; --bs-link-color-rgb: 15, 122, 110;
+  --bs-link-hover-color: #12857A; --bs-link-hover-color-rgb: 18, 133, 122;
+}
+[data-bs-theme="dark"] {
+  --pk-keep: #4FD6C4;
+  --bs-body-bg: #0E1615; --bs-body-color: #E6F2F0; --bs-secondary-bg: #15201F; --bs-tertiary-bg: #121B1A;
+  --bs-border-color: #24403C;
+  --bs-primary: #22B8A6; --bs-primary-rgb: 34, 184, 166;
+  --bs-link-color: #4FD6C4; --bs-link-color-rgb: 79, 214, 196;
+  --bs-link-hover-color: #7FE3D6; --bs-link-hover-color-rgb: 127, 227, 214;
+}
+.btn-primary {
+  --bs-btn-bg: var(--bs-primary); --bs-btn-border-color: var(--bs-primary);
+  --bs-btn-hover-bg: var(--pk-teal-deep); --bs-btn-hover-border-color: var(--pk-teal-deep);
+  --bs-btn-active-bg: var(--pk-teal-deep); --bs-btn-active-border-color: var(--pk-teal-deep);
+  --bs-btn-disabled-bg: var(--bs-primary); --bs-btn-disabled-border-color: var(--bs-primary);
+}
+[data-bs-theme="dark"] .btn-primary { --bs-btn-color: var(--pk-ink); --bs-btn-hover-color: #fff; }
+
+.pk-top { background: var(--bs-tertiary-bg); }
+.pk-brand { display: inline-flex; align-items: center; gap: .5rem; font: 700 1.2rem "Bricolage Grotesque", system-ui, sans-serif; }
+.pk-brand b { color: var(--pk-keep); font-weight: 700; }
+.pk-lang { text-decoration: none; }
+.pk-narrow { max-width: 30rem; margin: 2rem auto; }
+.form-control:focus { border-color: var(--pk-teal); box-shadow: 0 0 0 .25rem rgba(34, 184, 166, .25); }
+
+.pk-state-ok { background: #2F7A1B; }
+.pk-state-warn { background: #9A5A00; }
+.pk-state-fail { background: #B3321C; }
+.pk-state-unknown { background: #5C6B69; }

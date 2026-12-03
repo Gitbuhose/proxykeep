@@ -1,0 +1,26 @@
+# secrets/
+
+Passwords for ProxyKeep live in files in this folder, one password per file, no other
+content. Git ignores everything here except this README.
+
+| File | Needed for | Variable inside the container |
+| --- | --- | --- |
+| `npm_password` | always (`compose.yaml`) | `NPM_PASSWORD_FILE` |
+| `adguard_password` | always (`compose.yaml`); leave it empty with `DNS_PROVIDER=none` | `ADGUARD_PASSWORD_FILE` |
+| `db_password` | `compose.mysql.yaml`, or your own MySQL | `DATABASE_PASSWORD_FILE` |
+| `db_root_password` | `compose.mysql.yaml` only | (MySQL container) |
+
+```sh
+chmod 700 secrets
+printf '%s' 'the NPM password'     > secrets/npm_password
+printf '%s' 'the AdGuard password' > secrets/adguard_password
+chmod 644 secrets/*_password
+```
+
+Docker Compose (without Swarm) mounts these files as they are, with the owner and mode
+they have on the host. ProxyKeep runs as user 10001 and the MySQL image as user 999, so
+the files have to be readable for them: mode 644 on the files, and mode 700 on this
+folder so nobody else on the host gets in. (Alternatively `chown 10001 npm_password` and
+mode 600 for files only ProxyKeep reads.)
+
+A trailing line break is ignored. An empty file counts as "not set".

@@ -1,0 +1,45 @@
+# Adds a MySQL 8.0 container to compose.yaml:
+#   docker compose -f compose.yaml -f compose.mysql.yaml up -d
+# Needs secrets/db_password and secrets/db_root_password (see secrets/README.md).
+# Using a MySQL server you already have? Leave this file out and set DATABASE_URL in .env.
+
+services:
+  db:
+    image: mysql:8.0
+    container_name: proxykeep-db
+    restart: unless-stopped
+    environment:
+      MYSQL_DATABASE: proxykeep
+      MYSQL_USER: proxykeep
+      MYSQL_PASSWORD_FILE: /run/secrets/db_password
+      MYSQL_ROOT_PASSWORD_FILE: /run/secrets/db_root_password
+    volumes:
+      - proxykeep-mysql:/var/lib/mysql
+    secrets:
+      - db_password
+      - db_root_password
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "--silent"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+
+  proxykeep:
+    environment:
+      DATABASE_URL: mysql+pymysql://proxykeep@db:3306/proxykeep?charset=utf8mb4
+      DATABASE_PASSWORD_FILE: /run/secrets/db_password
+    secrets:
+      - db_password
+    depends_on:
+      db:
+        condition: service_healthy
+
+volumes:
+  proxykeep-mysql:
+
+secrets:
+  db_password:
+    file: ./secrets/db_password
+  db_root_password:
+    file: ./secrets/db_root_password

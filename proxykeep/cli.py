@@ -1,0 +1,157 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Command line: `proxykeep <command>`. In the container:
+
+    docker compose exec proxykeep proxykeep db-status
+
+Commands:
+    serve          run the web application (the container's default command)
+    migrate        apply missing database migrations (also with DB_MIGRATE=off)
+    db-status      show the schema version; exit code 3 if it is older than the code
+    hash-password  print a hash for ADMIN_PASSWORD_HASH (password from the terminal or stdin)
+    set-password   set the password of an account in the database (creates it if missing)
+    check          run the connection test against NPM and the DNS provider
+    version        print the version
+"""
+
+from __future__ import annotations
+
+import argparse
+import getpass
+import os
+import sys
+
+from proxykeep import __version__, config, logsetup
+
+EXIT_CONFIG, EXIT_SCHEMA = 2, 3
+
+
+def _read_password(confirm: bool) -> str:
+    if sys.stdin.isatty():
+        pw = getpass.getpass("Password: ")
+        if confirm and getpass.getpass("Repeat: ") != pw:
+            raise SystemExit("passwords do not match")
+        return pw
+    return sys.stdin.readline().rstrip("\r\n")
+
+
+def _engine(settings: config.Settings):
+    from proxykeep.db.engine import make_engine
+    return make_engine(settings.database_url, settings.database_password)
+
+
+def cmd_serve(settings: config.Settings, _args) -> int:
+    import uvicorn
+
+    from proxykeep.web.app import create_app
+    os.umask(0o077)            # database, WAL files and app_secret readable only by the service user
+    app = create_app(settings)
+    uvicorn.run(app, host=settings.listen_host, port=settings.listen_port, log_config=None, access_log=True,
+                proxy_headers=False, server_header=False)
+    return 0
+
+
+def cmd_migrate(settings: config.Settings, _args) -> int:
+    from proxykeep.db import migrate
+    engine = _engine(settings)
+    applied = migrate.migrate(engine)
+    have, want = migrate.status(engine)
+    print(f"applied: {', '.join(map(str, applied)) or 'nothing'}; schema version {have} (code knows {want})")
+    return 0
+
+
+def cmd_db_status(settings: config.Settings, _args) -> int:
+    from proxykeep.db import migrate
+    engine = _engine(settings)
+    have, want = migrate.status(engine)
+    print(f"database: {engine.dialect.name}; schema version {have}; code knows {want}")
+    return EXIT_SCHEMA if have < want else 0
+
+
+def cmd_hash_password(_settings, _args) -> int:
+    from proxykeep.web import auth
+    try:
+        print(auth.hash_password(_read_password(confirm=True)))
+    except auth.AuthError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+def cmd_set_password(settings: config.Settings, args) -> int:
+    from proxykeep.db import migrate
+    from proxykeep.web import auth
+    name = args.user or settings.admin_user
+    if not config.USER_RE.match(name):
+        print("error: invalid user name", file=sys.stderr)
+        return 1
+    engine = _engine(settings)
+    migrate.ensure(engine, settings.db_migrate)
+    try:
+        pw_hash = auth.hash_password(_read_password(confirm=True))
+    except auth.AuthError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    with engine.begin() as conn:
+        if auth.set_password_hash(conn, name, pw_hash):
+            print(f"password of {name!r} changed; all its sessions have ended")
+        else:
+            auth.create_account(conn, name, pw_hash)
+            print(f"account {name!r} created")
+    if settings.admin_password_hash and name == settings.admin_user:
+        print("note: ADMIN_PASSWORD_HASH is set and will replace this password at the next start", file=sys.stderr)
+    return 0
+
+
+def cmd_check(settings: config.Settings, _args) -> int:
+    from proxykeep.providers import npm
+    from proxykeep.providers.dns import adguard
+    from proxykeep.web.i18n import Translator
+    tr = Translator()
+    checks = []
+    if settings.npm_configured:
+        checks += npm.check(settings.npm_url, settings.npm_user, settings.npm_password, verify=settings.npm_tls_verify)
+    else:
+        print("npm: not configured")
+    if settings.adguard_configured:
+        checks += adguard.check(settings.adguard_url, settings.adguard_user, settings.adguard_password,
+                                settings.rewrite_target, verify=settings.adguard_tls_verify)
+    elif settings.dns_provider != "none":
+        print("dns: not configured")
+    for c in checks:
+        print(f"{c.state.upper():8} {c.area:4} {c.name:12} {tr.t('en', c.detail, **c.params)}")
+    return 1 if any(c.state == "fail" for c in checks) else 0
+
+
+COMMANDS = {
+    "serve": cmd_serve, "migrate": cmd_migrate, "db-status": cmd_db_status, "hash-password": cmd_hash_password,
+    "set-password": cmd_set_password, "check": cmd_check,
+}
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="proxykeep", description="ProxyKeep " + __version__)
+    sub = parser.add_subparsers(dest="command", required=True)
+    for name in ("serve", "migrate", "db-status", "hash-password", "check", "version"):
+        sub.add_parser(name)
+    sp = sub.add_parser("set-password")
+    sp.add_argument("--user", help="account name (default: ADMIN_USER)")
+    args = parser.parse_args(argv)
+
+    if args.command == "version":
+        print(__version__)
+        return 0
+    logsetup.setup()
+    if args.command == "hash-password":
+        return cmd_hash_password(None, args)
+    try:
+        settings = config.load()
+        return COMMANDS[args.command](settings, args)
+    except config.ConfigError as exc:
+        print(f"configuration error: {exc}", file=sys.stderr)
+        return EXIT_CONFIG
+    except Exception as exc:
+        from proxykeep.db.migrate import SchemaOutdated
+        if isinstance(exc, SchemaOutdated):
+            print(f"error: {exc}", file=sys.stderr)
+            return EXIT_SCHEMA
+        raise
