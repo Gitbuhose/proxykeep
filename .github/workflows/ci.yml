@@ -77,6 +77,9 @@ jobs:
           INITIAL_ADMIN_PASSWORD: ci-npm-admin-password
           DISABLE_IPV6: "true"
         ports: ["8181:81"]
+        volumes:                     # NPM refuses to start unless both are mounts (measured)
+          - npm-data:/data
+          - npm-letsencrypt:/etc/letsencrypt
     env:
       PROXYKEEP_LIVE_NPM_URL: http://127.0.0.1:8181
       PROXYKEEP_LIVE_NPM_ADMIN: proxykeep-ci@example.org
