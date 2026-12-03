@@ -512,7 +512,7 @@ def test_lock_lost_before_the_put_sends_nothing(mdb, monkeypatch):
     run_id, status, _, _ = start(mdb, f)
     got = rows(mdb, run_id)
     assert status == runs.ERROR and f.puts == [] and got[2].message == "host.msg.lock_lost"
-    assert the_run(mdb, run_id).message == "run.msg.halted"
+    assert the_run(mdb, run_id).message == "run.msg.lock_lost"
 
 
 def test_deleted_host_is_skipped(mdb):
@@ -542,3 +542,13 @@ def test_probe_does_not_move_to_own_or_broken_hosts(mdb):
     p = FakeProbe(f)
     runner(mdb, f, p).execute(run_id, holder, steps, target_sha256=plan.target.info.sha256)
     assert p.calls == []
+
+
+def test_finish_twice_keeps_the_first_result(mdb):
+    """Only an `aborted` run gets the "lock lost" text afterwards; a finished one stays."""
+    rid = runs.start(mdb, kind=runs.SWITCH, cert_from=1, cert_to=2, cert_from_name="a", cert_to_name="b",
+                     actor="admin", hosts_planned=1)
+    assert runs.finish(mdb, rid, runs.OK, done=1)
+    assert not runs.finish(mdb, rid, runs.ERROR, done=0, message="run.msg.internal")
+    r = the_run(mdb, rid)
+    assert (r.status, r.message, r.hosts_done) == ("ok", None, 1)

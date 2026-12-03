@@ -182,8 +182,8 @@ def finish(engine: Engine, run_id: int, status: str, *, done: int, message: str 
         ended = conn.execute(update(run).where(and_(run.c.id == run_id, run.c.status == RUNNING)).values(
             status=status, finished_at=utcnow(), hosts_done=done, message=message, params=_dump(params))).rowcount
         if not ended:                                 # marked aborted by a run that took the stale lock
-            conn.execute(update(run).where(run.c.id == run_id).values(hosts_done=done, message="run.msg.lock_lost",
-                                                                       params=None))
+            conn.execute(update(run).where(and_(run.c.id == run_id, run.c.status == ABORTED))
+                         .values(hosts_done=done, message="run.msg.lock_lost", params=None))
     return bool(ended)
 
 

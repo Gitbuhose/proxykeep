@@ -401,6 +401,9 @@ class Runner:
                                      message=out.message, params=out.params or None)
                     if out.status == runs.SKIPPED:
                         continue
+                    if out.status != runs.OK and lost:
+                        status, message = runs.ERROR, "run.msg.lock_lost"
+                        break
                     if out.status != runs.OK:
                         status, message = runs.ERROR, "run.msg.halted"
                         params = {"host": step.domains[0] if step.domains else f"#{step.host_id}"}
