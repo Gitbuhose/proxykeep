@@ -1,0 +1,34 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/brand/proxykeep-wordmark-dark.png">
+    <img alt="ProxyKeep" src="docs/brand/proxykeep-wordmark-light.png" width="420">
+  </picture>
+</p>
+
+# ProxyKeep (Kurzfassung)
+
+Ein kleiner Container neben **Nginx Proxy Manager** und **AdGuard Home**:
+
+1. **Eigenes Zertifikat mit einem Klick verteilen** – hochladen, prüfen, alle Proxy Hosts
+   umstellen, protokollieren, rückgängig machen.
+2. **Proxy Host und DNS-Rewrite in einem Schritt anlegen**, dazu ein Abgleich, wo NPM und
+   DNS auseinanderlaufen.
+3. **Später: Zertifikate per ACME mit EAB** (gekaufte Zertifikate z. B. bei IONOS) holen
+   und automatisch verteilen.
+
+> **Stand:** frühe Entwicklung (Stufe 0). Der Container läuft, hat eine eigene Anmeldung
+> und prüft die Verbindungen zu NPM und AdGuard. Noch nicht für den Betrieb gedacht.
+
+Die ausführliche Anleitung steht in der [englischen README](README.md). Das Wichtigste:
+
+- ProxyKeep **direkt über seinen Port** aufrufen, nicht über den NPM – sonst sperrt ein
+  falsch verteiltes Zertifikat das Werkzeug selbst aus.
+- **Nicht ins Internet stellen.**
+- Für ProxyKeep einen **eigenen NPM-Benutzer** ohne Administratorrechte anlegen: „Proxy
+  Hosts“ und „Certificates“ verwalten, Sichtbarkeit „Alle Elemente“.
+- Passwörter gehören in Dateien unter `secrets/` (siehe `secrets/README.md`), alle
+  übrigen Einstellungen in `.env` (Vorlage `.env.example`).
+- Beim ersten Start steht ein Einrichtungscode im Log (`docker compose logs proxykeep`);
+  damit legt man unter `/setup` das Administrator-Konto an.
+
+Lizenz: GPL-3.0-or-later.

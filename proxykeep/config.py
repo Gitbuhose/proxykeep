@@ -1,0 +1,190 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Configuration from environment variables.
+
+Every secret can also be given as a file: `NAME_FILE=/run/secrets/name` instead of
+`NAME=value` (Docker secrets). Setting both is an error, so it is always clear which one
+counts. An empty file counts as "not set" (compose.yaml mounts both password files, and
+someone without AdGuard leaves that one empty). Values are never logged; `Settings.__repr__` hides them.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from urllib.parse import urlsplit
+
+SECRET_NAMES = ("NPM_PASSWORD", "ADGUARD_PASSWORD", "DATABASE_PASSWORD", "APP_SECRET", "ADMIN_PASSWORD_HASH")
+DNS_PROVIDERS = ("adguard", "none")
+DB_MIGRATE_MODES = ("auto", "off")
+COOKIE_SECURE_MODES = ("auto", "true", "false")
+DOMAIN_RE = re.compile(r"^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$")
+USER_RE = re.compile(r"^[A-Za-z0-9._@-]{1,64}$")
+
+
+class ConfigError(ValueError):
+    pass
+
+
+def _secret(env: Mapping[str, str], name: str) -> str | None:
+    direct = env.get(name)
+    path = env.get(f"{name}_FILE")
+    if direct and path:
+        raise ConfigError(f"set either {name} or {name}_FILE, not both")
+    if path:
+        try:
+            with open(path, encoding="utf-8") as fh:
+                value = fh.read().rstrip("\r\n")
+        except OSError as exc:
+            raise ConfigError(f"{name}_FILE: cannot read {path} ({exc.strerror})") from None
+        return value or None
+    return direct or None
+
+
+def _url(env: Mapping[str, str], name: str, strip_suffix: str) -> str | None:
+    raw = (env.get(name) or "").strip()
+    if not raw:
+        return None
+    parts = urlsplit(raw)
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        raise ConfigError(f"{name} must be an http:// or https:// URL")
+    if parts.username or parts.password:
+        raise ConfigError(f"{name} must not contain credentials; use the user and password variables")
+    if parts.query or parts.fragment:
+        raise ConfigError(f"{name} must not contain a query or fragment")
+    base = raw.rstrip("/")
+    if base.endswith(strip_suffix):          # accept ".../api" and ".../control" as well
+        base = base[: -len(strip_suffix)].rstrip("/")
+    return base
+
+
+def _bool(env: Mapping[str, str], name: str, default: bool) -> bool:
+    raw = (env.get(name) or "").strip().lower()
+    if not raw:
+        return default
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    raise ConfigError(f"{name} must be true or false")
+
+
+def _choice(env: Mapping[str, str], name: str, choices: tuple[str, ...], default: str) -> str:
+    raw = (env.get(name) or default).strip().lower()
+    if raw not in choices:
+        raise ConfigError(f"{name} must be one of: {', '.join(choices)}")
+    return raw
+
+
+def _int(env: Mapping[str, str], name: str, default: int, lo: int, hi: int) -> int:
+    raw = (env.get(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        raise ConfigError(f"{name} must be a whole number") from None
+    if not lo <= value <= hi:
+        raise ConfigError(f"{name} must be between {lo} and {hi}")
+    return value
+
+
+@dataclass(frozen=True)
+class Settings:
+    data_dir: str = "/data"
+    database_url: str = field(default="sqlite:////data/proxykeep.sqlite", repr=False)   # may hold a password
+    database_password: str | None = field(default=None, repr=False)
+    db_migrate: str = "auto"
+
+    npm_url: str | None = None
+    npm_user: str | None = None
+    npm_password: str | None = field(default=None, repr=False)
+    npm_tls_verify: bool = True
+
+    dns_provider: str = "adguard"
+    adguard_url: str | None = None
+    adguard_user: str | None = None
+    adguard_password: str | None = field(default=None, repr=False)
+    adguard_tls_verify: bool = True
+
+    domains: tuple[str, ...] = ()
+    rewrite_target: str | None = None
+
+    app_secret: str | None = field(default=None, repr=False)
+    admin_user: str = "admin"
+    admin_password_hash: str | None = field(default=None, repr=False)
+    cookie_secure: str = "auto"
+    session_idle_hours: int = 12
+    session_max_days: int = 7
+
+    listen_host: str = "0.0.0.0"   # noqa: S104 - the container is reached on its own port
+    listen_port: int = 8080
+    tz: str = "UTC"
+
+    @property
+    def npm_configured(self) -> bool:
+        return bool(self.npm_url and self.npm_user and self.npm_password)
+
+    @property
+    def adguard_configured(self) -> bool:
+        return self.dns_provider == "adguard" and bool(self.adguard_url and self.adguard_user
+                                                       and self.adguard_password)
+
+
+def load(env: Mapping[str, str] | None = None) -> Settings:
+    env = os.environ if env is None else env
+    data_dir = (env.get("DATA_DIR") or "/data").rstrip("/") or "/"
+    database_url = (env.get("DATABASE_URL") or "").strip() or f"sqlite:///{data_dir}/proxykeep.sqlite"
+
+    domains = tuple(d.strip().lower().rstrip(".") for d in (env.get("DOMAINS") or "").split(",") if d.strip())
+    for d in domains:
+        if not DOMAIN_RE.match(d):
+            raise ConfigError(f"DOMAINS: {d!r} is not a valid domain name")
+    target = (env.get("REWRITE_TARGET") or "").strip().lower().rstrip(".") or None
+    if target is None and domains:
+        target = f"npm.{domains[0]}"
+    if target is not None and not DOMAIN_RE.match(target):
+        raise ConfigError("REWRITE_TARGET is not a valid host name")
+
+    admin_user = (env.get("ADMIN_USER") or "admin").strip()
+    if not USER_RE.match(admin_user):
+        raise ConfigError("ADMIN_USER may contain letters, digits and . _ @ - (at most 64)")
+
+    tz = (env.get("TZ") or "UTC").strip()
+    try:
+        from zoneinfo import ZoneInfo
+        ZoneInfo(tz)
+    except Exception:
+        raise ConfigError(f"TZ: unknown time zone {tz!r}") from None
+
+    app_secret = _secret(env, "APP_SECRET")
+    if app_secret is not None and len(app_secret) < 32:
+        raise ConfigError("APP_SECRET must be at least 32 characters long")
+
+    return Settings(
+        data_dir=data_dir,
+        database_url=database_url,
+        database_password=_secret(env, "DATABASE_PASSWORD"),
+        db_migrate=_choice(env, "DB_MIGRATE", DB_MIGRATE_MODES, "auto"),
+        npm_url=_url(env, "NPM_URL", "/api"),
+        npm_user=(env.get("NPM_USER") or "").strip() or None,
+        npm_password=_secret(env, "NPM_PASSWORD"),
+        npm_tls_verify=_bool(env, "NPM_TLS_VERIFY", True),
+        dns_provider=_choice(env, "DNS_PROVIDER", DNS_PROVIDERS, "adguard"),
+        adguard_url=_url(env, "ADGUARD_URL", "/control"),
+        adguard_user=(env.get("ADGUARD_USER") or "").strip() or None,
+        adguard_password=_secret(env, "ADGUARD_PASSWORD"),
+        adguard_tls_verify=_bool(env, "ADGUARD_TLS_VERIFY", True),
+        domains=domains,
+        rewrite_target=target,
+        app_secret=app_secret,
+        admin_user=admin_user,
+        admin_password_hash=_secret(env, "ADMIN_PASSWORD_HASH"),
+        cookie_secure=_choice(env, "COOKIE_SECURE", COOKIE_SECURE_MODES, "auto"),
+        session_idle_hours=_int(env, "SESSION_IDLE_HOURS", 12, 1, 24 * 7),
+        session_max_days=_int(env, "SESSION_MAX_DAYS", 7, 1, 90),
+        listen_host=(env.get("LISTEN_HOST") or "0.0.0.0").strip(),  # noqa: S104
+        listen_port=_int(env, "LISTEN_PORT", 8080, 1, 65535),
+        tz=tz,
+    )

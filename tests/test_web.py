@@ -1,0 +1,240 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""The web application against SQLite and MySQL: setup, sign-in, CSRF and origin checks,
+security headers, connection test."""
+
+import logging
+
+from proxykeep.db import migrate
+from proxykeep.web import auth
+
+from fakes.adguard import FakeAdGuard
+from fakes.npm import SECRET_IN_BODY, TOKEN, FakeNpm
+from webhelp import ORIGIN, PASSWORD, login, make_client, setup_account, token
+
+
+def test_healthz_needs_no_sign_in_and_says_nothing(settings_factory):
+    c = make_client(settings_factory())
+    r = c.get("/healthz")
+    assert r.status_code == 200 and r.text == "ok"
+
+
+def test_first_start_goes_to_setup_then_login(settings_factory, caplog):
+    caplog.set_level(logging.WARNING, logger="proxykeep.web")
+    c = make_client(settings_factory())
+    code = c.app.state.pk.setup_code
+    assert code and code in caplog.text                      # the code is in the container log
+    assert c.get("/").headers["location"] == "/setup"
+    assert c.get("/login").headers["location"] == "/setup"
+    r = setup_account(c)
+    assert r.status_code == 303 and r.headers["location"] == "/"
+    assert c.get("/").status_code == 200                     # signed in right after setup
+    assert c.app.state.pk.setup_code is None
+    assert c.get("/setup").headers["location"] == "/login"
+
+
+def test_setup_with_wrong_code_is_refused(settings_factory, caplog):
+    caplog.set_level(logging.WARNING, logger="proxykeep.auth")
+    c = make_client(settings_factory())
+    page = c.get("/setup")
+    r = c.post("/setup", data={"csrf_token": token(page.text, "/setup"), "code": "0000-0000-0000",
+                               "name": "admin", "password": PASSWORD, "confirm": PASSWORD})
+    assert r.status_code == 401
+    assert 'login failed from=testclient user="(setup)"' in caplog.text
+    with c.app.state.pk.engine.connect() as conn:
+        assert not auth.has_account(conn)
+
+
+def test_setup_validates_input(settings_factory):
+    c = make_client(settings_factory())
+    page = c.get("/setup")
+    code = c.app.state.pk.setup_code
+    tok = token(page.text, "/setup")
+    for data, status in (({"name": "bad name", "password": PASSWORD, "confirm": PASSWORD}, 400),
+                         ({"name": "admin", "password": PASSWORD, "confirm": PASSWORD + "x"}, 400),
+                         ({"name": "admin", "password": "short", "confirm": "short"}, 400)):
+        r = c.post("/setup", data={"csrf_token": tok, "code": code, **data})
+        assert r.status_code == status
+
+
+def test_login_logout_and_wrong_password(settings_factory, caplog):
+    caplog.set_level(logging.WARNING, logger="proxykeep.auth")
+    c = make_client(settings_factory())
+    setup_account(c)
+    c.cookies.clear()
+    assert c.get("/").headers["location"] == "/login"
+    r = login(c, password="wrong-password-123")
+    assert r.status_code == 401 and "wrong" in r.text.lower()
+    assert 'proxykeep: login failed from=testclient user="admin"' in caplog.text
+    r = login(c)
+    assert r.status_code == 303 and r.headers["location"] == "/"
+    cookie = r.cookies.get("pk_session")
+    assert cookie
+    set_cookie = r.headers["set-cookie"].lower()
+    assert "httponly" in set_cookie and "samesite=strict" in set_cookie
+    page = c.get("/")
+    assert page.status_code == 200
+    r = c.post("/logout", data={"csrf_token": token(page.text, "/logout")})
+    assert r.headers["location"] == "/login"
+    assert c.get("/").headers["location"] == "/login"
+
+
+def test_logout_ends_copied_sessions(settings_factory):
+    c = make_client(settings_factory())
+    setup_account(c)
+    copied = c.cookies.get("pk_session")
+    page = c.get("/")
+    c.post("/logout", data={"csrf_token": token(page.text, "/logout")})
+    c.cookies.set("pk_session", copied)
+    assert c.get("/").headers["location"] == "/login"
+
+
+def test_env_hash_warns_about_other_accounts(settings_factory, caplog):
+    c = make_client(settings_factory())
+    setup_account(c)
+    caplog.set_level(logging.WARNING, logger="proxykeep.web")
+    make_client(settings_factory(ADMIN_USER="ops", ADMIN_PASSWORD_HASH=auth.hash_password(PASSWORD)),
+                engine=c.app.state.pk.engine)
+    assert "these accounts can still sign in: admin" in caplog.text
+
+
+def test_throttle_after_failures(settings_factory):
+    c = make_client(settings_factory())
+    setup_account(c)
+    c.cookies.clear()
+    codes = [login(c, password=f"wrong-password-{i}").status_code for i in range(4)]
+    assert codes == [401, 401, 401, 429]
+    assert login(c).status_code == 429                      # even the right password waits
+
+
+def test_unknown_user_looks_like_wrong_password(settings_factory):
+    c = make_client(settings_factory())
+    setup_account(c)
+    c.cookies.clear()
+    r = login(c, name="nobody")
+    assert r.status_code == 401
+
+
+def test_post_without_or_with_foreign_origin_is_refused(settings_factory):
+    c = make_client(settings_factory())
+    setup_account(c)
+    page = c.get("/")
+    tok = token(page.text, "/check")
+    del c.headers["Origin"]
+    assert c.post("/check", data={"csrf_token": tok}).status_code == 403
+    assert c.post("/check", data={"csrf_token": tok}, headers={"Origin": "http://evil.example.org"}).status_code == 403
+    assert c.post("/check", data={"csrf_token": tok}, headers={"Referer": f"{ORIGIN}/"}).status_code == 200
+    assert c.post("/check", data={"csrf_token": tok}, headers={"Origin": ORIGIN}).status_code == 200
+
+
+def test_csrf_token_is_per_form(settings_factory):
+    c = make_client(settings_factory())
+    setup_account(c)
+    page = c.get("/")
+    assert c.post("/check", data={"csrf_token": token(page.text, "/logout")}).status_code == 403
+    assert c.post("/check", data={}).status_code == 403
+    assert c.post("/check", data={"csrf_token": token(page.text, "/check")}).status_code == 200
+
+
+def test_login_form_needs_its_cookie(settings_factory):
+    c = make_client(settings_factory())
+    setup_account(c)
+    c.cookies.clear()
+    page = c.get("/login")
+    tok = token(page.text, "/login")
+    c.cookies.clear()
+    r = c.post("/login", data={"csrf_token": tok, "name": "admin", "password": PASSWORD})
+    assert r.status_code == 403
+
+
+def test_new_password_ends_sessions(settings_factory):
+    c = make_client(settings_factory())
+    setup_account(c)
+    assert c.get("/").status_code == 200
+    with c.app.state.pk.engine.begin() as conn:
+        auth.set_password_hash(conn, "admin", auth.hash_password("another-long-password"))
+    assert c.get("/").headers["location"] == "/login"
+
+
+def test_security_headers_everywhere(settings_factory):
+    c = make_client(settings_factory())
+    for path in ("/healthz", "/setup", "/static/proxykeep.css", "/nope"):
+        r = c.get(path)
+        csp = r.headers["content-security-policy"]
+        assert "'unsafe-inline'" not in csp and "script-src 'self'" in csp and "frame-ancestors 'none'" in csp
+        assert r.headers["x-content-type-options"] == "nosniff"
+        assert r.headers["x-frame-options"] == "DENY"
+    assert c.get("/setup").headers["cache-control"] == "no-store"
+    for path in ("/docs", "/openapi.json", "/redoc"):
+        assert c.get(path).status_code == 404
+
+
+def test_static_files_and_logo(settings_factory):
+    c = make_client(settings_factory())
+    for path in ("/static/vendor/bootstrap-5.3.9.min.css", "/static/vendor/bootstrap-5.3.9.bundle.min.js",
+                 "/static/logo.svg", "/static/proxykeep.js",
+                 "/static/fonts/bricolage-grotesque-latin-700-normal.woff2"):
+        assert c.get(path).status_code == 200, path
+
+
+def test_language_switch(settings_factory):
+    c = make_client(settings_factory())
+    assert "First start" in c.get("/setup").text
+    assert "Erster Start" in c.get("/setup", headers={"Accept-Language": "de-DE,de;q=0.9"}).text
+    r = c.get("/lang/de?next=/setup")
+    assert r.headers["location"] == "/setup"
+    assert "Erster Start" in c.get("/setup").text
+    for evil in ("//evil.example.org", "https://evil.example.org", "/\\evil.example.org"):
+        assert c.get("/lang/en", params={"next": evil}).headers["location"] == "/"
+
+
+def test_env_admin_hash_replaces_setup(settings_factory):
+    s = settings_factory(ADMIN_USER="chef", ADMIN_PASSWORD_HASH=auth.hash_password(PASSWORD))
+    c = make_client(s)
+    assert c.app.state.pk.setup_code is None
+    assert c.get("/").headers["location"] == "/login"
+    assert login(c, name="chef").status_code == 303
+
+
+def test_db_migrate_off_refuses_empty_database(settings_factory):
+    import pytest
+    with pytest.raises(migrate.SchemaOutdated):
+        make_client(settings_factory(DB_MIGRATE="off"))
+
+
+def _signed_in(settings_factory, **kw):
+    npm, ag = FakeNpm(), FakeAdGuard()
+    env = {"NPM_URL": "http://npm.example.org:81", "NPM_USER": npm.user, "NPM_PASSWORD": npm.password,
+           "ADGUARD_URL": "http://dns.example.org", "ADGUARD_USER": ag.user, "ADGUARD_PASSWORD": ag.password,
+           "DOMAINS": "example.org", **kw}
+    c = make_client(settings_factory(**env), npm_transport=npm.transport(), dns_transport=ag.transport())
+    setup_account(c)
+    return c, npm, ag
+
+
+def test_connection_test_all_fine(settings_factory):
+    c, npm, _ = _signed_in(settings_factory)
+    page = c.get("/")
+    assert "npm.example.org:81" in page.text
+    r = c.post("/check", data={"csrf_token": token(page.text, "/check")})
+    assert r.status_code == 200
+    assert r.text.count("pk-state-ok") == 7, r.text
+    assert "2.17.1" in r.text and "npm.example.org → 192.0.2.10" in r.text
+    assert TOKEN not in r.text
+
+
+def test_connection_test_wrong_password_shows_no_body(settings_factory, caplog):
+    caplog.set_level(logging.DEBUG)
+    c, npm, _ = _signed_in(settings_factory, NPM_PASSWORD="wrong-password-xyz")
+    page = c.get("/")
+    r = c.post("/check", data={"csrf_token": token(page.text, "/check")})
+    assert "pk-state-fail" in r.text and "HTTP 401" in r.text
+    assert SECRET_IN_BODY not in r.text and SECRET_IN_BODY not in caplog.text
+    assert "wrong-password-xyz" not in caplog.text
+
+
+def test_connection_test_not_configured(settings_factory):
+    c = make_client(settings_factory())
+    setup_account(c)
+    page = c.get("/")
+    r = c.post("/check", data={"csrf_token": token(page.text, "/check")})
+    assert r.text.count("pk-state-unknown") == 2

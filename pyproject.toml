@@ -1,0 +1,56 @@
+[build-system]
+requires = ["setuptools>=77"]   # SPDX license expression
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "proxykeep"
+dynamic = ["version"]
+description = "Companion for Nginx Proxy Manager and AdGuard Home: roll out certificates, keep proxy hosts and DNS in step"
+readme = "README.md"
+license = "GPL-3.0-or-later"
+requires-python = ">=3.12"
+dependencies = [
+    "sqlalchemy>=2.0,<3",
+    "httpx>=0.27",
+]
+
+[project.optional-dependencies]
+web = ["fastapi>=0.110", "uvicorn>=0.29", "jinja2>=3.1", "python-multipart>=0.0.9"]
+mysql = ["pymysql>=1.1"]   # pure Python, nothing to compile in the slim image
+dev = ["pytest>=8", "ruff>=0.6"]
+
+[project.scripts]
+proxykeep = "proxykeep.cli:main"
+
+[project.urls]
+Source = "https://github.com/gitbuhose/proxykeep"
+
+[tool.setuptools.dynamic]
+version = { attr = "proxykeep.__version__" }
+
+[tool.setuptools.packages.find]
+include = ["proxykeep*"]
+
+[tool.setuptools.package-data]
+"proxykeep.db" = ["migrations/sqlite/*.sql", "migrations/mysql/*.sql"]
+"proxykeep.web" = ["templates/*.html", "locales/*.json", "static/*.css", "static/*.js", "static/*.svg",
+                   "static/fonts/*", "static/vendor/*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "S"]
+ignore = ["S101"]   # assert is fine in tests
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["S"]
+"tools/private.py" = ["S603", "S607"]   # runs git, by design
+
+[tool.ruff.lint.isort]
+known-first-party = ["proxykeep"]
+known-local-folder = ["private", "fakes", "webhelp"]

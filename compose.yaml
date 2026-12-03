@@ -1,0 +1,41 @@
+# ProxyKeep with SQLite in a named volume.
+#   cp .env.example .env              # then fill in
+#   see secrets/README.md for the password files
+#   docker compose up -d
+#   docker compose logs proxykeep     # shows the setup code at the first start
+#
+# With a MySQL container in the same stack:
+#   docker compose -f compose.yaml -f compose.mysql.yaml up -d
+
+services:
+  proxykeep:
+    image: ghcr.io/gitbuhose/proxykeep:${PROXYKEEP_VERSION:-edge}
+    container_name: proxykeep
+    restart: unless-stopped
+    ports:
+      - "8080:8080"         # reach ProxyKeep directly on this port, not through NPM
+    env_file: .env
+    environment:
+      NPM_PASSWORD_FILE: /run/secrets/npm_password
+      ADGUARD_PASSWORD_FILE: /run/secrets/adguard_password
+    volumes:
+      - proxykeep-data:/data
+    secrets:
+      - npm_password
+      - adguard_password
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  proxykeep-data:
+
+secrets:
+  npm_password:
+    file: ./secrets/npm_password
+  adguard_password:
+    file: ./secrets/adguard_password

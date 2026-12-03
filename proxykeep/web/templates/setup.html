@@ -1,0 +1,31 @@
+{% extends "base.html" %}
+{% block title %}{{ t('setup.title') }}{% endblock %}
+{% block content %}
+<div class="pk-narrow">
+  <h1 class="h3 mb-3">{{ t('setup.title') }}</h1>
+  <p class="text-body-secondary">{{ t('setup.intro') }}</p>
+  {% include "_error.html" %}
+  <form method="post" action="/setup" class="card card-body">
+    <input type="hidden" name="csrf_token" value="{{ csrf_for('/setup') }}">
+    <div class="mb-3">
+      <label class="form-label" for="code">{{ t('setup.code') }}</label>
+      <input class="form-control font-monospace" id="code" name="code" autocomplete="off" required autofocus>
+      <div class="form-text">{{ t('setup.code_hint') }}</div>
+    </div>
+    <div class="mb-3">
+      <label class="form-label" for="name">{{ t('setup.name') }}</label>
+      <input class="form-control" id="name" name="name" value="{{ name }}" autocomplete="username" required>
+    </div>
+    <div class="mb-3">
+      <label class="form-label" for="password">{{ t('setup.password') }}</label>
+      <input class="form-control" id="password" name="password" type="password" autocomplete="new-password" required>
+      <div class="form-text">{{ t('setup.password_hint', min=min_password) }}</div>
+    </div>
+    <div class="mb-3">
+      <label class="form-label" for="confirm">{{ t('setup.confirm') }}</label>
+      <input class="form-control" id="confirm" name="confirm" type="password" autocomplete="new-password" required>
+    </div>
+    <button class="btn btn-primary" type="submit">{{ t('setup.submit') }}</button>
+  </form>
+</div>
+{% endblock %}

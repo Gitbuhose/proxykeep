@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="{{ lang }}" data-bs-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% block title %}{% endblock %} · ProxyKeep</title>
+  <link rel="icon" href="/static/logo.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/static/vendor/bootstrap-5.3.9.min.css">
+  <link rel="stylesheet" href="/static/proxykeep.css">
+  <script src="/static/proxykeep.js"></script>
+</head>
+<body>
+<nav class="navbar navbar-expand pk-top border-bottom">
+  <div class="container">
+    <a class="navbar-brand pk-brand" href="/"><img src="/static/logo.svg" alt="" width="28" height="28">Proxy<b>Keep</b></a>
+    {% if user %}
+    <ul class="navbar-nav me-auto">
+      <li class="nav-item"><a class="nav-link{% if path == '/' or path == '/check' %} active{% endif %}" href="/">{{ t('nav.overview') }}</a></li>
+    </ul>
+    {% endif %}
+    <div class="d-flex align-items-center gap-3 ms-auto small">
+      <span class="text-body-secondary">{{ t('nav.language') }}:
+        {% for code in langs %}<a class="pk-lang{% if code == lang %} fw-semibold{% endif %}" href="/lang/{{ code }}?next={{ path | urlencode }}">{{ code | upper }}</a>{% if not loop.last %} · {% endif %}{% endfor %}
+      </span>
+      {% if user %}
+      <span class="text-body-secondary">{{ user }}</span>
+      <form method="post" action="/logout" class="m-0">
+        <input type="hidden" name="csrf_token" value="{{ csrf_for('/logout') }}">
+        <button class="btn btn-sm btn-outline-secondary" type="submit">{{ t('nav.logout') }}</button>
+      </form>
+      {% endif %}
+    </div>
+  </div>
+</nav>
+<main class="container py-4">
+{% block content %}{% endblock %}
+</main>
+<footer class="container pb-4 small text-body-secondary">{{ t('footer.version', version=version) }}</footer>
+<script src="/static/vendor/bootstrap-5.3.9.bundle.min.js" defer></script>
+</body>
+</html>

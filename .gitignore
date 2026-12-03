@@ -1,0 +1,31 @@
+# Python
+__pycache__/
+*.py[codz]
+*.egg-info/
+.eggs/
+build/
+dist/
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Local configuration and secrets - never in git
+.env
+.envrc
+secrets/*
+!secrets/README.md
+
+# Local data
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+/data/
+
+# Editors
+.idea/
+.vscode/
+*.swp
+*.migrate-lock
