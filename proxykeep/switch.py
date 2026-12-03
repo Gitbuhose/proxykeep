@@ -31,7 +31,7 @@ from sqlalchemy import Engine
 from proxykeep import runs
 from proxykeep.certcheck import ChainResult, Problem, TrustStore, check_target
 from proxykeep.inventory import CertView, HostView, Inventory
-from proxykeep.providers import ProviderError
+from proxykeep.providers import NOT_FOUND, ProviderError
 from proxykeep.providers.npm import NpmClient, ProxyHost
 from proxykeep.tlsprobe import ProbeError
 
@@ -219,11 +219,17 @@ class Step:
     cert_from: int
     cert_to: int
     probe: str | None = None          # SNI name when this host is the probe host
+    may_probe: bool = False           # could stand in as probe host (same rules as in order())
 
 
 def steps_for(hosts: list[PlanHost], cert_from: int, cert_to: int) -> list[Step]:
-    return [Step(p.id, p.view.host.domains, p.view.host.enabled, cert_from, cert_to,
-                 probe_name(p.view.host) if p.probe else None) for p in hosts]
+    out = []
+    for p in hosts:
+        h = p.view.host
+        eligible = p.covered and not p.own and h.enabled and h.nginx_online is not False and bool(probe_name(h))
+        out.append(Step(p.id, h.domains, h.enabled, cert_from, cert_to, probe_name(h) if p.probe else None,
+                        eligible))
+    return out
 
 
 @dataclass(frozen=True)
@@ -251,16 +257,23 @@ def _clean(h: ProxyHost, step: Step, cert: int) -> bool | None:
     return h.nginx_online
 
 
-def switch_one(npm: NpmClient, step: Step, beat: Callable[[], object] = lambda: None) -> Outcome:
+def switch_one(npm: NpmClient, step: Step, beat: Callable[[], bool] = lambda: True,
+               sent: list | None = None) -> Outcome:
     """One host: read it, PUT the new certificate, read back if the answer is not clean.
-    `beat` renews the lock between the calls."""
+    `beat` renews the lock between the calls (False: lost); `sent` gets an entry the
+    moment the PUT goes out, so the caller knows whether anything may need putting back."""
     try:
         before = npm.proxy_host(step.host_id)
     except ProviderError as exc:
+        if exc.kind == NOT_FOUND:                     # deleted since the plan
+            return Outcome(runs.SKIPPED, None, "host.msg.gone", {})
         return Outcome(runs.ERROR, None, "host.msg.read_before", _err(exc))
     if before.certificate_id != step.cert_from:       # changed since the plan: leave it alone
         return Outcome(runs.SKIPPED, before.nginx_online, "host.msg.moved", {"cert": before.certificate_id})
-    beat()
+    if beat() is False:                               # the lock is gone: nothing sent, nothing to undo
+        return Outcome(runs.ERROR, None, "host.msg.lock_lost", {})
+    if sent is not None:
+        sent.append(step.host_id)
     put_error = None
     try:
         h = npm.set_certificate(step.host_id, step.cert_to)
@@ -333,8 +346,9 @@ class Runner:
              beat: Callable[[], object]) -> Outcome:
         """Switch one host and, if `probe` is a name, probe it. Any failure after the
         request may have gone out puts the host back once."""
+        sent: list = []
         try:
-            out = switch_one(npm, step, beat)
+            out = switch_one(npm, step, beat, sent)
             if out.status == runs.OK and probe:
                 beat()
                 ok, probe_params = self._probe(probe, target_sha256)
@@ -343,7 +357,8 @@ class Runner:
                                   revert=True)
         except Exception as exc:  # noqa: BLE001 - e.g. a name that cannot go out as SNI
             log.error("proxy host %d: %s during the switch", step.host_id, type(exc).__name__)
-            out = Outcome(runs.ERROR, None, "host.msg.internal", {"error": type(exc).__name__}, revert=True)
+            out = Outcome(runs.ERROR, None, "host.msg.internal" if sent else "host.msg.internal_unsent",
+                          {"error": type(exc).__name__}, revert=bool(sent))
         if out.revert:
             try:
                 beat()
@@ -361,9 +376,11 @@ class Runner:
         probed = False
         lost = []
 
-        def beat():
-            if not runs.heartbeat(self.engine, holder, run_id):
-                lost.append(True)
+        def beat() -> bool:
+            if runs.heartbeat(self.engine, holder, run_id):
+                return True
+            lost.append(True)
+            return False
 
         try:
             with self.open_npm() as npm:
@@ -376,7 +393,7 @@ class Runner:
                                             step.cert_to)
                     start = time.monotonic()
                     name = None
-                    if probe_due and probing and step.enabled:
+                    if probe_due and probing and (step.probe or step.may_probe):
                         name = step.probe or next((d for d in step.domains if not d.startswith("*.")), None)
                     out = self._one(npm, step, name, target_sha256, beat)
                     ms = int((time.monotonic() - start) * 1000)

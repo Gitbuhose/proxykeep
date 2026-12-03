@@ -380,5 +380,9 @@
   "host.msg.read_before": "Could not read the host before switching it; nothing was sent.",
   "host.msg.moved": "The host is now on certificate #{cert} (changed since the preview); left alone.",
   "host.msg.internal": "Internal error ({error}) after the request to NPM.",
-  "probe.name": "(The name cannot be sent in a TLS handshake.)"
+  "probe.name": "(The name cannot be sent in a TLS handshake.)",
+  "error.invalid_form": "The form is not valid. Reload the page and try again.",
+  "host.msg.gone": "The host no longer exists in NPM; skipped.",
+  "host.msg.lock_lost": "The lock was lost before the request; nothing was sent.",
+  "host.msg.internal_unsent": "Internal error ({error}) before the request to NPM; nothing was sent."
 }

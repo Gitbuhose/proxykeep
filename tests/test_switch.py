@@ -460,6 +460,7 @@ def test_lock_taken_over_during_a_host(mdb, monkeypatch):
     assert state["other"]
     r = the_run(mdb, run_id)
     assert (r.status, r.hosts_done) == ("aborted", 1)              # not overwritten with "error" or "ok"
+    assert r.message == "run.msg.lock_lost"                         # it was alive, it lost the lock
     assert [h for h, _ in f.puts] == [2]                            # nothing after the host in progress
     assert rows(mdb, run_id)[2].status == "ok"
 
@@ -485,3 +486,59 @@ def test_lock_uses_the_database_clock_on_mysql(mdb, monkeypatch):
             assert runs.lock_busy(conn) is not None
     else:                                                            # one file on one machine: local clock
         assert runs.acquire(mdb) is not None
+
+
+# --- review round 2 ---------------------------------------------------------------------------
+
+def test_error_before_the_put_puts_nothing_back(mdb, monkeypatch):
+    """An unexpected error while reading the host (nothing sent yet) must not PUT the old
+    certificate onto a host that may have been moved elsewhere."""
+    f = site()
+
+    def broken(self, host_id):
+        raise RuntimeError("odd")
+    monkeypatch.setattr(NpmClient, "proxy_host", broken)
+    run_id, status, _, _ = start(mdb, f)
+    got = rows(mdb, run_id)
+    assert status == runs.ERROR and f.puts == []
+    assert (got[2].message, got[2].params) == ("host.msg.internal_unsent", {"error": "RuntimeError"})
+
+
+def test_lock_lost_before_the_put_sends_nothing(mdb, monkeypatch):
+    f = site()
+    calls = []
+    real = runs.heartbeat
+    monkeypatch.setattr(runs, "heartbeat", lambda *a, **k: calls.append(1) is None and len(calls) < 2 and real(*a, **k))
+    run_id, status, _, _ = start(mdb, f)
+    got = rows(mdb, run_id)
+    assert status == runs.ERROR and f.puts == [] and got[2].message == "host.msg.lock_lost"
+    assert the_run(mdb, run_id).message == "run.msg.halted"
+
+
+def test_deleted_host_is_skipped(mdb):
+    f = site()
+    plan = switch.build(load(f), 10, 20, set(), trust())
+    f.hosts = [h for h in f.hosts if h["id"] != 1]
+    steps = switch.steps_for(switch.ordered_selection(plan.selectable, plan.target, set()), 10, 20)
+    holder = runs.acquire(mdb)
+    run_id = runs.start(mdb, kind=runs.SWITCH, cert_from=10, cert_to=20, cert_from_name="o", cert_to_name="n",
+                        actor="admin", hosts_planned=len(steps))
+    assert runner(mdb, f, FakeProbe(f)).execute(run_id, holder, steps, target_sha256=plan.target.info.sha256) == "ok"
+    assert (rows(mdb, run_id)[1].status, rows(mdb, run_id)[1].message) == ("skipped", "host.msg.gone")
+
+
+def test_probe_does_not_move_to_own_or_broken_hosts(mdb):
+    """The probe host is moved away; the remaining chosen hosts are ProxyKeep's own and
+    one with an nginx error – neither may stand in as probe host."""
+    f = site()
+    f.find(6)["meta"]["nginx_online"] = False
+    plan = switch.build(load(f), 10, 20, {"keep.example.org"}, trust())
+    chosen = [p for p in plan.hosts if p.id in (2, 6, 4)]
+    steps = switch.steps_for(switch.ordered_selection(chosen, plan.target, {"keep.example.org"}), 10, 20)
+    f.find(2)["certificate_id"] = 30
+    holder = runs.acquire(mdb)
+    run_id = runs.start(mdb, kind=runs.SWITCH, cert_from=10, cert_to=20, cert_from_name="o", cert_to_name="n",
+                        actor="admin", hosts_planned=len(steps))
+    p = FakeProbe(f)
+    runner(mdb, f, p).execute(run_id, holder, steps, target_sha256=plan.target.info.sha256)
+    assert p.calls == []

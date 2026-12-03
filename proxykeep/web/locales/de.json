@@ -380,5 +380,9 @@
   "host.msg.read_before": "Der Host ließ sich vor dem Umstellen nicht lesen; nichts wurde geschickt.",
   "host.msg.moved": "Der Host steht jetzt auf Zertifikat #{cert} (seit der Vorschau geändert); bleibt unberührt.",
   "host.msg.internal": "Interner Fehler ({error}) nach der Anfrage an den NPM.",
-  "probe.name": "(Der Name lässt sich im TLS-Handshake nicht senden.)"
+  "probe.name": "(Der Name lässt sich im TLS-Handshake nicht senden.)",
+  "error.invalid_form": "Das Formular ist ungültig. Seite neu laden und noch einmal versuchen.",
+  "host.msg.gone": "Den Host gibt es im NPM nicht mehr; übersprungen.",
+  "host.msg.lock_lost": "Die Sperre ging vor der Anfrage verloren; nichts wurde geschickt.",
+  "host.msg.internal_unsent": "Interner Fehler ({error}) vor der Anfrage an den NPM; nichts wurde geschickt."
 }

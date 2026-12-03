@@ -28,6 +28,7 @@ from proxykeep import certs
 from proxykeep.config import ConfigError
 
 MAX_DEPTH = 10
+MAX_STEPS = 200          # nodes of the path search: a crafted pool must not keep a page busy
 
 
 @dataclass(frozen=True)
@@ -164,13 +165,22 @@ def verify_chain(leaf: x509.Certificate, pool: list[x509.Certificate], trust: Tr
     Every step needs the right name, a valid signature and an issuer that may sign
     certificates (CA:TRUE, keyCertSign if key usage is given); path length constraints
     hold. All candidates are tried (depth-first), so the order of the chain never
-    decides. Not checked: name constraints and policies (see docs/design.md)."""
+    decides; the search stops after MAX_STEPS nodes ("broken"), and every signature is
+    checked once. Not checked: name constraints and policies (see docs/design.md)."""
     now = now or datetime.now(UTC)
     leaf_fp = leaf.fingerprint(hashes.SHA256())
     pool = [c for c in _unique(pool) if c.fingerprint(hashes.SHA256()) != leaf_fp]
     if trust.contains(leaf):                          # a self-signed certificate trusted on purpose
         return _finish(leaf, [leaf], leaf, pool, now)
     best: list[ChainResult] = []
+    steps = [0]
+    signed: dict[tuple[bytes, bytes], bool] = {}
+
+    def signed_by(child: x509.Certificate, parent: x509.Certificate) -> bool:
+        key = (child.fingerprint(hashes.SHA256()), parent.fingerprint(hashes.SHA256()))
+        if key not in signed:
+            signed[key] = _signed_by(child, parent) and _can_sign(parent)
+        return signed[key]
 
     def remember(r: ChainResult) -> None:
         if not best or _RANK[r.state] > _RANK[best[0].state]:
@@ -179,7 +189,11 @@ def verify_chain(leaf: x509.Certificate, pool: list[x509.Certificate], trust: Tr
     def walk(path: list[x509.Certificate]) -> ChainResult | None:
         current = path[-1]
         names = tuple(_cn(c) for c in path)
-        anchors = sorted((r for r in trust.issuers_of(current) if _signed_by(current, r) and _can_sign(r)),
+        steps[0] += 1
+        if steps[0] > MAX_STEPS:
+            remember(ChainResult("broken", names))
+            return None
+        anchors = sorted((r for r in trust.issuers_of(current) if signed_by(current, r)),
                          key=lambda r: _expired(r, now))
         for a in anchors:
             r = _finish(leaf, path, a, pool, now)
@@ -190,7 +204,7 @@ def verify_chain(leaf: x509.Certificate, pool: list[x509.Certificate], trust: Tr
             remember(ChainResult("broken", names))
             return None
         named = [c for c in pool if c not in path and c.subject == current.issuer]
-        good = sorted((c for c in named if _signed_by(current, c) and _can_sign(c)), key=lambda c: _expired(c, now))
+        good = sorted((c for c in named if signed_by(current, c)), key=lambda c: _expired(c, now))
         for c in good:
             r = walk([*path, c])
             if r is not None:
@@ -212,10 +226,13 @@ def _finish(leaf, path: list[x509.Certificate], anchor, pool, now: datetime) -> 
     """Judge one complete path: constraints, expiry, certificates that belong nowhere."""
     issuers = path[1:] + ([anchor] if anchor is not leaf else [])
     names = tuple(_cn(c) for c in path) + ((_cn(anchor),) if anchor is not leaf else ())
-    for below, ca in enumerate(issuers):              # `below` intermediates sit under this CA
+    below = 0                                         # intermediates under this CA (RFC 5280 6.1.4)
+    for ca in issuers:
         limit = _path_len(ca)
         if limit is not None and below > limit:
             return ChainResult("constraints", names)
+        if ca.subject != ca.issuer:                   # self-issued certificates (key rollover) do not count
+            below += 1
     if any(_expired(c, now) for c in issuers):
         return ChainResult("expired", names)
     used = path[1:]

@@ -296,9 +296,12 @@ signature (`verify_directly_issued_by`) to a trust anchor. Anchors: the system C
 bundle OpenSSL uses, `SSL_CERT_FILE`/`SSL_CERT_DIR` honoured; 148 in the image, measured)
 plus `EXTRA_CA_FILE`; a configured file without a certificate stops the start. Every
 issuer, the anchor included, needs `CA:TRUE` and, if it has key usage, `keyCertSign`;
-`pathLenConstraint` holds; an expired link is an error. The path is searched depth-first
-over every candidate, so the order of the chain never decides (also with cross-signed
-intermediates); at each step the anchor is tried before the next intermediate, so a
+`pathLenConstraint` holds (self-issued certificates, i.e. a key rollover, do not count);
+an expired link is an error. The path is searched depth-first over every candidate, so
+the order of the chain never decides (also with cross-signed intermediates); the search
+stops after 200 nodes and checks each signature once, because self-issued "twins" that
+sign each other would otherwise make it try every ordering (measured: 14 s with eight,
+minutes with ten – and `/switch` checks every certificate in NPM); at each step the anchor is tried before the next intermediate, so a
 cross-signed root does not lead away to an old root. Duplicates fall away, a root at the
 end is not needed; a certificate that belongs to no step ("foreign") is an error, except
 another certificate with the subject of an issuer (a cross-signed root, as Let's Encrypt
@@ -320,7 +323,8 @@ host is picked among the chosen hosts.
 refuses if a chosen host is no longer on "from" or not covered ("reload the preview").
 The run then goes on in a background thread with its own NPM client (30 s per call).
 Per host: heartbeat on the lock → row `pending` → read the host; if it is no longer on
-"from" (changed since the preview) it is `skipped` and left alone, the run goes on → PUT
+"from" (changed since the preview) or no longer there, it is `skipped` and left alone, the
+run goes on → heartbeat; a lost lock stops here, before anything is sent → PUT
 with only `certificate_id` → clean (right id; for an enabled host `nginx_online` true) or
 read the host back:
 - back on "to" and nginx fine → `ok` (with a note if NPM had answered with an error);
@@ -332,8 +336,9 @@ A disabled host only needs the right id (NPM runs no nginx test for it; measured
 2.17.1: it stays disabled, `nginx_online` stays true). After the probe host: wait 2 s,
 TLS probe, must be the SHA-256 of "to"; a second try after 2 more seconds (measured on
 2.17.1: the first try already sees the new certificate). If the probe host is skipped,
-the probe moves to the next enabled host. **At the first error** – and after *any*
-unexpected exception once the request may have gone out – that host is put back once
+the probe moves to the next host that could have been the probe host (enabled, covered,
+no nginx error, not ProxyKeep's own name). **At the first error** – and after *any*
+unexpected exception once the PUT may have gone out (not before) – that host is put back once
 (result in its row), the run ends as `error`; hosts switched before stay switched.
 Messages are translation keys with parameters (error kind and HTTP status), never NPM
 text. A form with more than 1000 fields never reaches the handler (Starlette's limit,
@@ -352,7 +357,7 @@ calls of 30 s per read in between); free again after 180 s without a heartbeat. 
 times come from the database clock on MySQL (`UTC_TIMESTAMP()`), so containers with
 different clocks agree. A run whose lock was taken over finishes the host in progress
 and stops; `finish` only ends a run that is still `running`, so the `aborted` the other
-run gave it stays. A run in `running` without a live lock shows as "not finished"; the
+run gave it stays, with the message "lock lost". A run in `running` without a live lock shows as "not finished"; the
 next run marks it `aborted`; it can be undone like any other. A `pending` row after that
 means "sent, result unknown"; undo works from the live state anyway. If the background
 thread cannot start, the run ends as `error` and the lock is freed at once.

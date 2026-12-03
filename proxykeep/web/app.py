@@ -430,7 +430,7 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
         from_id, to_id = as_id(cert_from), as_id(cert_to)
         ids = {as_id(h) for h in host}
         if from_id is None or to_id is None or None in ids:
-            return PlainTextResponse("invalid form", status_code=400)
+            return PlainTextResponse(state.translator.t(lang_of(request), "error.invalid_form"), status_code=400)
         if not ids:
             return switch_page(request, sess, from_id, to_id, error="switch.err.none", status=400, chosen=set())
         holder = runs.acquire(engine)

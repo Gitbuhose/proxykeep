@@ -180,6 +180,28 @@ def test_order_never_decides_with_cross_signed_intermediates(pki):
         assert r.state == "ok", chain
 
 
+def test_crafted_pool_cannot_keep_the_search_busy(pki):
+    """Many self-issued twins (same name, same key) sign each other: without a budget the
+    search tries every ordering (measured: 14 s with eight)."""
+    import time
+    key = ec.generate_private_key(ec.SECP256R1())
+    twins = [make_ca("Twin", key=key, subject=_name("Twin"))[0] for _ in range(10)]
+    lf = make_leaf(twins[0], key)
+    t0 = time.monotonic()
+    r = verify_chain(lf, twins, store(pki["root"]), NOW)
+    assert time.monotonic() - t0 < 2 and r.state != "ok"
+
+
+def test_self_issued_rollover_does_not_count_for_path_length(pki):
+    """RFC 5280: a self-issued CA certificate (new key, same name) is not an intermediate
+    for pathLenConstraint."""
+    root, old_key = make_ca("Root R", path_length=0)
+    new_key = ec.generate_private_key(ec.SECP256R1())
+    rollover, _ = make_ca("Root R", root, old_key, key=new_key, subject=root.subject)
+    lf = make_leaf(rollover, new_key)
+    assert verify_chain(lf, [rollover], store(root), NOW).state == "ok"
+
+
 def test_load_trust(tmp_path, pki):
     f = tmp_path / "ca.pem"
     f.write_bytes(pki["root"].public_bytes(serialization.Encoding.PEM) * 2)
