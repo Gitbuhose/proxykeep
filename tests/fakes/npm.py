@@ -9,14 +9,27 @@ PUT /api/nginx/proxy-hosts/{id} follows NPM's source and the HomeKeep measuremen
 schema allows no unknown fields, the new certificate_id is saved *before* the nginx
 test, and a failing test leaves the host with meta.nginx_online false – the answer is
 then either the host (`nginx_fail[...] = "answer"`) or an HTTP 500 (`"error"`).
-`put_fail[id] = (status, saved)` answers with an error, optionally after saving."""
+`put_fail[id] = (status, saved)` answers with an error, optionally after saving.
+
+Certificates (stage 2b), after NPM's source (internal/certificate.js, read in HomeKeep):
+POST /api/nginx/certificates creates an empty entry (schema: no unknown fields);
+POST …/{id}/upload takes only multipart parts with a file name, checks that the
+certificate is not expired and that the key is valid and fits, stores the files and
+answers with them – the private key included; DELETE refuses (400) while a host uses
+the certificate, also host types the user cannot see (`hidden_use`), and only hides the
+entry (soft delete). Every uploaded key is kept in `keys` so tests can search for it."""
 
 from __future__ import annotations
 
 import json
 import re
+from datetime import UTC, datetime
+from email.parser import BytesParser
+from email.policy import HTTP
 
 import httpx
+from cryptography import x509
+from cryptography.hazmat.primitives import serialization
 
 TOKEN = "fake-npm-token-" + "x" * 40
 SECRET_IN_BODY = "-----BEGIN PRIVATE KEY-----FAKE"
@@ -43,6 +56,16 @@ class FakeNpm:
         self.put_fail: dict[int, tuple[int, bool]] = {}    # host -> (HTTP status, id saved anyway)
         self.get_fail: set[int] = set()                    # hosts whose single GET fails with 500
         self.on_put = None                                  # callable(host_id, body) for tests
+        self.next_cert_id = 100
+        self.hidden_use: set[int] = set()                  # certificates used by hosts we cannot see
+        self.deleted: list[int] = []
+        self.uploads: list[dict] = []                      # every upload: part names, file names, types
+        self.keys: list[str] = []                          # every key NPM received (tests search for it)
+        self.upload_fail: int | None = None                # answer uploads with this status
+        self.create_fail: int | None = None
+        self.delete_fail: int | None = None
+        self.mangle_chain = False                          # store a different chain than sent
+        self.get_cert_fail: set[int] = set()
 
     def revoke(self) -> None:
         self.valid_tokens.clear()
@@ -114,6 +137,11 @@ class FakeNpm:
             return self._one_host(request, int(m.group(1)))
         if request.method == "GET" and path == "/api/nginx/certificates":
             return httpx.Response(200, json=self.certs)
+        if request.method == "POST" and path == "/api/nginx/certificates":
+            return self._create_cert(request)
+        m = re.fullmatch(r"/api/nginx/certificates/(\d+)(/upload)?", path)
+        if m:
+            return self._one_cert(request, int(m.group(1)), bool(m.group(2)))
         if request.method == "GET" and path in ("/api/nginx/redirection-hosts", "/api/nginx/dead-hosts",
                                                 "/api/nginx/streams"):
             return httpx.Response(403, json={"error": {"message": "Permission Denied"}})
@@ -157,6 +185,80 @@ class FakeNpm:
             if fail == "error":
                 return httpx.Response(500, json={"error": {"message": SECRET_IN_BODY}})
         return httpx.Response(200, json=h)
+
+    def find_cert(self, cid: int) -> dict | None:
+        return next((c for c in self.certs if c["id"] == cid), None)
+
+    def _create_cert(self, request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        if not isinstance(body, dict) or body.get("provider") is None or set(body) - {"provider", "nice_name",
+                                                                                     "domain_names", "meta"}:
+            return httpx.Response(400, json={"error": {"message": "data must NOT have additional properties"}})
+        if self.create_fail:
+            return httpx.Response(self.create_fail, json={"error": {"message": SECRET_IN_BODY}})
+        cid = self.next_cert_id
+        self.next_cert_id += 1
+        c = {"id": cid, "created_on": "2026-12-03 20:00:00", "modified_on": "2026-12-03 20:00:00",
+             "owner_user_id": 2, "provider": body["provider"], "nice_name": body.get("nice_name", ""),
+             "domain_names": [], "expires_on": None, "meta": {}}
+        self.certs.append(c)
+        return httpx.Response(201, json=c)
+
+    def _parts(self, request: httpx.Request) -> dict[str, tuple[str | None, str, bytes]]:
+        head = f"Content-Type: {request.headers['content-type']}\r\n\r\n".encode()
+        msg = BytesParser(policy=HTTP).parsebytes(head + request.content)
+        out = {}
+        for part in msg.iter_parts():
+            out[part.get_param("name", header="content-disposition")] = (
+                part.get_filename(), part.get_content_type(), part.get_payload(decode=True))
+        return out
+
+    def _one_cert(self, request: httpx.Request, cid: int, is_upload: bool) -> httpx.Response:
+        c = self.find_cert(cid)
+        if c is None:
+            return httpx.Response(404, json={"error": {"message": "Not Found"}})
+        if request.method == "GET" and not is_upload:
+            if cid in self.get_cert_fail:
+                return httpx.Response(500, json={"error": {"message": SECRET_IN_BODY}})
+            return httpx.Response(200, json=c)
+        if request.method == "DELETE" and not is_upload:
+            if self.delete_fail:
+                return httpx.Response(self.delete_fail, json={"error": {"message": SECRET_IN_BODY}})
+            if cid in self.hidden_use or any(h["certificate_id"] == cid for h in self.hosts):
+                return httpx.Response(400, json={"error": {"message": "Certificate is in use by 1 host(s)"}})
+            self.certs.remove(c)                           # soft delete: gone from every list
+            self.deleted.append(cid)
+            return httpx.Response(200, json=True)
+        if request.method != "POST" or not is_upload:
+            return httpx.Response(404, json={"error": {"message": "not found"}})
+        parts = self._parts(request)
+        self.uploads.append({k: (v[0], v[1]) for k, v in parts.items()})
+        files = {k: v[2].decode() for k, v in parts.items() if v[0]}       # express-fileupload: files only
+        if "certificate_key" in files:
+            self.keys.append(files["certificate_key"])
+        if not files:
+            return httpx.Response(400, json={"error": {"message": "No files were uploaded"}})
+        if self.upload_fail:
+            return httpx.Response(self.upload_fail, json={"error": {"message": SECRET_IN_BODY}})
+        try:
+            cert = x509.load_pem_x509_certificate(files["certificate"].encode())
+            key = serialization.load_pem_private_key(files["certificate_key"].encode(), password=None)
+        except Exception:  # noqa: BLE001
+            return httpx.Response(400, json={"error": {"message": "Certificate or key is not valid"}})
+        if cert.not_valid_after_utc <= datetime.now(UTC):
+            return httpx.Response(400, json={"error": {"message": "Certificate has expired"}})
+        spki = serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo
+        if key.public_key().public_bytes(*spki) != cert.public_key().public_bytes(*spki):
+            return httpx.Response(400, json={"error": {"message": "Certificate Key is not valid"}})
+        chain = files.get("intermediate_certificate")
+        if self.mangle_chain:
+            chain = files["certificate"]
+        c["meta"] = {"certificate": files["certificate"], **({"intermediate_certificate": chain} if chain else {})}
+        c["expires_on"] = cert.not_valid_after_utc.strftime("%Y-%m-%d %H:%M:%S")
+        answer = {"certificate": files["certificate"], "certificate_key": files["certificate_key"]}
+        if chain:
+            answer["intermediate_certificate"] = chain
+        return httpx.Response(200, json=answer)                # NPM's answer holds the key
 
     def transport(self) -> httpx.MockTransport:
         return httpx.MockTransport(self.handler)

@@ -6,7 +6,9 @@ Creates, through NPM's own API:
   certificates (what the README recommends for ProxyKeep);
 - two custom certificates from a CA made here (keys only in memory, sent to NPM only);
 - three proxy hosts, one of them with a domain in mixed case, one without certificate;
-- a fourth host on the main certificate that is then disabled (stage 2 switches it too).
+- a fourth host on the main certificate that is then disabled (stage 2 switches it too);
+- two certificates that expire two minutes after the set-up (stage 2b deletes them),
+  one of them used by a redirection host the non-admin user may not see.
 
 Writes the expected values (no secrets; the CA certificate is public) to the JSON file
 named in PROXYKEEP_LIVE_EXPECT, for the tests in tests_live/. Prints what it measured.
@@ -99,7 +101,7 @@ def make_ca():
     return cert, key
 
 
-def make_leaf(ca_cert, ca_key, days: int):
+def make_leaf(ca_cert, ca_key, days: float):
     now = datetime.now(UTC).replace(microsecond=0)
     key = ec.generate_private_key(ec.SECP256R1())
     names = ["*.example.org", "example.org"]
@@ -131,6 +133,18 @@ def upload(c: httpx.Client, h: dict, name: str, cert, key_pem: bytes, chain: byt
     say(f"upload certificate {name}: HTTP {r.status_code}")      # the answer holds the key: never printed
     r.raise_for_status()
     return cid
+
+
+def redirection_host(c: httpx.Client, h: dict, domain: str, cert_id: int) -> int:
+    body = {"domain_names": [domain], "forward_scheme": "https", "forward_http_code": 301,
+            "forward_domain_name": "example.org", "preserve_path": True, "certificate_id": cert_id,
+            "ssl_forced": False, "block_exploits": False, "advanced_config": "", "http2_support": False}
+    r = c.post("/api/nginx/redirection-hosts", headers=h, json=body)
+    say(f"create redirection host {domain}: HTTP {r.status_code}")
+    if r.status_code >= 300:
+        say(f"answer: {r.text[:300]}")       # no secrets in a host answer
+    r.raise_for_status()
+    return r.json()["id"]
 
 
 def host(c: httpx.Client, h: dict, domains: list[str], cert_id: int) -> int:
@@ -173,7 +187,12 @@ def main() -> None:
         spare_cert, spare_key = make_leaf(ca_cert, ca_key, 150)
         main_id = upload(c, h, "ci-main", main_cert, main_key, pem(ca_cert))
         spare_id = upload(c, h, "ci-spare", spare_cert, spare_key, pem(ca_cert))
-        del main_key, spare_key
+        short_cert, short_key = make_leaf(ca_cert, ca_key, 2 / 1440)            # two minutes
+        hidden_cert, hidden_key = make_leaf(ca_cert, ca_key, 2 / 1440)
+        short_id = upload(c, h, "ci-short", short_cert, short_key, pem(ca_cert))
+        hidden_id = upload(c, h, "ci-short-hidden", hidden_cert, hidden_key, pem(ca_cert))
+        del main_key, spare_key, short_key, hidden_key
+        redirection_host(c, h, "redirect.example.org", hidden_id)
 
         hosts = {"app.example.org": host(c, h, ["app.example.org"], main_id),
                  "mixed.example.org": host(c, h, ["Mixed.Example.org", "www2.example.org"], main_id),
@@ -200,6 +219,9 @@ def main() -> None:
                        "spare_not_after": spare_cert.not_valid_after_utc.isoformat(),
                        "main_sha256": main_cert.fingerprint(hashes.SHA256()).hex().upper(),
                        "spare_sha256": spare_cert.fingerprint(hashes.SHA256()).hex().upper(),
+                       "short_id": short_id, "hidden_id": hidden_id,
+                       "short_not_after": max(short_cert.not_valid_after_utc,
+                                              hidden_cert.not_valid_after_utc).isoformat(),
                        "ca_pem": pem(ca_cert).decode("ascii")}, fh)
         say("done")
 

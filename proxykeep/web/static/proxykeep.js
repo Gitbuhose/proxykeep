@@ -70,3 +70,75 @@
     document.querySelectorAll("[data-pk-filter-group]").forEach(setup);
   });
 })();
+
+// Upload form: "choose a file" reads the file into the text fields. The file inputs have
+// no name, so the file itself is never sent; they are cleared right after reading. A file
+// with key and certificates (e.g. a PEM bundle) is split up: the key into the key field,
+// the first certificate into the certificate field, the others into the chain field.
+(function () {
+  "use strict";
+  var MAX = 64 * 1024;
+  var BLOCK = /-----BEGIN ([A-Z0-9 ]+)-----[\s\S]*?-----END \1-----/g;
+
+  function setup(form) {
+    var msg = form.querySelector("[data-pk-pem-msg]");
+    function field(name) { return form.querySelector('[data-pk-pem="' + name + '"]'); }
+    function say(text) {
+      if (!msg) { return; }
+      msg.textContent = text || "";
+      msg.hidden = !text;
+    }
+    function fill(target, text) {
+      var certsFound = [], keys = [], m;
+      BLOCK.lastIndex = 0;
+      while ((m = BLOCK.exec(text)) !== null) {
+        if (m[1] === "CERTIFICATE") { certsFound.push(m[0]); }
+        else if (m[1].indexOf("PRIVATE KEY") !== -1) { keys.push(m[0]); }
+      }
+      if (!certsFound.length && !keys.length) { return false; }
+      if (keys.length) { field("key").value = keys.join("\n") + "\n"; }
+      if (certsFound.length) {
+        if (target === "chain") {
+          field("chain").value = certsFound.join("\n") + "\n";
+        } else {
+          field("certificate").value = certsFound[0] + "\n";
+          if (certsFound.length > 1) { field("chain").value = certsFound.slice(1).join("\n") + "\n"; }
+        }
+      }
+      return true;
+    }
+    form.querySelectorAll("[data-pk-pem-file]").forEach(function (input) {
+      input.addEventListener("change", function () {
+        var file = input.files && input.files[0];
+        var target = input.getAttribute("data-pk-pem-file");
+        say("");
+        if (!file) { return; }
+        if (file.size > MAX) {
+          input.value = "";
+          say(form.getAttribute("data-msg-large"));
+          return;
+        }
+        var reader = new FileReader();
+        reader.onload = function () {
+          var text = String(reader.result || "");
+          input.value = "";
+          if (text.indexOf("\u0000") !== -1 || !fill(target, text)) {
+            say(form.getAttribute("data-msg-binary"));
+          }
+        };
+        reader.onerror = function () {
+          input.value = "";
+          say(form.getAttribute("data-msg-read"));
+        };
+        reader.readAsText(file);
+      });
+    });
+  }
+
+  function start() { document.querySelectorAll("form[data-pk-upload]").forEach(setup); }
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", start);
+  } else {
+    start();
+  }
+})();

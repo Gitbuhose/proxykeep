@@ -73,3 +73,13 @@ def leaf(names=("*.example.org", "example.org"), *, days_left: float = 90, days_
 
 def chain_pem() -> str:
     return pem(ca()[1])
+
+
+def key_pem(kind: str = "rsa", fmt: str = "pkcs8") -> str:
+    """The private key leaf() uses for `kind`, as PEM (pkcs8 or traditional)."""
+    form = serialization.PrivateFormat.PKCS8 if fmt == "pkcs8" else serialization.PrivateFormat.TraditionalOpenSSL
+    return _leaf_key(kind).private_bytes(serialization.Encoding.PEM, form, serialization.NoEncryption()).decode()
+
+
+def root_pem() -> str:
+    return pem(ca()[0])

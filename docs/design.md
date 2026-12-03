@@ -1,6 +1,6 @@
 # ProxyKeep – design
 
-_Status: stage 1 (read only) · started 2026-12-03 · Python · SQLite/MySQL · GPL-3.0-or-later.
+_Status: stage 2 (switch, upload, clean-up) · started 2026-12-03 · Python · SQLite/MySQL · GPL-3.0-or-later.
 Origin: the "proxy & certificates" module of the maintainer's HomeKeep dashboard (PHP),
 whose measurements and logic are taken over; no code is copied._
 
@@ -172,7 +172,7 @@ and SBOM from the workflow; cosign signatures as an option. The image runs as us
 ## Data
 
 Tables: `schema_version`, `account`, `setting` (stage 0); `run`, `run_host`, `run_lock`
-(stage 2a, migration 0002); `cert_action` follows with the upload (stage 2b). Proxy
+(stage 2a, migration 0002); `cert_action` (stage 2b, migration 0003). Proxy
 hosts, certificates and rewrites are **never mirrored**; they are always read live.
 
 | | Example | For |
@@ -376,6 +376,91 @@ fields unchanged, undo, NPM serves the old certificate again; the run pages must
 "without TLS probe". The image smoke test checks that the image has the system CAs
 (> 100).
 
+## Stage 2b: upload and clean-up (built 2026-12-03)
+
+| Where | Does |
+|---|---|
+| `/certificates` | Upload form (folded away until used); "Delete" on each certificate that may go |
+| `POST /certificates/upload` | Check, create, upload, read back; then 303 to `/switch?from=<main>&to=<new>&upload=<log id>` (to `/certificates?action=<id>` without a main certificate) |
+| `POST /certificates/{id}/delete` | Check the live state again, delete in NPM, log |
+| `/runs` | Below the runs: every upload and deletion (`cert_action`) |
+
+**Modules:** `upload.py` (checks, upload, clean-up rules), `certactions.py` (log),
+`secret.py` (the key's wrapper). `NpmClient` got `create_certificate()`,
+`upload_certificate()`, `certificate()` and `delete_certificate()`; the provider layer
+got `request_done()` for answers that are never decoded.
+
+**The form and the key** (decided 2026-12-03, taken over from HomeKeep): three text fields
+plus a name, "choose a file" fills them in the browser (`proxykeep.js`; the file inputs
+have no name, so a file is never sent, and are cleared after reading; a file with key and
+certificates is split up; DER and files over 64 KB are refused in the browser). The
+upload route reads the body itself instead of through `Form()`: only
+`application/x-www-form-urlencoded` (415 otherwise – Starlette may write multipart file
+parts to a temporary file), at most 512 KiB (413, by `Content-Length` and counted while
+reading), each of the five fields at most once, parsed in memory; the raw bytes are
+overwritten afterwards. The key goes into a `Secret` at once (`repr` "<redacted>",
+cannot be pickled) and from there only into the multipart part to NPM. Python cannot
+overwrite a string, so it lives in the process memory until the request ends – never in
+the database, a log, a file or an answer. After a failed check the page comes back with
+name, certificate and chain (certificate blocks only: a key pasted into the wrong field
+is dropped), never the key. Answers are `no-store` (all pages are). Tested: the key
+appears in no answer, no log record, no database row (and not in the SQLite file), and
+nothing lands in the temporary folder.
+
+**Checks before NPM sees anything** (`upload.check`): each field at most 64 KB; name at
+most 100 characters (control characters become spaces; empty = first name of the
+certificate without `*.` plus its start date, `example.org_2026-12-01`); no private key in
+the certificate or chain field; the first certificate in the certificate field is the
+server certificate (`CA:TRUE` there is an error), every further one there or in the chain
+field counts as chain; exactly one private key, without a password (`cryptography` raises
+`TypeError` for an encrypted PKCS#8 or traditional key), readable, RSA from 2048 bits or
+EC P-256/P-384 (decided 2026-12-03; Ed25519 and others are refused – browsers do not
+accept Ed25519 server certificates), with the certificate's public key; valid now; the
+chain as before a switch (`certcheck.verify_chain`). **No fixed names required**
+(decided 2026-12-03, unlike HomeKeep's `*.<domain>` and `<domain>`): ProxyKeep handles
+several domains, and the preview shows which hosts the certificate covers.
+
+What goes to NPM: the server certificate and the chain in the order of the path found,
+then cross-signed certificates the path did not use; self-signed roots are left out
+(the clients' trust store holds them). Without any chain the `intermediate_certificate`
+part is left out.
+
+**Hints that do not stop the upload** (decided 2026-12-03): not valid longer than the
+main certificate (the switch still asks for "longer"), the same certificate (SHA-256) is
+already in NPM, chain reordered, root left out, covers none of the proxy hosts' names.
+They are stored with the log row and shown in the preview.
+
+**Upload** (`upload.run`): log row `running` (name, SHA-256, expiry, hints) → `POST
+certificates` `{provider: "other", nice_name}` → id into the log → `POST …/upload`
+multipart from memory, parts `certificate.pem`, `certificate_key.pem`,
+`intermediate_certificate.pem` (`application/x-pem-file`; NPM takes only parts with a
+file name). NPM's answer echoes the uploaded fields – the key included (source of
+2.17.1) – so only its status is looked at (`request_done`, never decoded; tested). →
+`GET …/{id}`: the certificate and the chain must be the ones sent. If any step after
+creating fails, an unexpected exception or a failure to log the id included, the entry
+is deleted again; if that fails too, the message names it ("delete #N in NPM by hand").
+A row left in `running` longer than five minutes (four NPM calls of at most 30 s) is
+"not finished" on `/runs` and the overview, with the NPM id to look at. No lock: an
+upload changes no host.
+
+**Clean-up** (taken over from HomeKeep): a certificate may be deleted if it is an own
+one (`provider: other` – NPM would revoke a Let's Encrypt one), readable, expired
+according to the certificate itself, used by no visible proxy host and not the main
+certificate. Valid ones stay until they expire: they are the way back for an undo. The
+POST checks the live state again; hosts we cannot see (redirection, 404, streams) NPM
+checks itself and refuses with 400, shown as "still in use, maybe by …". NPM only marks
+the entry deleted: the page says that `/data/custom_ssl/npm-<id>/` with the key stays on
+the NPM host. No lock: a switch or undo never takes an expired certificate as target, and
+NPM refuses while a host still uses it.
+
+**Live test** (CI `npm-live`, `tests_live/test_upload_live.py`): measures the certificate
+API as the non-admin user (upload answer by field names only, read-back, refusals, key
+types, the upload without chain part, deleting), then through the web interface: a
+`fullchain.pem` with root in one field (own CA added to `EXTRA_CA_FILE`) → preview →
+switch of an enabled and a disabled host → TLS probe → undo; then deletes the two
+certificates `setup_npm.py` gave two minutes of validity once they expired – one goes,
+NPM refuses the other because a redirection host the user cannot see uses it.
+
 ## Stages (each one is usable on its own)
 
 0. **Skeleton:** repository, licence, Dockerfile, Compose, sign-in, connection test
@@ -383,7 +468,7 @@ fields unchanged, undo, NPM serves the old certificate again; the run pages must
    **private**.
 1. **Read only:** overview, proxy hosts, certificates, DNS comparison.
 2. **Certificate switch:** switch hosts, upload, log, undo, clean-up. 2a (switch, log,
-   undo, lock, TLS probe) built; 2b (upload with key check, clean-up) next.
+   undo, lock, TLS probe) and 2b (upload with key check, clean-up) built.
    → **v0.1 and public** after a security review.
 3. **Create host with DNS rewrite**, buttons in the comparison (create, switch, delete).
 4. **ACME with EAB:** certificate via DNS-01 (`acme` library, DNS providers as building
@@ -398,8 +483,8 @@ fields unchanged, undo, NPM serves the old certificate again; the run pages must
 
 - `pytest` + `httpx`. NPM and AdGuard are replaced by stand-ins (`tests/fakes/`) shaped
   after measured answers; `tests/scenario.py` holds one installation with every finding.
-  A real NPM 2.17.1 runs in CI for a read test (stage 1) and a switch with undo (stage
-  2a); stage 2b adds "create → upload" in front.
+  A real NPM 2.17.1 runs in CI for a read test (stage 1), a switch with undo (stage 2a)
+  and upload → switch → undo plus clean-up (stage 2b).
 - The whole suite runs **against SQLite and MySQL 8.0** (MySQL as a CI service), including
   migrations from empty, so the two SQL folders cannot drift apart. In CI no MySQL test
   may be skipped.
@@ -426,8 +511,10 @@ fields unchanged, undo, NPM serves the old certificate again; the run pages must
   `INITIAL_ADMIN_PASSWORD` (e-mail in lower case) and refuses to start unless `/data` and
   `/etc/letsencrypt` are mounts (measured in CI).
 - Upload (`/certificates/{id}/upload`) accepts only **multipart parts with file names**;
-  the answer contains the **private key**; NPM also writes it into its own log (also when
-  uploading through the NPM interface) – mentioned in the README.
+  the answer contains the **private key** (2.17.1 echoes the fields uploaded in that
+  request); NPM also writes it into its own log (also when uploading through the NPM
+  interface) – mentioned in the README. NPM checks itself that the certificate has not
+  expired and that the key fits, and sets `domain_names` to the certificate's CN only.
 - `DELETE` of a custom certificate is only a soft delete; `privkey.pem` stays on the NPM
   host. `DELETE` refuses while any host uses the certificate (also host types the user
   may not read).
@@ -471,6 +558,13 @@ fields unchanged, undo, NPM serves the old certificate again; the run pages must
   `off` possible (decided 2026-12-03).
 - **No switch on the command line in stage 2**; it comes with ACME in stage 4 (decided
   2026-12-03).
+- **Upload (stage 2b):** no fixed names required; RSA from 2048 bits and EC P-256/P-384
+  only; "already in NPM", "not longer than the main certificate", "reordered", "root
+  left out" and "covers no host" are hints, not errors; an empty name becomes
+  `<first name without *.>_<start date>`.
+- **No sync between DNS servers** (decided 2026-12-03): keeping several AdGuard or
+  Pi-hole instances in step is what adguardhome-sync and nebula-sync do; ProxyKeep
+  writes to one DNS server.
 - **Licence:** GPL-3.0-or-later (`LICENSE`, `license = "GPL-3.0-or-later"` in
   `pyproject.toml`, SPDX line in the source files).
 

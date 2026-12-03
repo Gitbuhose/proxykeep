@@ -11,6 +11,7 @@ before it listens.
 from __future__ import annotations
 
 import logging
+import re
 import secrets
 import threading
 import time
@@ -19,7 +20,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from importlib import resources
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlsplit
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -29,8 +30,9 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from sqlalchemy import Engine
 from sqlalchemy.exc import IntegrityError
+from starlette.concurrency import run_in_threadpool
 
-from proxykeep import __version__, certcheck, certs, dnscheck, inventory, runs, switch, tlsprobe
+from proxykeep import __version__, certactions, certcheck, certs, dnscheck, inventory, runs, switch, tlsprobe, upload
 from proxykeep.config import USER_RE, Settings
 from proxykeep.db import migrate
 from proxykeep.db.engine import make_engine
@@ -38,6 +40,7 @@ from proxykeep.providers import WRITE_TIMEOUT, Check
 from proxykeep.providers import npm as npm_provider
 from proxykeep.providers.dns import adguard as adguard_provider
 from proxykeep.resolver import Resolver
+from proxykeep.secret import Secret
 from proxykeep.web import auth
 from proxykeep.web.i18n import LANGS, Translator, pick_lang
 from proxykeep.web.security import SecurityHeaders, same_origin
@@ -48,6 +51,11 @@ SESSION_COOKIE = "pk_session"
 PRE_COOKIE = "pk_pre"
 LANG_COOKIE = "pk_lang"
 REFRESH_AFTER = 300          # re-issue the session cookie at most every 5 minutes
+# The upload form: four fields of at most 64 KiB, URL-encoded (a few characters grow to
+# three). Anything bigger is refused before it is read.
+UPLOAD_MAX_BODY = 512 * 1024
+UPLOAD_FIELDS = ("csrf_token", "name", "certificate", "chain", "key")
+ISO_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}([+-]\d{2}:\d{2})?$")
 
 
 @dataclass
@@ -197,7 +205,16 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
                                                                                      status=exc.status or "")
 
         def tr_params(params: dict) -> dict:
-            return {k: fmt_date(v) if isinstance(v, datetime) else v for k, v in params.items()}
+            """Dates (also as ISO text, as stored in a log row's JSON) in the reader's format."""
+            out = {}
+            for k, v in params.items():
+                if isinstance(v, str) and ISO_RE.match(v):
+                    try:
+                        v = datetime.fromisoformat(v)
+                    except ValueError:
+                        pass
+                out[k] = fmt_date(v) if isinstance(v, datetime) else v
+            return out
 
         def fmt_dt(value: datetime | None) -> str:
             """A database time (naive UTC) or an aware one, as date and time in TZ."""
@@ -278,7 +295,7 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
             return redirect("/login" if has_account() else "/setup")
         inv = load()
         cmp = cached_comparison(inv)
-        found = run_findings() + inventory.findings(inv, cmp)
+        found = run_findings() + action_findings() + inventory.findings(inv, cmp)
         return render(request, "overview.html", {"inv": inv, "cmp": cmp, "findings": found,
                                                  "dns_provider": settings.dns_provider}, sess=sess)
 
@@ -296,7 +313,114 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
         sess = current(request)
         if sess is None:
             return redirect("/login")
-        return render(request, "certificates.html", {"inv": load(with_dns=False)}, sess=sess)
+        action = None
+        aid = as_id(request.query_params.get("action"))
+        if aid is not None:
+            with engine.connect() as conn:
+                action = certactions.get(conn, aid)
+        return certificates_view(request, sess, action=action)
+
+    def certificates_view(request: Request, sess, *, action=None, form: dict | None = None,
+                          checked: upload.Checked | None = None, error: str | None = None,
+                          status: int = 200) -> HTMLResponse:
+        inv = load(with_dns=False)
+        deletable = {cid: upload.delete_problem(v, inv.main_cert_id) is None for cid, v in inv.certs.items()}
+        return render(request, "certificates.html", {
+            "inv": inv, "deletable": deletable, "action": action, "form": form or {}, "checked": checked,
+            "error": error, "open_upload": form is not None}, sess=sess, status=status)
+
+    async def read_upload_form(request: Request) -> dict[str, str] | Response:
+        """The upload form, read by hand instead of through Form(): only URL-encoded bodies
+        (Starlette may write multipart file parts to a temporary file), at most
+        UPLOAD_MAX_BODY bytes, parsed in memory, each field once."""
+        lang = lang_of(request)
+        ctype = (request.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
+        if ctype != "application/x-www-form-urlencoded":
+            return PlainTextResponse(state.translator.t(lang, "error.form_type"), status_code=415)
+        try:
+            declared = int(request.headers.get("content-length") or "0")
+        except ValueError:
+            declared = UPLOAD_MAX_BODY + 1
+        too_big = PlainTextResponse(state.translator.t(lang, "error.too_large"), status_code=413)
+        if declared > UPLOAD_MAX_BODY:
+            return too_big
+        body = bytearray()
+        async for chunk in request.stream():
+            body += chunk
+            if len(body) > UPLOAD_MAX_BODY:
+                return too_big
+        try:
+            pairs = parse_qsl(bytes(body).decode("utf-8"), keep_blank_values=True, strict_parsing=False,
+                              max_num_fields=len(UPLOAD_FIELDS) + 1)
+        except (UnicodeDecodeError, ValueError):
+            pairs = None
+        body[:] = bytes(len(body))           # the raw bytes held the key; the decoded text cannot be wiped
+        names = [k for k, _ in pairs] if pairs is not None else []
+        if pairs is None or len(set(names)) != len(names) or set(names) - set(UPLOAD_FIELDS):
+            return PlainTextResponse(state.translator.t(lang, "error.invalid_form"), status_code=400)
+        return dict(pairs)
+
+    @app.post("/certificates/upload", response_class=HTMLResponse)
+    async def upload_post(request: Request):
+        sess = current(request)
+        if sess is None:
+            return redirect("/login")
+        if not same_origin(request):
+            return forbidden(request)
+        data = await read_upload_form(request)
+        if isinstance(data, Response):
+            return data
+        key = Secret(data.pop("key", ""))
+        if not state.csrf.check(auth.session_binding(sess[0]), "/certificates/upload", data.get("csrf_token", "")):
+            return forbidden(request)
+        return await run_in_threadpool(upload_work, request, sess, data, key)
+
+    def open_npm() -> npm_provider.NpmClient:
+        return npm_provider.NpmClient(settings.npm_url, settings.npm_user, settings.npm_password,
+                                      verify=settings.npm_tls_verify, timeout=WRITE_TIMEOUT,
+                                      transport=state.npm_transport, tokens=state.tokens)
+
+    def upload_work(request: Request, sess, data: dict[str, str], key: Secret) -> Response:
+        form = {"name": upload.clean_name(data.get("name", ""))[:upload.MAX_NAME * 2],
+                "certificate": upload.public_text(data.get("certificate", "")[:upload.MAX_FIELD]),
+                "chain": upload.public_text(data.get("chain", "")[:upload.MAX_FIELD])}
+        if not settings.npm_configured:
+            return certificates_view(request, sess, form=form, error="upload.err.npm", status=400)
+        inv = load(with_dns=False)
+        if not inv.npm_ok:
+            return certificates_view(request, sess, form=form, error="upload.err.npm", status=502)
+        checked = upload.check(data.get("name", ""), data.get("certificate", ""), data.get("chain", ""), key,
+                               state.trust, inv)
+        if not checked.ok:
+            return certificates_view(request, sess, form=form, checked=checked, status=400)
+        result = upload.run(engine, open_npm, checked, sess[1].name)
+        if not result.ok:
+            with engine.connect() as conn:
+                action = certactions.get(conn, result.action_id)
+            return certificates_view(request, sess, form=form, checked=checked, action=action, status=502)
+        if inv.main_cert_id is not None:
+            return redirect(f"/switch?from={inv.main_cert_id}&to={result.npm_id}&upload={result.action_id}")
+        return redirect(f"/certificates?action={result.action_id}")
+
+    @app.post("/certificates/{cert_id}/delete", response_class=HTMLResponse)
+    def delete_post(request: Request, cert_id: int, csrf_token: str = Form("")):
+        sess = current(request)
+        if sess is None:
+            return redirect("/login")
+        if not same_origin(request) or not state.csrf.check(auth.session_binding(sess[0]),
+                                                            f"/certificates/{cert_id}/delete", csrf_token):
+            return forbidden(request)
+        if as_id(cert_id) is None:
+            return PlainTextResponse(state.translator.t(lang_of(request), "error.not_found"), status_code=404)
+        inv = load(with_dns=False)                    # the live state decides, not the page
+        if not inv.npm_ok:
+            return certificates_view(request, sess, error="upload.err.npm", status=502)
+        view = inv.certs.get(cert_id)
+        problem = upload.delete_problem(view, inv.main_cert_id)
+        if problem:
+            return certificates_view(request, sess, error=problem, status=409)
+        result = upload.delete(engine, open_npm, view, sess[1].name)
+        return redirect(f"/certificates?action={result.action_id}")
 
     @app.get("/dns", response_class=HTMLResponse)
     def dns_page(request: Request, fresh: str = ""):
@@ -365,6 +489,12 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
             return [inventory.Finding("info", "run_running", {"id": last.id}, link)]
         return []
 
+    def action_findings() -> list[inventory.Finding]:
+        with engine.connect() as conn:
+            left = certactions.unfinished(conn)
+        return [inventory.Finding("warn", "action_unfinished", {"id": a.npm_cert_id or "?", "name": a.name},
+                                  "/runs#actions") for a in left[:3]]
+
     def own_names(request: Request) -> set[str]:
         """The name ProxyKeep was reached under: a proxy host carrying it goes last."""
         host = (request.headers.get("host") or "").strip().lower()
@@ -397,7 +527,13 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
             raise
 
     def switch_page(request: Request, sess, from_id: int | None, to_id: int | None, *, error: str | None = None,
-                    status: int = 200, chosen: set[int] | None = None) -> HTMLResponse:
+                    status: int = 200, chosen: set[int] | None = None, uploaded: int | None = None) -> HTMLResponse:
+        action = None
+        if uploaded is not None:
+            with engine.connect() as conn:
+                action = certactions.get(conn, uploaded)
+            if action is None or action.kind != certactions.UPLOAD or action.npm_cert_id != to_id:
+                action = None
         inv = load(with_dns=False)
         plan = None
         if inv.npm_ok:
@@ -409,7 +545,7 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
             busy = runs.lock_busy(conn)
         return render(request, "switch.html", {
             "inv": inv, "plan": plan, "from_id": from_id, "to_id": to_id, "busy": busy, "error": error,
-            "chosen": chosen, "probe": settings.probe_target}, sess=sess, status=status)
+            "chosen": chosen, "probe": settings.probe_target, "uploaded": action}, sess=sess, status=status)
 
     @app.get("/switch", response_class=HTMLResponse)
     def switch_get(request: Request):
@@ -417,7 +553,7 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
         if sess is None:
             return redirect("/login")
         q = request.query_params
-        return switch_page(request, sess, as_id(q.get("from")), as_id(q.get("to")))
+        return switch_page(request, sess, as_id(q.get("from")), as_id(q.get("to")), uploaded=as_id(q.get("upload")))
 
     @app.post("/switch", response_class=HTMLResponse)
     def switch_post(request: Request, csrf_token: str = Form(""), cert_from: str = Form(""),
@@ -475,7 +611,10 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
         with engine.connect() as conn:
             items = runs.recent(conn)
             busy = runs.lock_busy(conn)
-        return render(request, "runs.html", {"runs": items, "busy": busy}, sess=sess)
+            actions = certactions.recent(conn)
+            stale = {a.id for a in certactions.unfinished(conn)}
+        return render(request, "runs.html", {"runs": items, "busy": busy, "actions": actions, "stale": stale},
+                      sess=sess)
 
     def run_page(request: Request, sess, run_id: int, *, error: str | None = None, status: int = 200):
         with engine.connect() as conn:

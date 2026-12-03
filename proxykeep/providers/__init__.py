@@ -53,8 +53,7 @@ def make_client(base_url: str, *, verify: bool, timeout: float,
                         follow_redirects=False, trust_env=False, headers={"User-Agent": USER_AGENT})
 
 
-def request_json(client: httpx.Client, system: str, method: str, path: str, **kw):
-    """Send a request and return (decoded JSON, milliseconds). Errors never include the body."""
+def _send(client: httpx.Client, system: str, method: str, path: str, **kw) -> tuple[httpx.Response, int]:
     start = time.monotonic()
     try:
         resp = client.request(method, path, **kw)
@@ -76,7 +75,20 @@ def request_json(client: httpx.Client, system: str, method: str, path: str, **kw
         raise ProviderError(system, NOT_FOUND, 404)
     if resp.status_code >= 300:
         raise ProviderError(system, HTTP, resp.status_code)
+    return resp, ms
+
+
+def request_json(client: httpx.Client, system: str, method: str, path: str, **kw):
+    """Send a request and return (decoded JSON, milliseconds). Errors never include the body."""
+    resp, ms = _send(client, system, method, path, **kw)
     try:
         return resp.json(), ms
     except ValueError:
         raise ProviderError(system, PROTOCOL, resp.status_code) from None
+
+
+def request_done(client: httpx.Client, system: str, method: str, path: str, **kw) -> tuple[None, int]:
+    """Send a request whose answer is not wanted (NPM's upload answer holds the private
+    key): only the status counts, the body is never decoded."""
+    _resp, ms = _send(client, system, method, path, **kw)
+    return None, ms

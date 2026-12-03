@@ -84,3 +84,31 @@ def test_switch_and_undo_with_select_insert_update(limited, tmp_path):
     r = c.post("/runs/1/undo", data={"csrf_token": token(page, "/runs/1/undo")})
     assert r.status_code == 303 and "2 of 2 switched" in c.get("/runs/2").text
     assert {h["id"]: h["certificate_id"] for h in npm.hosts}[1] == 26
+
+
+def test_upload_and_delete_with_select_insert_update(limited, tmp_path):
+    """The log of uploads and deletions needs no DELETE and no DDL either."""
+    from certgen import chain_pem, key_pem, leaf, pem
+    url, pw = limited
+    s = config.load({"DATA_DIR": str(tmp_path), "DATABASE_URL": url, "DATABASE_PASSWORD": pw, "DB_MIGRATE": "off",
+                     "NPM_URL": "http://npm.example.org:81", "NPM_USER": "proxykeep@example.org",
+                     "NPM_PASSWORD": "npm-password-123", "DNS_PROVIDER": "none"})
+    npm = scenario.npm()
+    c = make_client(s, npm_transport=npm.transport(), trust=trust())
+    assert setup_account(c).status_code == 303
+    page = c.get("/certificates").text
+    r = c.post("/certificates/upload", data={"csrf_token": token(page, "/certificates/upload"), "name": "",
+                                             "certificate": pem(leaf(days_left=150)), "chain": chain_pem(),
+                                             "key": key_pem()})
+    assert r.status_code == 303 and "&upload=" in r.headers["location"]
+    npm.upload_fail = 400                                   # the error path writes too
+    page = c.get("/certificates").text
+    r = c.post("/certificates/upload", data={"csrf_token": token(page, "/certificates/upload"), "name": "",
+                                             "certificate": pem(leaf(days_left=150)), "chain": chain_pem(),
+                                             "key": key_pem()})
+    assert r.status_code == 502
+    page = c.get("/certificates").text
+    r = c.post("/certificates/25/delete", data={"csrf_token": token(page, "/certificates/25/delete")})
+    assert r.status_code == 303 and npm.deleted == [101, 25]
+    assert "Certificate #25 deleted." in c.get(r.headers["location"]).text
+    assert c.get("/runs").status_code == 200 and c.get("/").status_code == 200
