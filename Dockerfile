@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # ProxyKeep container: one process (uvicorn), runs as an unprivileged user, writes only to /data.
 
-FROM python:3.12-slim AS build
+FROM python:3.15-slim AS build
 WORKDIR /src
 COPY pyproject.toml README.md LICENSE ./
 COPY proxykeep ./proxykeep
 RUN pip wheel --no-cache-dir --wheel-dir /wheels ".[web,mysql]"
 
-FROM python:3.12-slim
+FROM python:3.15-slim
 ARG VERSION=dev
 ARG REVISION=unknown
 LABEL org.opencontainers.image.title="ProxyKeep" \
