@@ -164,6 +164,8 @@ jobs:
           # GitHub reports the repository licence as "GPL-3.0"; the project is GPL-3.0-or-later
           labels: |
             org.opencontainers.image.licenses=GPL-3.0-or-later
+          annotations: |
+            org.opencontainers.image.licenses=GPL-3.0-or-later
           tags: |
             type=edge,branch=main
             type=semver,pattern={{version}}
