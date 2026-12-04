@@ -112,7 +112,8 @@ its key into `secrets/tls_cert` and `secrets/tls_key` (`chown 10001 secrets/tls_
 chmod 600 secrets/tls_key`), uncomment the TLS lines in `compose.yaml` and restart; then
 open `https://<docker-host>:8080/`. A certificate from your own CA or your wildcard
 certificate both work. ProxyKeep reads the files at start, so restart it after renewing
-them.
+them; it warns 21 days before the certificate expires. After switching to HTTPS, sign out
+once: that ends the sessions whose cookie was set without the `Secure` flag.
 
 With a MySQL container in the same stack, also fetch `compose.mysql.yaml`, add
 `secrets/db_password` and `secrets/db_root_password`, and start with
@@ -129,7 +130,11 @@ With a MySQL container in the same stack, also fetch `compose.mysql.yaml`, add
   and put ProxyKeep and NPM into one Docker network so `NPM_URL` can be
   `http://<npm container name>:81` and the traffic never leaves the host. ProxyKeep warns
   on the overview, the connection page and in its log about every connection that carries
-  passwords or keys unprotected (a host name without a dot or loopback counts as local).
+  passwords or keys unprotected. Loopback counts as local; a host name without a dot is
+  taken for a container in the same Docker network, which the connection page states as an
+  assumption (a LAN device reached by a short name would cross the network). A MySQL
+  server on another host needs TLS too (`?ssl_ca=…` in `DATABASE_URL`): its connection
+  carries the database password and the stored password hash.
 - **Do not expose ProxyKeep to the internet.** It can change your proxy, your DNS and
   your certificates.
 - **Give ProxyKeep its own NPM user**, not an administrator: permissions "Proxy Hosts" and

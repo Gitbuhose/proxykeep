@@ -467,5 +467,13 @@
   "finding.transport_npm_plain": "NPM is reached over plain HTTP ({host}): its password and uploaded keys cross the network unencrypted – use a Docker network or https://",
   "finding.transport_npm_noverify": "NPM_TLS_VERIFY=false: the HTTPS connection to {host} is not checked",
   "finding.transport_adguard_plain": "AdGuard is reached over plain HTTP ({host}): its password crosses the network unencrypted – use a Docker network or https://",
-  "finding.transport_adguard_noverify": "ADGUARD_TLS_VERIFY=false: the HTTPS connection to {host} is not checked"
+  "finding.transport_adguard_noverify": "ADGUARD_TLS_VERIFY=false: the HTTPS connection to {host} is not checked",
+  "connection.tls_cert": "Certificate: {subject}, valid until {date}.",
+  "finding.transport_npm_container": "NPM is reached over plain HTTP at „{host}“, assumed to be a container in the same Docker network – if it is another machine, its password and uploaded keys cross the network unencrypted",
+  "finding.transport_adguard_container": "AdGuard is reached over plain HTTP at „{host}“, assumed to be a container in the same Docker network – if it is another machine, its password crosses the network unencrypted",
+  "finding.transport_db_plain": "MySQL at {host} is reached without TLS: the database password and the stored password hash cross the network unencrypted – add ssl_ca=… to DATABASE_URL",
+  "finding.transport_cookie_insecure": "COOKIE_SECURE=false although ProxyKeep serves HTTPS: the session cookie may also travel over plain HTTP",
+  "finding.tls_cert_expired": "ProxyKeep's own certificate (TLS_CERT_FILE) expired on {date}",
+  "finding.tls_cert_not_yet_valid": "ProxyKeep's own certificate (TLS_CERT_FILE) is valid only from {date}",
+  "finding.tls_cert_expires_soon": "ProxyKeep's own certificate (TLS_CERT_FILE) expires in {days} days ({date}) – renew it and restart ProxyKeep"
 }

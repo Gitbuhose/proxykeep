@@ -54,11 +54,14 @@ def cmd_serve(settings: config.Settings, _args) -> int:
         ssl = {"ssl_certfile": settings.tls_cert_file, "ssl_keyfile": settings.tls_key_file}
         log.info("serving HTTPS with the certificate for %s, valid until %s (restart after renewing it)",
                  info.subject, info.not_after.strftime("%Y-%m-%d"))
-        if info.expired:
-            log.warning("the certificate in TLS_CERT_FILE has expired: browsers will refuse it")
+        cert_hint = transport.certificate_hint(info)
+        if cert_hint is not None:
+            log.warning("%s", transport.LOG_TEXT[cert_hint.key] % cert_hint.params)
+        if transport.key_file_too_open(settings.tls_key_file):
+            log.warning("TLS_KEY_FILE is readable for every user of the host: chown 10001 and chmod 600")
     app = create_app(settings)
     for hint in transport.hints(settings):
-        log.warning("%s", transport.LOG_TEXT[hint.key] % hint.params)
+        (log.info if hint.level == "info" else log.warning)("%s", transport.LOG_TEXT[hint.key] % hint.params)
     uvicorn.run(app, host=settings.listen_host, port=settings.listen_port, log_config=None, access_log=True,
                 proxy_headers=False, server_header=False, **ssl)
     return 0

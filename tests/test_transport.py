@@ -7,10 +7,11 @@ import ssl
 import subprocess
 import sys
 import time
+import urllib.request
 from datetime import UTC, datetime, timedelta
 
 import pytest
-from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives import serialization
 
 from proxykeep import config, transport
 
@@ -67,6 +68,16 @@ def test_check_tls_files_refusals(tmp_path):
         transport.check_tls_files(cert_file, str(garbage))
 
 
+def test_check_tls_files_refuses_a_damaged_chain(tmp_path):
+    """cryptography reads the first block and stops; ssl (what uvicorn uses) refuses the file."""
+    cert, cert_file, key_file = _pair(tmp_path, chain=False)
+    chain = certgen.chain_pem()
+    with open(cert_file, "a") as fh:
+        fh.write(chain[: len(chain) // 2])
+    with pytest.raises(config.ConfigError, match="cannot be loaded for TLS"):
+        transport.check_tls_files(cert_file, key_file)
+
+
 def test_check_tls_files_reports_expiry(tmp_path):
     _, cert_file, key_file = _pair(tmp_path, days_left=10)
     assert transport.check_tls_files(cert_file, key_file, now=datetime.now(UTC) + timedelta(days=11)).expired
@@ -77,7 +88,7 @@ def test_check_tls_files_reports_expiry(tmp_path):
 @pytest.mark.parametrize(("host", "local"), [
     ("localhost", True), ("127.0.0.1", True), ("::1", True), ("[::1]", True), ("npm", True), ("adguard-home", True),
     ("app.localhost", True), ("npm.example.org", False), ("192.0.2.10", False), ("2001:db8::1", False),
-    ("", False), (None, False),
+    ("", False), (None, False), ("3232235777", False), ("NPM.Example.ORG", False),
 ])
 def test_is_local(host, local):
     assert transport.is_local(host) is local
@@ -87,12 +98,20 @@ def _keys(**env):
     return [h.key for h in transport.hints(config.load(env))]
 
 
+def test_locality():
+    assert transport.locality("npm") == "container" and transport.locality("::1") == "loopback"
+    assert transport.locality("nas.lan") == "network"
+
+
 def test_hints():
     assert _keys() == ["transport_self_plain"]
     assert _keys(COOKIE_SECURE="true") == []                 # a TLS proxy in front is declared
-    assert _keys(TLS_CERT_FILE="/a", TLS_KEY_FILE="/b") == []
     tls = {"TLS_CERT_FILE": "/a", "TLS_KEY_FILE": "/b"}
-    assert _keys(**tls, NPM_URL="http://npm:81", ADGUARD_URL="http://127.0.0.1:3000") == []
+    assert _keys(**tls) == []
+    assert _keys(**tls, COOKIE_SECURE="false") == ["transport_cookie_insecure"]
+    assert _keys(**tls, NPM_URL="http://127.0.0.1:81", ADGUARD_URL="http://[::1]:3000") == []
+    assert _keys(**tls, NPM_URL="http://npm:81", ADGUARD_URL="http://adguard:3000") == [
+        "transport_npm_container", "transport_adguard_container"]
     assert _keys(**tls, NPM_URL="http://npm.example.org:81", ADGUARD_URL="http://192.0.2.53:3000") == [
         "transport_npm_plain", "transport_adguard_plain"]
     assert _keys(**tls, NPM_URL="https://npm.example.org", NPM_TLS_VERIFY="false",
@@ -101,7 +120,42 @@ def test_hints():
     assert _keys(**tls, NPM_URL="https://npm.example.org", ADGUARD_URL="http://dns.example.org",
                  DNS_PROVIDER="none") == []
     h = transport.hints(config.load({**tls, "NPM_URL": "http://npm.example.org:81"}))
-    assert h[0].params == {"host": "npm.example.org"}
+    assert h[0] == transport.Hint("warn", "transport_npm_plain", {"host": "npm.example.org"})
+    assert [h.level for h in transport.hints(config.load({**tls, "NPM_URL": "http://npm:81"}))] == ["info"]
+
+
+def test_hint_for_mysql_over_the_network():
+    tls = {"TLS_CERT_FILE": "/a", "TLS_KEY_FILE": "/b"}
+    assert _keys(**tls, DATABASE_URL="mysql+pymysql://pk@db.example.org:3306/pk") == ["transport_db_plain"]
+    assert _keys(**tls, DATABASE_URL="mysql+pymysql://pk@db.example.org:3306/pk?ssl_ca=/run/ca.pem") == []
+    assert _keys(**tls, DATABASE_URL="mysql+pymysql://pk@db:3306/pk") == []
+    assert _keys(**tls, DATABASE_URL="sqlite:////data/x.sqlite") == []
+
+
+def _info(not_before_days, not_after_days):
+    now = datetime.now(UTC)
+    return transport.TlsInfo("CN=x", now + timedelta(days=not_before_days), now + timedelta(days=not_after_days),
+                             not_after_days <= 0)
+
+
+def test_certificate_hint():
+    assert transport.certificate_hint(None) is None
+    assert transport.certificate_hint(_info(-10, 90)) is None
+    assert transport.certificate_hint(_info(-10, transport.SOON_DAYS + 1)) is None
+    h = transport.certificate_hint(_info(-10, 5.5))
+    assert (h.level, h.key, h.params["days"]) == ("warn", "tls_cert_expires_soon", 5)
+    assert transport.certificate_hint(_info(-100, -1)).key == "tls_cert_expired"
+    assert transport.certificate_hint(_info(-100, -1)).level == "danger"
+    assert transport.certificate_hint(_info(2, 90)).key == "tls_cert_not_yet_valid"
+
+
+def test_key_file_too_open(tmp_path):
+    _, _, key_file = _pair(tmp_path)
+    os.chmod(key_file, 0o600)
+    assert not transport.key_file_too_open(key_file)
+    os.chmod(key_file, 0o644)
+    assert transport.key_file_too_open(key_file)
+    assert not transport.key_file_too_open(str(tmp_path / "missing"))
 
 
 def test_every_hint_has_texts():
@@ -128,12 +182,33 @@ def test_overview_and_connection_show_plain_connections(settings_factory):
 
 
 def test_connection_page_with_tls_and_local_npm(settings_factory):
-    c = make_client(settings_factory(TLS_CERT_FILE="/a", TLS_KEY_FILE="/b", NPM_URL="http://npm:81",
+    c = make_client(settings_factory(TLS_CERT_FILE="/a", TLS_KEY_FILE="/b", NPM_URL="http://127.0.0.1:81",
                                      DNS_PROVIDER="none"))
     setup_account(c)
     page = c.get("/connection").text
     assert "ProxyKeep serves HTTPS itself" in page and "No connection carries passwords" in page
     assert "plain HTTP" not in c.get("/").text
+
+
+def test_container_name_is_an_assumption_on_the_connection_page_only(settings_factory):
+    c = make_client(settings_factory(TLS_CERT_FILE="/a", TLS_KEY_FILE="/b", NPM_URL="http://nas:81",
+                                     DNS_PROVIDER="none"))
+    setup_account(c)
+    page = c.get("/connection").text
+    assert "assumed to be a container in the same Docker network" in page
+    assert "No connection carries passwords" not in page
+    assert "assumed to be a container" not in c.get("/").text
+
+
+def test_own_certificate_on_the_pages(settings_factory, tmp_path):
+    _, cert_file, key_file = _pair(tmp_path, days_left=5)
+    c = make_client(settings_factory(TLS_CERT_FILE=cert_file, TLS_KEY_FILE=key_file, DNS_PROVIDER="none"))
+    setup_account(c)
+    assert "own certificate (TLS_CERT_FILE) expires in 4 days" in c.get("/").text \
+        or "own certificate (TLS_CERT_FILE) expires in 5 days" in c.get("/").text
+    page = c.get("/connection").text
+    assert "Certificate: CN=proxykeep.example.org, valid until" in page
+    assert "expires in" in page
 
 
 # --- the real server --------------------------------------------------------------------------------
@@ -157,7 +232,8 @@ def _healthcheck(env) -> int:
 
 
 def test_serve_https_and_healthcheck(tmp_path):
-    cert, cert_file, key_file = _pair(tmp_path)
+    cert, cert_file, key_file = _pair(tmp_path, days_left=10)
+    os.chmod(key_file, 0o644)
     port = str(_free_port())
     env = _env(tmp_path, LISTEN_PORT=port, TLS_CERT_FILE=cert_file, TLS_KEY_FILE=key_file)
     server = subprocess.Popen([sys.executable, "-m", "proxykeep", "serve"], env=env,
@@ -174,11 +250,19 @@ def test_serve_https_and_healthcheck(tmp_path):
         served = ssl.get_server_certificate(("127.0.0.1", int(port)))
         der = ssl.PEM_cert_to_DER_cert(served)
         assert der == cert.public_bytes(serialization.Encoding.DER)
-        assert cert.fingerprint(hashes.SHA256())
+        context = ssl.create_default_context()
+        context.check_hostname, context.verify_mode = False, ssl.CERT_NONE
+        with urllib.request.build_opener(urllib.request.ProxyHandler({}),
+                                         urllib.request.HTTPSHandler(context=context)).open(
+                f"https://127.0.0.1:{port}/setup", timeout=5) as resp:
+            cookies = resp.headers.get_all("Set-Cookie")
+        assert cookies and all("; Secure" in c or "; secure" in c for c in cookies), cookies
     finally:
         server.terminate()
         out, _ = server.communicate(timeout=10)
     assert "serving HTTPS with the certificate for CN=proxykeep.example.org" in out
+    assert "the certificate in TLS_CERT_FILE expires in 9 days" in out
+    assert "TLS_KEY_FILE is readable for every user of the host" in out
     assert "ProxyKeep is served over plain HTTP" not in out
     assert "BEGIN" not in out                                # no key or certificate in the log
 
