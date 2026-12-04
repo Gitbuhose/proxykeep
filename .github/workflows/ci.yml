@@ -24,10 +24,17 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: "3.15"          # same as the image and the lock files
-      - run: pip install --require-hashes -r requirements-dev.txt
+      - run: pip install --require-hashes --only-binary=:all: -r requirements-dev.txt
       - run: ruff check .
       - name: Lock files match pyproject.toml
         run: python tools/lock.py check
+      - name: Every hash belongs to a file of its release on PyPI
+        run: python tools/lock.py verify-hashes
+      - name: TEMPORARY - digests of the helper images of the image job
+        run: |
+          for i in tonistiigi/binfmt:latest moby/buildkit:buildx-stable-1 docker/buildkit-syft-scanner:stable-1; do
+            echo "== $i"; docker buildx imagetools inspect "$i" | head -3
+          done
 
   test-sqlite:
     runs-on: ubuntu-latest
@@ -44,7 +51,7 @@ jobs:
       - name: Install (3.15 from the lock files, as in the image)
         if: matrix.python == '3.15'
         run: |
-          pip install --require-hashes -r requirements-dev.txt -r requirements-build.txt
+          pip install --require-hashes --only-binary=:all: -r requirements-dev.txt -r requirements-build.txt
           pip install --no-deps --no-build-isolation -e .
       - name: Install (older Python, version ranges from pyproject.toml)
         if: matrix.python != '3.15'
@@ -77,7 +84,7 @@ jobs:
           python-version: "3.15"          # same as the image
       - name: Install from the lock files, as in the image
         run: |
-          pip install --require-hashes -r requirements-dev.txt -r requirements-build.txt
+          pip install --require-hashes --only-binary=:all: -r requirements-dev.txt -r requirements-build.txt
           pip install --no-deps --no-build-isolation -e .
       - name: Tests against SQLite and MySQL (no MySQL test may be skipped)
         shell: bash          # GitHub then runs it with -eo pipefail, so a failing pytest fails the step
@@ -118,7 +125,7 @@ jobs:
           python-version: "3.15"          # same as the image
       - name: Install from the lock files, as in the image
         run: |
-          pip install --require-hashes -r requirements-dev.txt -r requirements-build.txt
+          pip install --require-hashes --only-binary=:all: -r requirements-dev.txt -r requirements-build.txt
           pip install --no-deps --no-build-isolation -e .
       - name: Prepare NPM (user, certificates, proxy hosts)
         run: python tests_live/setup_npm.py
@@ -174,7 +181,7 @@ jobs:
           docker run -d --name pk2 --read-only --tmpfs /tmp -e LISTEN_PORT=9000 proxykeep:ci
           healthy pk2
           docker rm -f pk2
-      - name: The image holds exactly the pinned versions
+      - name: The image holds the pinned versions and nothing else (besides pip)
         run: >-
           docker run --rm --read-only
           -v "$PWD/tools/lock.py:/tmp/lock.py:ro" -v "$PWD/requirements.txt:/tmp/requirements.txt:ro"

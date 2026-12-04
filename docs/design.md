@@ -575,18 +575,25 @@ NPM refuses the other because a redirection host the user cannot see uses it.
 - **Password hashes:** scrypt (standard library) instead of bcrypt.
 - **Lint:** ruff (in the `dev` extra and in CI).
 - **Supply chain** (pinned 2026-12-04, before v0.1): actions by commit SHA with the
-  version as a comment, the base image by digest, every Python package of the image by
-  version and hash. The lock files `requirements.txt` (image), `requirements-build.txt`
-  (setuptools for the own wheel) and `requirements-dev.txt` (CI on the image's Python)
-  come from `uv pip compile --universal --generate-hashes` for Python 3.15 through
-  `tools/lock.py`; CI checks that they match `pyproject.toml`, and that the image holds
-  exactly the pinned versions. The image accepts only wheels (`--only-binary=:all:`,
-  measured: all packages have wheels for 3.15 on amd64 and arm64), so no unpinned build
-  dependency is ever fetched. Tests on Python 3.12–3.14 keep the version ranges of
-  `pyproject.toml`, so a new release that breaks ProxyKeep still shows up there.
-  Dependabot updates SHAs, digest and pins with a 7-day cooldown. `tools/lock.py check`
-  compares versions, not hashes: uv keeps the hashes of an existing file (measured);
-  pip refuses a file that does not match its hash (measured).
+  version as a comment; the base image, the CI service images (MySQL, NPM) and the helper
+  images of the image job (binfmt, BuildKit, SBOM scanner) by digest; every Python package
+  of the image by version and hash. The lock files `requirements.txt` (image),
+  `requirements-build.txt` (setuptools for the own wheel) and `requirements-dev.txt` (CI on
+  the image's Python) come from `uv pip compile --universal --generate-hashes` for Python
+  3.15 through `tools/lock.py`. CI checks that they match `pyproject.toml` (`check`), that
+  every hash is the SHA-256 of a file PyPI lists for exactly that release (`verify-hashes`;
+  `check` cannot see changed hashes, because uv keeps the hashes of an existing file,
+  measured), and that the image holds the pinned versions and nothing else besides pip
+  (`verify-installed`, markers evaluated). Image and CI accept only wheels
+  (`--only-binary=:all:`, measured: all packages have wheels for 3.15 on amd64 and arm64),
+  so no unpinned build dependency is fetched; ProxyKeep's own wheel is built without build
+  isolation from the pinned setuptools. Tests on Python 3.12–3.14 keep the version ranges
+  of `pyproject.toml`, so a new release that breaks ProxyKeep still shows up there (it did
+  on the first day: opentelemetry-api 1.46.0 broke fastapi 0.165.1).
+  Dependabot updates action SHAs and the base image digest; for the lock files it is not
+  measured yet whether it can redo `uv pip compile` (all pip updates come as one grouped
+  pull request; if it fails, `python tools/lock.py update` by hand). The CI service and
+  helper images are refreshed by hand. All updates wait 7 days (`cooldown`).
 - **First start:** setup page protected by a setup code from the container log.
 - **Switch runs in the background** (decided 2026-12-03, instead of the request as in
   HomeKeep): the run page refreshes itself (`<meta http-equiv="refresh">`, no script).

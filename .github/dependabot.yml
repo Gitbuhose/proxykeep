@@ -21,3 +21,8 @@ updates:
       interval: weekly
     cooldown:
       default-days: 7
+    # one pull request for all packages: the three lock files share most pins, and single
+    # pull requests would collide with each other
+    groups:
+      python-packages:
+        patterns: ["*"]

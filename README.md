@@ -191,8 +191,9 @@ docker compose run --rm proxykeep proxykeep hash-password   # hash for ADMIN_PAS
 ## Image
 
 `ghcr.io/gitbuhose/proxykeep` for `linux/amd64` and `linux/arm64`. Tags: `edge` (main),
-and from the first release `1.2.3`, `1.2`, `1` and `latest`. Pin a version rather than
-`latest`. The image runs as user 10001, writes only to `/data`, works with a read-only
+and from the first release `1.2.3`, `1.2`, `1` and `latest` (no major tag while the
+version starts with 0; a release candidate such as `0.1.0-rc.1` gets only its own tag).
+Pin a version rather than `latest`. The image runs as user 10001, writes only to `/data`, works with a read-only
 root file system and ships a build provenance and SBOM.
 
 ## Development
