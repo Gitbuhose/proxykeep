@@ -218,3 +218,12 @@ def test_lock_python_matches_the_image():
     assert froms and set(froms) == {lock.PYTHON}
     for name in LOCKS:
         assert f"--python-version {lock.PYTHON}" in (ROOT / name).read_text().splitlines()[1], name
+
+
+def test_one_line_run_steps_are_valid_yaml():
+    """': ' inside a plain one-line `run:` value starts a mapping and breaks the whole workflow
+    (it did once: `--only-binary=:all: -r ...`, the run had no jobs)."""
+    for line in WORKFLOW.read_text().splitlines():
+        m = re.match(r"\s*(?:- )?run: (.*)$", line)
+        if m and not m.group(1).startswith(("|", ">", "'", '"')):
+            assert ": " not in m.group(1) and not m.group(1).endswith(":"), line
