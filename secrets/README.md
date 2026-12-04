@@ -9,6 +9,7 @@ content. Git ignores everything here except this README.
 | `adguard_password` | always (`compose.yaml`); leave it empty with `DNS_PROVIDER=none` | `ADGUARD_PASSWORD_FILE` |
 | `db_password` | `compose.mysql.yaml`, or your own MySQL | `DATABASE_PASSWORD_FILE` |
 | `db_root_password` | `compose.mysql.yaml` only | (MySQL container) |
+| `tls_cert`, `tls_key` | HTTPS for ProxyKeep (lines in `compose.yaml`) | `TLS_CERT_FILE`, `TLS_KEY_FILE` |
 
 ```sh
 chmod 700 secrets
@@ -24,3 +25,7 @@ folder so nobody else on the host gets in. (Alternatively `chown 10001 npm_passw
 mode 600 for files only ProxyKeep reads.)
 
 A trailing line break is ignored. An empty file counts as "not set".
+
+The TLS key is a private key: give it to the container user only,
+`chown 10001 secrets/tls_key && chmod 600 secrets/tls_key` (the certificate may stay 644).
+It must not carry a password.

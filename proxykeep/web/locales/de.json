@@ -457,5 +457,15 @@
   "action.status.error": "fehlgeschlagen",
   "problem.key_large": "Der Schlüssel ist zu groß (RSA bis {max} Bit).",
   "hint.extra_dropped": "Ein Zertifikat in der Kette trug den Namen einer CA, aber nicht deren Schlüssel, oder war abgelaufen; es wurde weggelassen.",
-  "problem.name_pem": "Die Bezeichnung enthält PEM-Text („-----BEGIN“ oder „PRIVATE KEY“). Ein Schlüssel gehört nur ins Schlüsselfeld."
+  "problem.name_pem": "Die Bezeichnung enthält PEM-Text („-----BEGIN“ oder „PRIVATE KEY“). Ein Schlüssel gehört nur ins Schlüsselfeld.",
+  "connection.transport": "Schutz der Verbindungen",
+  "connection.tls_on": "ProxyKeep spricht selbst HTTPS (TLS_CERT_FILE).",
+  "connection.tls_proxy": "COOKIE_SECURE=true: Ein TLS-Proxy vor ProxyKeep wird angenommen.",
+  "connection.tls_off": "ProxyKeep läuft über unverschlüsseltes HTTP.",
+  "connection.transport_ok": "Keine Verbindung trägt Passwörter oder Schlüssel ungeschützt durchs Netz.",
+  "finding.transport_self_plain": "ProxyKeep läuft über unverschlüsseltes HTTP: Passwort, Sitzung und hochgeladene Schlüssel gehen im Klartext durchs Netz – TLS_CERT_FILE und TLS_KEY_FILE setzen",
+  "finding.transport_npm_plain": "NPM wird über unverschlüsseltes HTTP erreicht ({host}): sein Passwort und hochgeladene Schlüssel gehen im Klartext durchs Netz – Docker-Netz oder https:// nutzen",
+  "finding.transport_npm_noverify": "NPM_TLS_VERIFY=false: Die HTTPS-Verbindung zu {host} wird nicht geprüft",
+  "finding.transport_adguard_plain": "AdGuard wird über unverschlüsseltes HTTP erreicht ({host}): sein Passwort geht im Klartext durchs Netz – Docker-Netz oder https:// nutzen",
+  "finding.transport_adguard_noverify": "ADGUARD_TLS_VERIFY=false: Die HTTPS-Verbindung zu {host} wird nicht geprüft"
 }

@@ -134,7 +134,13 @@ class Settings:
 
     listen_host: str = "0.0.0.0"   # noqa: S104 - the container is reached on its own port
     listen_port: int = 8080
+    tls_cert_file: str | None = None   # serve HTTPS: certificate (chain) and its key, as files
+    tls_key_file: str | None = None
     tz: str = "UTC"
+
+    @property
+    def tls_enabled(self) -> bool:
+        return bool(self.tls_cert_file and self.tls_key_file)
 
     @property
     def npm_configured(self) -> bool:
@@ -183,6 +189,11 @@ def load(env: Mapping[str, str] | None = None) -> Settings:
     except Exception:
         raise ConfigError(f"TZ: unknown time zone {tz!r}") from None
 
+    tls_cert = (env.get("TLS_CERT_FILE") or "").strip() or None
+    tls_key = (env.get("TLS_KEY_FILE") or "").strip() or None
+    if bool(tls_cert) != bool(tls_key):
+        raise ConfigError("set both TLS_CERT_FILE and TLS_KEY_FILE, or neither")
+
     app_secret = _secret(env, "APP_SECRET")
     if app_secret is not None and len(app_secret) < 32:
         raise ConfigError("APP_SECRET must be at least 32 characters long")
@@ -213,5 +224,7 @@ def load(env: Mapping[str, str] | None = None) -> Settings:
         session_max_days=_int(env, "SESSION_MAX_DAYS", 7, 1, 90),
         listen_host=(env.get("LISTEN_HOST") or "0.0.0.0").strip(),  # noqa: S104
         listen_port=_int(env, "LISTEN_PORT", 8080, 1, 65535),
+        tls_cert_file=tls_cert,
+        tls_key_file=tls_key,
         tz=tz,
     )

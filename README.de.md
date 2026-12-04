@@ -26,6 +26,11 @@ Die ausführliche Anleitung steht in der [englischen README](README.md). Das Wic
 - ProxyKeep **direkt über seinen Port** aufrufen, nicht über den NPM – sonst sperrt ein
   falsch verteiltes Zertifikat das Werkzeug selbst aus.
 - **Nicht ins Internet stellen.**
+- **Ohne HTTPS geht alles im Klartext durchs Netz:** Passwort, Sitzung und hochgeladene
+  Schlüssel. ProxyKeep ein eigenes Zertifikat geben (`TLS_CERT_FILE`, `TLS_KEY_FILE`,
+  Zeilen in `compose.yaml`) und ProxyKeep und NPM in ein Docker-Netz legen
+  (`NPM_URL=http://<NPM-Containername>:81`). ProxyKeep warnt auf der Übersicht, der
+  Verbindungsseite und im Log vor jeder ungeschützten Verbindung.
 - Für ProxyKeep einen **eigenen NPM-Benutzer** ohne Administratorrechte anlegen: „Proxy
   Hosts“ und „Certificates“ verwalten, Sichtbarkeit „Alle Elemente“.
 - Passwörter gehören in Dateien unter `secrets/` (siehe `secrets/README.md`), alle

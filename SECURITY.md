@@ -27,3 +27,7 @@ Until version 1.0, only the newest release and `main` receive fixes.
 - Failed sign-ins are slowed down per address and per user name; signing out ends all
   sessions of the account.
 - The container runs as an unprivileged user and writes only to `/data`.
+- Connections that carry passwords or keys in clear text are shown as a warning (overview,
+  connection page, start-up log): ProxyKeep itself without `TLS_CERT_FILE`, and NPM or
+  AdGuard over `http://` to a host that is not loopback or a Docker container name, or over
+  `https://` without certificate check.

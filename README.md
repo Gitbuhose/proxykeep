@@ -107,6 +107,13 @@ docker compose logs proxykeep     # shows the setup code for the first start
 Then open `http://<docker-host>:8080/setup`, enter the setup code and choose your user
 name and password.
 
+**HTTPS (recommended):** put a certificate for ProxyKeep's host name (with its chain) and
+its key into `secrets/tls_cert` and `secrets/tls_key` (`chown 10001 secrets/tls_key &&
+chmod 600 secrets/tls_key`), uncomment the TLS lines in `compose.yaml` and restart; then
+open `https://<docker-host>:8080/`. A certificate from your own CA or your wildcard
+certificate both work. ProxyKeep reads the files at start, so restart it after renewing
+them.
+
 With a MySQL container in the same stack, also fetch `compose.mysql.yaml`, add
 `secrets/db_password` and `secrets/db_root_password`, and start with
 `docker compose -f compose.yaml -f compose.mysql.yaml up -d`.
@@ -115,6 +122,14 @@ With a MySQL container in the same stack, also fetch `compose.mysql.yaml`, add
 
 - **Reach ProxyKeep directly on its port, not through NPM.** A certificate that went
   wrong would otherwise lock you out of the very tool that fixes it.
+- **Without HTTPS everything crosses the network in clear text:** your password, the
+  session cookie and an uploaded private key from the browser to ProxyKeep, and NPM's
+  password and the same key from ProxyKeep to NPM (NPM's admin port 81 speaks plain HTTP).
+  Give ProxyKeep its own certificate (`TLS_CERT_FILE`, `TLS_KEY_FILE`, see Quick start),
+  and put ProxyKeep and NPM into one Docker network so `NPM_URL` can be
+  `http://<npm container name>:81` and the traffic never leaves the host. ProxyKeep warns
+  on the overview, the connection page and in its log about every connection that carries
+  passwords or keys unprotected (a host name without a dot or loopback counts as local).
 - **Do not expose ProxyKeep to the internet.** It can change your proxy, your DNS and
   your certificates.
 - **Give ProxyKeep its own NPM user**, not an administrator: permissions "Proxy Hosts" and
@@ -136,6 +151,10 @@ With a MySQL container in the same stack, also fetch `compose.mysql.yaml`, add
   proxy (rootless Docker, Docker Desktop, some IPv6 set-ups), ProxyKeep sees the Docker
   gateway as the client address for everyone; use host networking or a macvlan address
   if you rely on per-address limits.
+- **Your own TLS proxy in front of ProxyKeep** (not the NPM it manages) works with
+  `COOKIE_SECURE=true`, but ProxyKeep then sees the proxy as the client address for
+  everyone: the sign-in brake slows all users down together, and the log names the proxy.
+  ProxyKeep's own HTTPS avoids that.
 
 ## Configuration
 
@@ -160,6 +179,7 @@ them all with comments. Passwords can be given as files (`NPM_PASSWORD_FILE`,
 | `COOKIE_SECURE` | `auto` | `true` when a TLS proxy sits in front |
 | `TZ` | `UTC` | time zone for display; the database always stores UTC |
 | `LISTEN_PORT` | `8080` | port inside the container (the health check follows it) |
+| `TLS_CERT_FILE`, `TLS_KEY_FILE` | – | serve HTTPS: certificate (PEM, may hold the chain) and its key (PEM, no password); both or neither |
 
 ### Database
 

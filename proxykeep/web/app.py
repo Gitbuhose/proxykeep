@@ -32,7 +32,19 @@ from sqlalchemy import Engine
 from sqlalchemy.exc import IntegrityError
 from starlette.concurrency import run_in_threadpool
 
-from proxykeep import __version__, certactions, certcheck, certs, dnscheck, inventory, runs, switch, tlsprobe, upload
+from proxykeep import (
+    __version__,
+    certactions,
+    certcheck,
+    certs,
+    dnscheck,
+    inventory,
+    runs,
+    switch,
+    tlsprobe,
+    transport,
+    upload,
+)
 from proxykeep.config import USER_RE, Settings
 from proxykeep.db import migrate
 from proxykeep.db.engine import make_engine
@@ -270,7 +282,12 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
             "domains": settings.domains, "rewrite_target": settings.rewrite_target,
             "db_backend": "MySQL" if backend == "mysql" else "SQLite", "schema": have, "schema_latest": want,
             "probe": settings.probe_target, "trust_system": state.trust.system, "trust_extra": state.trust.extra,
+            "tls": settings.tls_enabled, "cookie_secure": settings.cookie_secure,
+            "transport": transport.hints(settings),
         }
+
+    def transport_findings() -> list[inventory.Finding]:
+        return [inventory.Finding("warn", h.key, h.params, "/connection#transport") for h in transport.hints(settings)]
 
     # --- routes ----------------------------------------------------------------------------
 
@@ -297,7 +314,7 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
             return redirect("/login" if has_account() else "/setup")
         inv = load()
         cmp = cached_comparison(inv)
-        found = run_findings() + action_findings() + inventory.findings(inv, cmp)
+        found = run_findings() + action_findings() + inventory.findings(inv, cmp) + transport_findings()
         return render(request, "overview.html", {"inv": inv, "cmp": cmp, "findings": found,
                                                  "dns_provider": settings.dns_provider}, sess=sess)
 
