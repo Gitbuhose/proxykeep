@@ -5,6 +5,8 @@ import re
 import tomllib
 from pathlib import Path
 
+import pytest
+
 import lock
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -35,8 +37,8 @@ def test_pins_parse_markers_and_continuations(tmp_path):
     f = tmp_path / "r.txt"
     f.write_text(
         "# header\n"
-        "Foo_Bar==1.2.3 \\\n    --hash=sha256:aa\n"
-        "cffi==2.1.1 ; platform_python_implementation != 'PyPy' \\\n    --hash=sha256:bb\n"
+        f"Foo_Bar==1.2.3 \\\n    --hash=sha256:{'a' * 64}\n"
+        f"cffi==2.1.1 ; platform_python_implementation != 'PyPy' \\\n    --hash=sha256:{'b' * 64}\n"
         "    # via cryptography\n"
     )
     assert lock.pins(f) == {"foo-bar": "1.2.3", "cffi": "2.1.1"}
@@ -162,19 +164,24 @@ def _dockerfile_runs() -> list[str]:
 
 
 def test_dockerfile_installs_nothing_unchecked():
-    """Every pip call in the image either checks hashes, or uses no index and no dependencies."""
-    calls = [c for run in _dockerfile_runs() for c in run[4:].split("&&") if c.strip().startswith("pip ")]
-    assert len(calls) >= 4
+    """Every pip call in the image (also pip3, python -m pip) either checks hashes, builds only
+    the own wheel, or uses no index."""
+    calls = [c.strip() for run in _dockerfile_runs() for c in run[4:].split("&&")]
+    calls = [c for c in calls if re.search(r"\bpip\d*(\.\d+)?\b", c)]
+    assert len(calls) >= 5
     for call in calls:
         words = call.split()
-        if words[1] in ("check",):
+        at = next(i for i, w in enumerate(words) if re.fullmatch(r"pip\d*(\.\d+)?", w))
+        assert words[:at] in ([], ["python", "-m"]) and words[at] == "pip", call   # one spelling only
+        sub = words[at + 1]
+        if sub == "check":
             continue
         if "--require-hashes" in words:
-            assert "--only-binary=:all:" in words, call
-        elif words[1] == "wheel":
+            assert sub in ("install", "download") and "--only-binary=:all:" in words, call
+        elif sub == "wheel":
             assert {"--no-deps", "--no-build-isolation"} <= set(words), call
         else:
-            assert "--no-index" in words, call
+            assert sub == "install" and "--no-index" in words, call
 
 
 def test_base_image_pinned_by_digest():
@@ -195,12 +202,23 @@ def test_actions_pinned_by_sha_with_version():
         assert re.fullmatch(r"\s+# v\d+\.\d+\.\d+", rest), (ref, rest)
 
 
+DIGEST = r"@sha256:[0-9a-f]{64}"
+
+
 def test_images_in_ci_pinned_by_digest():
-    text = WORKFLOW.read_text()
-    images = re.findall(r"^\s+image: (\S+)", text, re.M)
-    images += re.findall(r"image=(\S+)", text) + re.findall(r"generator=(\S+)", text)
-    assert len(images) >= 5     # mysql, npm, binfmt, buildkit, sbom scanner
-    assert all(re.search(r"@sha256:[0-9a-f]{64}$", i) for i in images), images
+    jobs = _workflow()["jobs"]
+    services = {name: svc["image"] for job in jobs.values() for name, svc in job.get("services", {}).items()}
+    assert set(services) == {"mysql", "npm"}
+    assert re.fullmatch(r"mysql:8\.0" + DIGEST, services["mysql"])
+    assert re.fullmatch(r"jc21/nginx-proxy-manager:2\.17\.1" + DIGEST, services["npm"])
+    steps = {s["uses"].split("@")[0]: s.get("with", {}) for s in jobs["image"]["steps"]
+             if s.get("uses", "").startswith("docker/setup-")}
+    assert re.fullmatch(r"docker\.io/tonistiigi/binfmt:latest" + DIGEST, steps["docker/setup-qemu-action"]["image"])
+    assert re.fullmatch(r"image=moby/buildkit:buildx-stable-1" + DIGEST,
+                        steps["docker/setup-buildx-action"]["driver-opts"])
+    pushes = [s["with"] for s in jobs["image"]["steps"] if s.get("id") == "push"]
+    assert len(pushes) == 1
+    assert re.fullmatch(r"generator=docker\.io/docker/buildkit-syft-scanner:stable-1" + DIGEST, pushes[0]["sbom"])
 
 
 def test_ci_installs_from_the_locks():
@@ -220,10 +238,68 @@ def test_lock_python_matches_the_image():
         assert f"--python-version {lock.PYTHON}" in (ROOT / name).read_text().splitlines()[1], name
 
 
-def test_one_line_run_steps_are_valid_yaml():
-    """': ' inside a plain one-line `run:` value starts a mapping and breaks the whole workflow
-    (it did once: `--only-binary=:all: -r ...`, the run had no jobs)."""
-    for line in WORKFLOW.read_text().splitlines():
-        m = re.match(r"\s*(?:- )?run: (.*)$", line)
-        if m and not m.group(1).startswith(("|", ">", "'", '"')):
-            assert ": " not in m.group(1) and not m.group(1).endswith(":"), line
+def _workflow() -> dict:
+    import yaml
+    return yaml.safe_load(WORKFLOW.read_text())
+
+
+def test_workflow_is_valid_yaml():
+    """': ' in a plain value starts a mapping and breaks the whole workflow (it did once:
+    `run: pip install ... --only-binary=:all: -r ...`, the run had no jobs)."""
+    jobs = _workflow()["jobs"]
+    assert set(jobs) == {"lint", "test-sqlite", "test-mysql", "npm-live", "image"}
+
+
+ALLOWED_PIP = [
+    r"pip install --require-hashes --only-binary=:all: -r requirements-dev\.txt( -r requirements-build\.txt)?",
+    r"pip install --no-deps --no-build-isolation -e \.",
+]
+RANGES = 'pip install -e ".[web,mysql,dev]"'
+
+
+def test_every_pip_install_in_ci_is_allowed():
+    seen_ranges = 0
+    for job in _workflow()["jobs"].values():
+        for step in job.get("steps", []):
+            for line in str(step.get("run", "")).splitlines():
+                line = line.strip()
+                if not re.search(r"\bpip\d*\b", line):
+                    continue
+                if line == RANGES:      # 3.12-3.14: the version ranges, on purpose
+                    assert step.get("if") == "matrix.python != '3.15'", step
+                    seen_ranges += 1
+                    continue
+                assert any(re.fullmatch(a, line) for a in ALLOWED_PIP), line
+    assert seen_ranges == 1
+
+
+def test_entries_refuse_other_forms(tmp_path):
+    f = tmp_path / "r.txt"
+    for bad in (f"six==1.17.0 --hash=sha256:{'a' * 64}\n", "six==1.17.0  # pinned by hand\n",
+                "six>=1.17\n", "-r other.txt\n"):
+        f.write_text("# header\n" + bad)
+        with pytest.raises(lock.LockError, match=r"^r\.txt:2: "):
+            lock.entries(f)
+    f.write_text(f"\n# c\nsix==1.17.0 \\\n    --hash=sha256:{'a' * 64}\n    # via x\n")
+    assert lock.entries(f) == [("six", "1.17.0", None, ["a" * 64])]
+
+
+def test_pypi_errors_are_one_line(monkeypatch):
+    from urllib.error import HTTPError, URLError
+
+    def missing(url, timeout):
+        raise HTTPError(url, 404, "not found", {}, None)
+
+    monkeypatch.setattr(lock, "urlopen", missing)
+    with pytest.raises(lock.LockError, match=r"^six==0\.0\.0: not found on PyPI$"):
+        lock._pypi_hashes("six", "0.0.0", pause=0)
+    calls = []
+
+    def down(url, timeout):
+        calls.append(url)
+        raise URLError("down")
+
+    monkeypatch.setattr(lock, "urlopen", down)
+    with pytest.raises(lock.LockError, match=r"^six==1\.17\.0: PyPI not reachable \(URLError, 3 attempts\)$"):
+        lock._pypi_hashes("six", "1.17.0", attempts=3, pause=0)
+    assert len(calls) == 3

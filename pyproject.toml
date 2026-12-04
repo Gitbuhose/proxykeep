@@ -23,7 +23,7 @@ web = [
     "opentelemetry-api!=1.46.0",
 ]
 mysql = ["pymysql>=1.1"]   # pure Python, nothing to compile in the slim image
-dev = ["pytest>=8", "ruff>=0.6", "uv>=0.5"]   # uv: tools/lock.py
+dev = ["pytest>=8", "ruff>=0.6", "uv>=0.5", "pyyaml>=6"]   # uv: tools/lock.py; pyyaml: workflow tests
 
 [project.scripts]
 proxykeep = "proxykeep.cli:main"

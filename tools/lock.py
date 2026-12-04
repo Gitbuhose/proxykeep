@@ -37,8 +37,10 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from importlib import metadata
 from pathlib import Path
+from urllib.error import HTTPError, URLError
 from urllib.request import urlopen
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -112,10 +114,18 @@ def _canon(name: str) -> str:
     return re.sub(r"[-_.]+", "-", name).lower()
 
 
+class LockError(Exception):
+    pass
+
+
 def entries(path: Path) -> list[tuple[str, str, str | None, list[str]]]:
-    """(name, version, marker or None, hashes) for every pin, in file order."""
+    """(name, version, marker or None, hashes) for every pin, in file order. Any other line
+    than a comment, a blank line, a pin or a hash below a pin is refused, so a pin written in
+    another form cannot slip past the checks."""
     found: list[tuple[str, str, str | None, list[str]]] = []
-    for line in path.read_text().splitlines():
+    for number, line in enumerate(path.read_text().splitlines(), 1):
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
         m = _PIN.match(line)
         if m:
             found.append((_canon(m.group(1)), m.group(2), m.group(3) or None, []))
@@ -123,6 +133,8 @@ def entries(path: Path) -> list[tuple[str, str, str | None, list[str]]]:
         h = _HASH.match(line)
         if h and found:
             found[-1][3].append(h.group(1))
+            continue
+        raise LockError(f"{path.name}:{number}: not a pin, hash or comment: {line.strip()[:80]}")
     return found
 
 
@@ -179,7 +191,11 @@ def installed_distributions() -> dict[str, str]:
 
 
 def verify_installed(path: Path) -> int:
-    wanted = entries(path)
+    try:
+        wanted = entries(path)
+    except LockError as exc:
+        print(exc)
+        return 1
     if not wanted:
         print(f"no pins found in {path}")
         return 1
@@ -191,11 +207,22 @@ def verify_installed(path: Path) -> int:
     return 0
 
 
-def _pypi_hashes(name: str, version: str) -> set[str]:
+def _pypi_hashes(name: str, version: str, attempts: int = 3, pause: float = 5.0) -> set[str]:
     url = f"https://pypi.org/pypi/{name}/{version}/json"
-    with urlopen(url, timeout=30) as response:   # noqa: S310 - fixed https URL
-        data = json.load(response)
-    return {f["digests"]["sha256"] for f in data.get("urls", [])}
+    for attempt in range(1, attempts + 1):
+        try:
+            with urlopen(url, timeout=30) as response:   # noqa: S310 - fixed https URL
+                data = json.load(response)
+            return {f["digests"]["sha256"] for f in data.get("urls", [])}
+        except HTTPError as exc:
+            if exc.code == 404:
+                raise LockError(f"{name}=={version}: not found on PyPI") from None
+            error = f"HTTP {exc.code}"
+        except (URLError, TimeoutError, OSError, ValueError) as exc:
+            error = type(exc).__name__
+        if attempt < attempts:
+            time.sleep(pause)
+    raise LockError(f"{name}=={version}: PyPI not reachable ({error}, {attempts} attempts)")
 
 
 def hash_problems(files: list[Path], fetch=_pypi_hashes) -> list[str]:
@@ -216,7 +243,11 @@ def hash_problems(files: list[Path], fetch=_pypi_hashes) -> list[str]:
 
 
 def verify_hashes() -> int:
-    problems = hash_problems([ROOT / out for out, _ in LOCKS])
+    try:
+        problems = hash_problems([ROOT / out for out, _ in LOCKS])
+    except LockError as exc:
+        print(exc)
+        return 1
     if problems:
         print("\n".join(problems))
         return 1
