@@ -28,11 +28,6 @@ jobs:
       - run: ruff check .
       - name: Lock files match pyproject.toml
         run: python tools/lock.py check
-      - name: TEMPORARY - digest of the base image (measured once for the Dockerfile pin)
-        run: |
-          for i in python:3.15-slim mysql:8.0 jc21/nginx-proxy-manager:2.17.1; do
-            echo "== $i"; docker buildx imagetools inspect "$i" | head -3
-          done
 
   test-sqlite:
     runs-on: ubuntu-latest
@@ -60,7 +55,8 @@ jobs:
     runs-on: ubuntu-latest
     services:
       mysql:
-        image: mysql:8.0
+        # pinned by digest (measured 2026-12-04); not updated by Dependabot, refresh by hand
+        image: mysql:8.0@sha256:7dcddc01f13bab2f15cde676d44d01f61fc9f99fe7785e86196dfc07d358ae2b
         env:
           MYSQL_ROOT_PASSWORD: ci-root-password
           MYSQL_DATABASE: proxykeep_test
@@ -95,7 +91,8 @@ jobs:
     runs-on: ubuntu-latest
     services:
       npm:
-        image: jc21/nginx-proxy-manager:2.17.1
+        # the NPM version the traps were measured on, pinned by digest (measured 2026-12-04)
+        image: jc21/nginx-proxy-manager:2.17.1@sha256:04a9d0835560b9719ab577275f84fe1f713298a1c1e2bdefa034b87f10e062e1
         env:
           INITIAL_ADMIN_EMAIL: proxykeep-ci@example.org      # lower case, NPM compares it that way
           INITIAL_ADMIN_PASSWORD: ci-npm-admin-password
