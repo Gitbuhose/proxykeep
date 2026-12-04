@@ -1,11 +1,18 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # ProxyKeep container: one process (uvicorn), runs as an unprivileged user, writes only to /data.
 
+# Supply chain: the base image is pinned by digest, every third-party package by version and
+# hash (requirements*.txt, made by tools/lock.py). Only wheels are accepted, nothing is built
+# from source. Dependabot keeps the digest and the pins current.
+
 FROM python:3.15-slim AS build
 WORKDIR /src
+COPY requirements.txt requirements-build.txt ./
+RUN pip download --no-cache-dir --require-hashes --only-binary=:all: --dest /wheels -r requirements.txt \
+ && pip install --no-cache-dir --require-hashes --only-binary=:all: -r requirements-build.txt
 COPY pyproject.toml README.md LICENSE ./
 COPY proxykeep ./proxykeep
-RUN pip wheel --no-cache-dir --wheel-dir /wheels ".[web,mysql]"
+RUN pip wheel --no-cache-dir --no-deps --no-build-isolation --wheel-dir /wheels .
 
 FROM python:3.15-slim
 ARG VERSION=dev
@@ -22,7 +29,9 @@ RUN groupadd --system --gid 10001 proxykeep \
  && mkdir /data && chown 10001:10001 /data && chmod 700 /data
 
 COPY --from=build /wheels /wheels
-RUN pip install --no-cache-dir --no-index --find-links=/wheels "proxykeep[web,mysql]" && rm -rf /wheels
+# /wheels holds only the pinned versions and ProxyKeep itself, so nothing else can be picked
+RUN pip install --no-cache-dir --no-index --find-links=/wheels "proxykeep[web,mysql]" \
+ && pip check && rm -rf /wheels
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \

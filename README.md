@@ -203,6 +203,11 @@ python3 -m venv .venv && .venv/bin/pip install -e '.[web,mysql,dev]'
 .venv/bin/ruff check .
 ```
 
+CI on Python 3.15 (the image's version) and the image itself install the pinned,
+hash-checked versions from `requirements*.txt`. After changing dependencies in
+`pyproject.toml`, run `python tools/lock.py update` (needs `uv`, part of the `dev`
+extra); `python tools/lock.py check` is what CI runs.
+
 The tests run against SQLite always and against MySQL when
 `PROXYKEEP_TEST_MYSQL_URL` (and `PROXYKEEP_TEST_MYSQL_PASSWORD`) point to an empty test
 database; `PROXYKEEP_TEST_MYSQL_ADMIN=1` adds a test with a user that has only `SELECT,

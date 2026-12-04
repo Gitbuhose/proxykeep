@@ -18,7 +18,7 @@ dependencies = [
 [project.optional-dependencies]
 web = ["fastapi>=0.110", "uvicorn>=0.29", "jinja2>=3.1", "python-multipart>=0.0.9"]
 mysql = ["pymysql>=1.1"]   # pure Python, nothing to compile in the slim image
-dev = ["pytest>=8", "ruff>=0.6"]
+dev = ["pytest>=8", "ruff>=0.6", "uv>=0.5"]   # uv: tools/lock.py
 
 [project.scripts]
 proxykeep = "proxykeep.cli:main"
@@ -51,7 +51,8 @@ ignore = ["S101"]   # assert is fine in tests
 [tool.ruff.lint.per-file-ignores]
 "tests/*" = ["S"]
 "tools/private.py" = ["S603", "S607"]   # runs git, by design
+"tools/lock.py" = ["S603"]              # runs uv, by design
 
 [tool.ruff.lint.isort]
 known-first-party = ["proxykeep"]
-known-local-folder = ["private", "fakes", "webhelp", "certgen", "scenario", "conftest", "switchhelp"]
+known-local-folder = ["private", "lock", "fakes", "webhelp", "certgen", "scenario", "conftest", "switchhelp"]

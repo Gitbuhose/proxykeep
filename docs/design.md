@@ -120,7 +120,8 @@ The tools above are a list of known problems only; nothing is copied from them.
 
 **Image** (decided 2026-12-03): `ghcr.io/gitbuhose/proxykeep`, built and pushed by GitHub
 Actions with the built-in token. A Docker Hub mirror can be added to the same workflow
-later. Tags: `latest`, `1`, `1.2`, `1.2.3` from git tags, `edge` from `main`; the docs
+later. Tags: `latest`, `1`, `1.2`, `1.2.3` from git tags (no major tag while the version
+starts with 0; a release candidate gets only its own tag), `edge` from `main`; the docs
 recommend a fixed version. Platforms `linux/amd64` and `linux/arm64`. Build provenance
 and SBOM from the workflow; cosign signatures as an option. The image runs as user
 10001, health check `/healthz` without sign-in that answers only "ok".
@@ -488,7 +489,8 @@ NPM refuses the other because a redirection host the user cannot see uses it.
 1. **Read only:** overview, proxy hosts, certificates, DNS comparison.
 2. **Certificate switch:** switch hosts, upload, log, undo, clean-up. 2a (switch, log,
    undo, lock, TLS probe) and 2b (upload with key check, clean-up) built.
-   → **v0.1 and public** after a security review.
+   → **v0.1** after a security review; a release candidate (`v0.1.0-rc.1`) is tried on
+   the maintainer's own NPM and AdGuard first, then the repository goes **public**.
 3. **Create host with DNS rewrite**, buttons in the comparison (create, switch, delete).
 4. **ACME with EAB:** certificate via DNS-01 (`acme` library, DNS providers as building
    blocks, IONOS first), rolled out automatically on a timer. Long completion times
@@ -572,9 +574,19 @@ NPM refuses the other because a redirection host the user cannot see uses it.
 - **Image registry:** `ghcr.io`, Docker Hub as a mirror later.
 - **Password hashes:** scrypt (standard library) instead of bcrypt.
 - **Lint:** ruff (in the `dev` extra and in CI).
-- **Supply chain:** Dependabot keeps actions, base image and Python packages current.
-  Pinning actions by SHA, the base image by digest and Python packages by hash is part of
-  the security review before v0.1.
+- **Supply chain** (pinned 2026-12-04, before v0.1): actions by commit SHA with the
+  version as a comment, the base image by digest, every Python package of the image by
+  version and hash. The lock files `requirements.txt` (image), `requirements-build.txt`
+  (setuptools for the own wheel) and `requirements-dev.txt` (CI on the image's Python)
+  come from `uv pip compile --universal --generate-hashes` for Python 3.15 through
+  `tools/lock.py`; CI checks that they match `pyproject.toml`, and that the image holds
+  exactly the pinned versions. The image accepts only wheels (`--only-binary=:all:`,
+  measured: all packages have wheels for 3.15 on amd64 and arm64), so no unpinned build
+  dependency is ever fetched. Tests on Python 3.12–3.14 keep the version ranges of
+  `pyproject.toml`, so a new release that breaks ProxyKeep still shows up there.
+  Dependabot updates SHAs, digest and pins with a 7-day cooldown. `tools/lock.py check`
+  compares versions, not hashes: uv keeps the hashes of an existing file (measured);
+  pip refuses a file that does not match its hash (measured).
 - **First start:** setup page protected by a setup code from the container log.
 - **Switch runs in the background** (decided 2026-12-03, instead of the request as in
   HomeKeep): the run page refreshes itself (`<meta http-equiv="refresh">`, no script).
