@@ -152,6 +152,7 @@ class ChainResult:
     path: tuple[str, ...] = ()       # common names from the server certificate up to the anchor
     reordered: bool = False
     root_dropped: bool = False
+    certs: tuple = field(default=(), compare=False, repr=False)   # the intermediates of the path, in order
 
 
 # How good a failed attempt got: the most telling one is reported.
@@ -242,7 +243,7 @@ def _finish(leaf, path: list[x509.Certificate], anchor, pool, now: datetime) -> 
         return ChainResult("foreign", names)
     order = [c.fingerprint(hashes.SHA256()) for c in pool if c in used]
     return ChainResult("ok", names, reordered=order != [c.fingerprint(hashes.SHA256()) for c in used],
-                       root_dropped=bool(unused))
+                       root_dropped=bool(unused), certs=tuple(used))
 
 
 @dataclass(frozen=True)

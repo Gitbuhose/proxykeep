@@ -22,6 +22,13 @@ Measured against NPM 2.17.1:
                         200, all other fields unchanged; 0.45 s for an enabled host because
                         of nginx -t and reload). The id is saved before the nginx test.
 - GET  /api/nginx/proxy-hosts/{id} -> one host, as in the list
+- POST /api/nginx/certificates {provider: "other", nice_name} -> the new entry with its id
+- POST /api/nginx/certificates/{id}/upload multipart (certificate, certificate_key,
+                        intermediate_certificate; only parts with a file name count) -> an
+                        answer that holds the private key (NPM's source; never decoded here)
+- GET  /api/nginx/certificates/{id} -> as in the list
+- DELETE /api/nginx/certificates/{id} -> true; refused while any host uses it
+  (stage 2b; measured in CI, see docs/design.md)
 
 The token from POST /api/tokens lives 24 h. TokenCache keeps it in memory (never on disk)
 so a page view does not sign in again each time.
@@ -45,10 +52,13 @@ from proxykeep.providers import (
     ProviderError,
     error_check,
     make_client,
+    request_done,
     request_json,
 )
+from proxykeep.secret import Secret
 
 SYSTEM = "npm"
+PEM_TYPE = "application/x-pem-file"
 NEEDED = {"visibility": "all", "proxy_hosts": "manage", "certificates": "manage"}
 TOKEN_MAX_AGE = 3600         # use a cached token at most this long ...
 TOKEN_MARGIN = 300           # ... and never closer than this to its expiry
@@ -237,7 +247,8 @@ class NpmClient:
             self._tokens.put(self._key, token, data.get("expires"))
         return ms
 
-    def _call(self, method: str, path: str, **kw):
+    def _call(self, method: str, path: str, *, raw: bool = False, **kw):
+        send = request_done if raw else request_json
         cached = False
         if self._token is None and self._tokens is not None:
             self._token = self._tokens.get(self._key)
@@ -245,15 +256,13 @@ class NpmClient:
         if self._token is None:
             self.login()
         try:
-            data, _ = request_json(self._http, SYSTEM, method, path,
-                                   headers={"Authorization": f"Bearer {self._token}"}, **kw)
+            data, _ = send(self._http, SYSTEM, method, path, headers={"Authorization": f"Bearer {self._token}"}, **kw)
         except ProviderError as exc:
             if not (cached and exc.kind == AUTH):
                 raise
             self._tokens.drop(self._key, self._token)       # revoked or NPM restarted: sign in once more
             self.login()
-            data, _ = request_json(self._http, SYSTEM, method, path,
-                                   headers={"Authorization": f"Bearer {self._token}"}, **kw)
+            data, _ = send(self._http, SYSTEM, method, path, headers={"Authorization": f"Bearer {self._token}"}, **kw)
         return data
 
     def _get(self, path: str):
@@ -286,6 +295,35 @@ class NpmClient:
         if not isinstance(data, dict):
             raise ProviderError(SYSTEM, PROTOCOL)
         return parse_proxy_host(data)
+
+    def certificate(self, certificate_id: int) -> NpmCertificate:
+        data = self._get(f"/api/nginx/certificates/{int(certificate_id)}")
+        if not isinstance(data, dict):
+            raise ProviderError(SYSTEM, PROTOCOL)
+        return parse_certificate(data)
+
+    def create_certificate(self, name: str) -> int:
+        """An empty custom certificate; the files follow with upload_certificate()."""
+        data = self._call("POST", "/api/nginx/certificates", json={"provider": "other", "nice_name": name})
+        cid = _int(data.get("id")) if isinstance(data, dict) else 0
+        if cid <= 0:
+            raise ProviderError(SYSTEM, PROTOCOL)
+        return cid
+
+    def upload_certificate(self, certificate_id: int, certificate_pem: str, key: Secret,
+                           chain_pem: str | None) -> None:
+        """Multipart from memory; NPM takes only parts with a file name as files. NPM's
+        answer holds the private key, so it is never decoded (only the status counts)."""
+        files = {"certificate": ("certificate.pem", certificate_pem.encode("ascii"), PEM_TYPE),
+                 "certificate_key": ("certificate_key.pem", key.reveal().encode("ascii"), PEM_TYPE)}
+        if chain_pem:
+            files["intermediate_certificate"] = ("intermediate_certificate.pem", chain_pem.encode("ascii"), PEM_TYPE)
+        self._call("POST", f"/api/nginx/certificates/{int(certificate_id)}/upload", raw=True, files=files)
+
+    def delete_certificate(self, certificate_id: int) -> None:
+        """NPM refuses (400) while any host uses it, also host types we may not read. For a
+        custom certificate it only marks the row deleted; its files stay on the NPM host."""
+        self._call("DELETE", f"/api/nginx/certificates/{int(certificate_id)}", raw=True)
 
     def me(self) -> dict:
         data = self._get("/api/users/me?expand=permissions")

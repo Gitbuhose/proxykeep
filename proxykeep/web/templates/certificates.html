@@ -1,10 +1,59 @@
 {% extends "base.html" %}
-{% from "_macros.html" import source_errors, days with context %}
+{% from "_macros.html" import source_errors, days, problems, hints, action_msg with context %}
 {% block title %}{{ t('certs.title') }}{% endblock %}
 {% block content %}
 <h1 class="h3 mb-2">{{ t('certs.title') }}</h1>
 <p class="text-body-secondary small mb-3">{{ t('certs.intro') }}</p>
 {{ source_errors(inv) }}
+{% if error %}<div class="alert alert-danger py-2" role="alert" id="cert-error">{{ t(error) }}</div>{% endif %}
+{% if action %}
+<div class="alert alert-{{ 'success' if action.status == 'ok' else ('danger' if action.status == 'error' else 'warning') }} py-2" role="status" id="cert-action">
+  {{ action_msg(action) }}
+  {% if action.kind == 'delete' and action.status == 'ok' %}<div class="small mt-1">{{ t('delete.files_left', id=action.npm_cert_id) }}</div>{% endif %}
+</div>
+{% endif %}
+{% if checked and checked.problems %}
+<div class="alert alert-danger py-2" role="alert" id="upload-problems">
+  <div class="fw-semibold">{{ t('upload.check_failed') }}</div>
+  {{ problems(checked.problems) }}
+</div>
+{% endif %}
+{% if checked and checked.hints %}
+<div class="alert alert-info py-2" role="status" id="upload-hints">
+  <div class="fw-semibold">{{ t('upload.hints') }}</div>
+  {{ hints(checked.hints) }}
+</div>
+{% endif %}
+{% if inv.npm_ok or form %}
+<details class="card mb-3"{% if open_upload %} open{% endif %} id="upload">
+  <summary class="card-header fw-semibold">{{ t('upload.title') }}</summary>
+  <div class="card-body">
+    <p class="small text-body-secondary">{{ t('upload.intro') }}</p>
+    <form method="post" action="/certificates/upload" autocomplete="off" data-pk-upload
+          data-msg-large="{{ t('upload.js.large') }}" data-msg-binary="{{ t('upload.js.binary') }}" data-msg-read="{{ t('upload.js.read') }}">
+      <input type="hidden" name="csrf_token" value="{{ csrf_for('/certificates/upload') }}">
+      <div class="mb-2">
+        <label class="form-label small mb-1" for="up-name">{{ t('upload.name') }}</label>
+        <input class="form-control form-control-sm" id="up-name" name="name" maxlength="100" value="{{ form.name or '' }}" placeholder="{{ t('upload.name_placeholder') }}" spellcheck="false">
+      </div>
+      {% for fld, rows in [('certificate', 5), ('chain', 5), ('key', 4)] %}
+      <div class="mb-2">
+        <label class="form-label small mb-1" for="up-{{ fld }}">{{ t('upload.' ~ fld) }}</label>
+        <textarea class="form-control form-control-sm font-monospace pk-pem" id="up-{{ fld }}" name="{{ fld }}" rows="{{ rows }}" spellcheck="false" autocomplete="off" data-pk-pem="{{ fld }}">{% if fld != 'key' %}{{ form[fld] or '' }}{% endif %}</textarea>
+        <div class="d-flex flex-wrap gap-2 align-items-center mt-1">
+          <label class="small text-body-secondary mb-0" for="up-{{ fld }}-file">{{ t('upload.file') }}</label>
+          <input class="form-control form-control-sm pk-file" type="file" id="up-{{ fld }}-file" data-pk-pem-file="{{ fld }}" accept=".pem,.crt,.cer,.key,.txt">
+        </div>
+        <div class="form-text">{{ t('upload.' ~ fld ~ '_help') }}</div>
+      </div>
+      {% endfor %}
+      <div class="small text-danger mb-2" data-pk-pem-msg hidden></div>
+      <button class="btn btn-sm btn-primary" type="submit">{{ t('upload.submit') }}</button>
+      <div class="form-text">{{ t('upload.after') }}</div>
+    </form>
+  </div>
+</details>
+{% endif %}
 {% if inv.npm_ok %}
 <div data-pk-filter-group data-pk-hash="f">
   <div class="d-flex flex-wrap gap-2 align-items-center mb-3">
@@ -52,7 +101,13 @@
         </td>
         <td>{{ c.hosts }}</td>
         <td><span class="badge pk-lvl-{{ {'in_use': 'ok', 'in_use_expired': 'danger', 'valid_unused': 'info', 'expired_unused': 'muted', 'unreadable': 'warn'}[c.status] }}">{{ t('certs.status.' ~ c.status) }}</span>
-          {% if inv.main_cert_id and c.npm.id != inv.main_cert_id and c.status in ('valid_unused', 'in_use') %}<div><a class="small" href="/switch?from={{ inv.main_cert_id }}&amp;to={{ c.npm.id }}">{{ t('certs.switch_to') }}</a></div>{% endif %}</td>
+          {% if inv.main_cert_id and c.npm.id != inv.main_cert_id and c.status in ('valid_unused', 'in_use') %}<div><a class="small" href="/switch?from={{ inv.main_cert_id }}&amp;to={{ c.npm.id }}">{{ t('certs.switch_to') }}</a></div>{% endif %}
+          {% if deletable[c.npm.id] %}
+          <form method="post" action="/certificates/{{ c.npm.id }}/delete" class="mt-1">
+            <input type="hidden" name="csrf_token" value="{{ csrf_for('/certificates/' ~ c.npm.id ~ '/delete') }}">
+            <button class="btn btn-sm btn-outline-danger py-0" type="submit" title="{{ t('certs.delete_help') }}">{{ t('certs.delete') }}</button>
+          </form>
+          {% endif %}</td>
       </tr>
     {% else %}
       <tr><td colspan="7" class="text-body-secondary">{{ t('certs.none') }}</td></tr>

@@ -16,10 +16,10 @@ Ein kleiner Container neben **Nginx Proxy Manager** und **AdGuard Home**:
 3. **Später: Zertifikate per ACME mit EAB** (gekaufte Zertifikate z. B. bei IONOS) holen
    und automatisch verteilen.
 
-> **Stand:** frühe Entwicklung (Stufe 2 in Arbeit). ProxyKeep zeigt Übersicht, Proxy
-> Hosts, Zertifikate und DNS-Abgleich und stellt Proxy Hosts auf ein Zertifikat um, das
-> schon im NPM liegt – mit Prüfung, Protokoll je Host, TLS-Probe und Rückgängig. Das
-> Hochladen folgt als Nächstes. Noch nicht für den Betrieb gedacht.
+> **Stand:** frühe Entwicklung (Stufe 2 gebaut). ProxyKeep zeigt Übersicht, Proxy
+> Hosts, Zertifikate und DNS-Abgleich, lädt ein eigenes Zertifikat mit Schlüsselprüfung
+> hoch, stellt Proxy Hosts darauf um (Prüfung, Protokoll je Host, TLS-Probe, Rückgängig)
+> und räumt abgelaufene Zertifikate auf. Noch nicht für den Betrieb gedacht.
 
 Die ausführliche Anleitung steht in der [englischen README](README.md). Das Wichtigste:
 
@@ -36,6 +36,9 @@ Die ausführliche Anleitung steht in der [englischen README](README.md). Das Wic
   oder eine eigene CA per `EXTRA_CA_FILE`. Nach dem ersten Host prüft ProxyKeep per TLS
   am NPM (Standard: Host aus `NPM_URL`, Port 443; `NPM_TLS_PROBE`), ob das neue
   Zertifikat ausgeliefert wird.
+- Den privaten Schlüssel hält ProxyKeep nur im Speicher. Der NPM schreibt hochgeladene
+  Schlüssel allerdings in sein eigenes Log, und nach dem Löschen eines Zertifikats bleiben
+  dessen Dateien samt Schlüssel unter `/data/custom_ssl/npm-<id>/` liegen.
 - Beim ersten Start steht ein Einrichtungscode im Log (`docker compose logs proxykeep`);
   damit legt man unter `/setup` das Administrator-Konto an.
 

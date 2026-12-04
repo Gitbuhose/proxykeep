@@ -74,3 +74,21 @@ run_lock = Table(
     Column("run_id", Integer, nullable=True),
     Column("heartbeat_at", DateTime, nullable=True),
 )
+
+
+# stage 2b: certificate uploads and deletions
+cert_action = Table(
+    "cert_action", metadata,
+    Column("id", Integer, primary_key=True),
+    Column("kind", String(10), nullable=False),              # upload, delete
+    Column("npm_cert_id", Integer, nullable=True),           # set as soon as NPM created the entry
+    Column("name", String(255), nullable=False),
+    Column("sha256", String(95), nullable=True),
+    Column("not_after", DateTime, nullable=True),            # from the certificate, UTC
+    Column("actor", String(64), nullable=False),
+    Column("started_at", DateTime, nullable=False),
+    Column("finished_at", DateTime, nullable=True),
+    Column("status", String(10), nullable=False),            # running, ok, error
+    Column("message", String(64), nullable=True),            # translation key
+    Column("params", Text, nullable=True),                   # JSON for the key (and the hints)
+)

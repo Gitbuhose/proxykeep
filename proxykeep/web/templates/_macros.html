@@ -49,3 +49,23 @@
 {% macro marks(m) -%}
 {% for k in m %} <span class="badge pk-lvl-{{ {'probe': 'target', 'own': 'info', 'disabled': 'muted', 'nginx_error': 'danger', 'uncovered': 'warn'}[k] }}" title="{{ t('mark.' ~ k ~ '.help') }}">{{ t('mark.' ~ k) }}</span>{% endfor %}
 {%- endmacro %}
+
+{% macro hints(list) -%}
+{% if list %}
+<ul class="mb-0">
+  {% for h in list %}<li>{{ t('hint.' ~ h.key, **tr_params(h.params)) }}</li>{% endfor %}
+</ul>
+{% endif %}
+{%- endmacro %}
+
+{% macro action_msg(a) -%}
+{% if a.message %}{{ t(a.message, **tr_params(a.params)) }}{% endif %}
+{%- if a.params.error and a.params.error not in ('internal', 'mismatch') and a.message != 'delete.msg.in_use' %} ({{ t('err.' ~ a.params.error, status=a.params.status) }}){% endif %}
+{%- if a.params.cleanup %} {{ t('upload.cleanup.' ~ a.params.cleanup, id=a.params.id) }}{% endif %}
+{%- if a.params.files_left %} {{ t('delete.files_left', id=a.params.id) }}{% endif %}
+{%- endmacro %}
+
+{% macro action_status(a, stale) -%}
+{% if a.status == 'running' and stale %}<span class="badge pk-lvl-warn">{{ t('run.status.unfinished') }}</span>
+{%- else %}<span class="badge pk-lvl-{{ {'running': 'info', 'ok': 'ok', 'error': 'danger'}[a.status] }}">{{ t('action.status.' ~ a.status) }}</span>{% endif %}
+{%- endmacro %}

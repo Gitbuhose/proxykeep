@@ -21,10 +21,10 @@ does what neither interface can:
 
 [Deutsche Kurzfassung](README.de.md)
 
-> **Status:** early development (stage 2 of the [design](docs/design.md) under way).
-> ProxyKeep shows the overview, proxy hosts, certificates and the DNS comparison, and
-> switches proxy hosts to a certificate that is already in NPM. Uploading a certificate
-> follows next. Not for production use yet.
+> **Status:** early development (stage 2 of the [design](docs/design.md) built).
+> ProxyKeep shows the overview, proxy hosts, certificates and the DNS comparison,
+> uploads an own certificate with key check, switches proxy hosts to it and cleans up
+> expired certificates. Not for production use yet.
 
 ## What it shows
 
@@ -42,8 +42,23 @@ does what neither interface can:
   seconds per page view; answers are kept for 5 minutes. If the Docker host does not ask
   your internal DNS server, set `dns:` for the service in `compose.yaml`.
 
-## Certificate switch
+## Certificate upload and switch
 
+- **Upload** (on "Certificates"): certificate, chain and private key as text, or "choose
+  a file" (a file with key and certificates is split into the fields; the file itself is
+  never sent). Checked before NPM sees anything: exactly one key without a password, RSA
+  from 2048 bits or EC P-256/P-384, matching the certificate; valid now; the chain leads
+  to a trusted CA (see below). A whole `fullchain.pem` may go into one field: the chain
+  goes to NPM in the right order, a root at the end is left out. ProxyKeep keeps the key
+  in memory only – never in its database, a log or a file. The new entry is read back;
+  if anything fails after NPM created it, it is deleted again. Then the preview of the
+  switch opens.
+- **Clean-up:** own certificates that have expired (according to the certificate) and
+  that no proxy host uses can be deleted. Valid ones stay until they expire – they are
+  the way back for an undo. NPM refuses while a redirection host, 404 host or stream
+  uses the certificate, and it only marks the entry deleted: its files, private key
+  included, stay on the NPM host in `/data/custom_ssl/npm-<id>/` – delete that folder by
+  hand.
 - **Preview:** from the certificate most hosts use to the one that passes every check and
   lives longest (both can be changed). The new certificate must be valid now, valid
   longer than the old one, and its chain must lead – by name and signature – to a CA the
@@ -58,11 +73,12 @@ does what neither interface can:
   goes on in the background; its page refreshes itself.
 - **Undo:** puts back every host of a run that is on its new certificate right now;
   hosts changed since are left alone.
-- **History:** every run with every host, never deleted. One run at a time, also across
-  containers on the same database.
+- **History:** every run with every host, and every upload and deletion, never deleted.
+  One run at a time, also across containers on the same database.
 
-Tested against NPM 2.17.1: the CI reads from a real NPM of that version and switches a
-host there and back. AdGuard Home is replaced by a stand-in shaped after answers measured
+Tested against NPM 2.17.1: the CI reads from a real NPM of that version, uploads a
+certificate through ProxyKeep, switches two hosts there and back, and deletes expired
+certificates. AdGuard Home is replaced by a stand-in shaped after answers measured
 on a live installation.
 
 ## Why

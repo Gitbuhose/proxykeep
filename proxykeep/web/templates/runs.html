@@ -1,5 +1,5 @@
 {% extends "base.html" %}
-{% from "_macros.html" import run_status, run_msg with context %}
+{% from "_macros.html" import run_status, run_msg, action_msg, action_status with context %}
 {% block title %}{{ t('runs.title') }}{% endblock %}
 {% block content %}
 <h1 class="h3 mb-2">{{ t('runs.title') }}</h1>
@@ -23,6 +23,32 @@
     </tr>
   {% else %}
     <tr><td colspan="7" class="text-body-secondary">{{ t('runs.none') }}</td></tr>
+  {% endfor %}
+  </tbody>
+</table>
+</div>
+
+<h2 class="h5 mt-4 mb-2" id="actions">{{ t('actions.title') }}</h2>
+<p class="text-body-secondary small mb-3">{{ t('actions.intro') }}</p>
+<div class="table-responsive">
+<table class="table table-sm align-middle">
+  <thead><tr>
+    <th>#</th><th>{{ t('runs.kind') }}</th><th>{{ t('actions.cert') }}</th><th>{{ t('runs.started') }}</th>
+    <th>{{ t('runs.actor') }}</th><th>{{ t('runs.status') }}</th>
+  </tr></thead>
+  <tbody>
+  {% for a in actions %}
+    <tr>
+      <td>{{ a.id }}</td>
+      <td>{{ t('action.kind.' ~ a.kind) }}</td>
+      <td class="small text-break">{{ a.name }}{% if a.npm_cert_id %} <span class="text-body-secondary">#{{ a.npm_cert_id }}</span>{% endif %}
+        {% if a.not_after %}<div class="text-body-secondary">{{ t('certs.until', date=fmt_dt(a.not_after)[:10]) }}</div>{% endif %}</td>
+      <td class="small text-nowrap">{{ fmt_dt(a.started_at) }}</td>
+      <td class="small">{{ a.actor }}</td>
+      <td>{{ action_status(a, a.id in stale) }}<div class="small text-body-secondary">{% if a.status == 'running' and a.id in stale %}{{ t('action.unfinished', id=a.npm_cert_id or '?') }}{% else %}{{ action_msg(a) }}{% endif %}</div></td>
+    </tr>
+  {% else %}
+    <tr><td colspan="6" class="text-body-secondary">{{ t('actions.none') }}</td></tr>
   {% endfor %}
   </tbody>
 </table>
