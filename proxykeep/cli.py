@@ -10,7 +10,7 @@ Commands:
     hash-password  print a hash for ADMIN_PASSWORD_HASH (password from the terminal or stdin)
     set-password   set the password of an account in the database (creates it if missing)
     check          run the connection test against NPM and the DNS provider
-    healthcheck    exit 0 if the web application answers on LISTEN_PORT (container health check)
+    healthcheck    exit 0 if the web application answers on LISTEN_PORT, over HTTPS when TLS is on
     version        print the version
 """
 
@@ -41,12 +41,29 @@ def _engine(settings: config.Settings):
 
 
 def cmd_serve(settings: config.Settings, _args) -> int:
+    import logging
+
     import uvicorn
 
+    from proxykeep import transport
     from proxykeep.web.app import create_app
+    log = logging.getLogger("proxykeep")
+    ssl: dict[str, str] = {}
+    if settings.tls_enabled:
+        info = transport.check_tls_files(settings.tls_cert_file, settings.tls_key_file)
+        ssl = {"ssl_certfile": settings.tls_cert_file, "ssl_keyfile": settings.tls_key_file}
+        log.info("serving HTTPS with the certificate for %s, valid until %s (restart after renewing it)",
+                 info.subject, info.not_after.strftime("%Y-%m-%d"))
+        cert_hint = transport.certificate_hint(info)
+        if cert_hint is not None:
+            log.warning("%s", transport.LOG_TEXT[cert_hint.key] % cert_hint.params)
+        if transport.key_file_too_open(settings.tls_key_file):
+            log.warning("TLS_KEY_FILE is readable for every user of the host: chown 10001 and chmod 600")
     app = create_app(settings)
+    for hint in transport.hints(settings):
+        (log.info if hint.level == "info" else log.warning)("%s", transport.LOG_TEXT[hint.key] % hint.params)
     uvicorn.run(app, host=settings.listen_host, port=settings.listen_port, log_config=None, access_log=True,
-                proxy_headers=False, server_header=False)
+                proxy_headers=False, server_header=False, **ssl)
     return 0
 
 
@@ -129,7 +146,9 @@ COMMANDS = {
 
 
 def cmd_healthcheck() -> int:
-    """Ask /healthz on LISTEN_PORT, without any proxy from the environment."""
+    """Ask /healthz on LISTEN_PORT, without any proxy from the environment; over HTTPS when
+    TLS_CERT_FILE is set (loopback: the certificate is not checked, its name will not match)."""
+    import ssl
     import urllib.request
     port = os.environ.get("LISTEN_PORT", "8080").strip() or "8080"
     host = os.environ.get("LISTEN_HOST", "").strip()
@@ -139,9 +158,17 @@ def cmd_healthcheck() -> int:
         return 1
     if ":" in host:
         host = f"[{host}]"
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    handlers: list = [urllib.request.ProxyHandler({})]
+    scheme = "http"
+    if os.environ.get("TLS_CERT_FILE", "").strip():
+        context = ssl.create_default_context()
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
+        handlers.append(urllib.request.HTTPSHandler(context=context))
+        scheme = "https"
+    opener = urllib.request.build_opener(*handlers)
     try:
-        with opener.open(f"http://{host}:{port}/healthz", timeout=4) as resp:  # noqa: S310 - local URL
+        with opener.open(f"{scheme}://{host}:{port}/healthz", timeout=4) as resp:  # noqa: S310 - local URL
             return 0 if resp.status == 200 else 1
     except OSError:
         return 1

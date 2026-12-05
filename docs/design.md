@@ -594,6 +594,23 @@ NPM refuses the other because a redirection host the user cannot see uses it.
   measured yet whether it can redo `uv pip compile` (all pip updates come as one grouped
   pull request; if it fails, `python tools/lock.py update` by hand). The CI service and
   helper images are refreshed by hand. All updates wait 7 days (`cooldown`).
+- **HTTPS** (decided 2026-12-04, from the security review before v0.1): ProxyKeep serves
+  HTTPS itself when `TLS_CERT_FILE` and `TLS_KEY_FILE` are set (both or neither; checked
+  at start: PEM, key without password, key belongs to the first certificate, else exit 2).
+  The health check then asks over HTTPS without checking the certificate (loopback). No
+  self-signed default certificate in v0.1. Plain connections that carry passwords or keys
+  are warnings on the overview, the connection page and in the start-up log: ProxyKeep
+  itself without TLS (unless `COOKIE_SECURE=true` declares a TLS proxy) or with TLS and
+  `COOKIE_SECURE=false`, NPM/AdGuard over `http://` to a host that is not loopback,
+  `https://` with `*_TLS_VERIFY=false`, and MySQL on another host without `ssl` in
+  `DATABASE_URL`. `http://` to a name without a dot is taken for a Docker container and
+  shown on the connection page as an assumption, not as a warning. The pair is also loaded
+  with `ssl` itself at start (the loader uvicorn uses: a damaged second block passes
+  `cryptography` but not `ssl`, measured). The own certificate shows on the connection page;
+  expired, not yet valid or expiring within 21 days is a finding. A key file readable for
+  every user gives a warning in the log. Running behind an own TLS proxy is
+  possible but documented with its limit (one client address for everyone); trusting
+  proxy headers stays for later.
 - **First start:** setup page protected by a setup code from the container log.
 - **Switch runs in the background** (decided 2026-12-03, instead of the request as in
   HomeKeep): the run page refreshes itself (`<meta http-equiv="refresh">`, no script).

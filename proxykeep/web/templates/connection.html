@@ -27,7 +27,16 @@
           <dt class="col-4">{{ t('connection.rewrite_target') }}</dt><dd class="col-8 text-break">{{ s.rewrite_target or t('connection.not_set') }}</dd>
         </dl>
         <h2 class="h6">{{ t('connection.database') }}</h2>
-        <p class="small mb-0">{{ s.db_backend }} · {{ t('connection.schema', have=s.schema, want=s.schema_latest) }}</p>
+        <p class="small mb-3">{{ s.db_backend }} · {{ t('connection.schema', have=s.schema, want=s.schema_latest) }}</p>
+        <h2 class="h6" id="transport">{{ t('connection.transport') }}</h2>
+        <p class="small mb-2">{% if s.tls %}{{ t('connection.tls_on') }}{% if s.tls_info %} {{ t('connection.tls_cert', subject=s.tls_info.subject, date=s.tls_info.not_after.strftime('%Y-%m-%d')) }}{% endif %}{% elif s.cookie_secure == 'true' %}{{ t('connection.tls_proxy') }}{% else %}{{ t('connection.tls_off') }}{% endif %}</p>
+        {% if s.transport %}
+        <ul class="small mb-0 ps-3">
+          {% for h in s.transport %}<li class="{{ 'text-body-secondary' if h.level == 'info' else 'text-warning-emphasis' }}">{{ t('finding.' ~ h.key, **h.params) }}</li>{% endfor %}
+        </ul>
+        {% else %}
+        <p class="small mb-0 text-body-secondary">{{ t('connection.transport_ok') }}</p>
+        {% endif %}
       </div>
     </div>
   </div>

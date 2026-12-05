@@ -181,6 +181,21 @@ jobs:
           docker run -d --name pk2 --read-only --tmpfs /tmp -e LISTEN_PORT=9000 proxykeep:ci
           healthy pk2
           docker rm -f pk2
+          # HTTPS from TLS_CERT_FILE / TLS_KEY_FILE: healthy, HTTPS with that certificate, no plain HTTP
+          openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 2 \
+            -subj /CN=proxykeep.example.org -addext subjectAltName=DNS:proxykeep.example.org \
+            -keyout tls.key -out tls.crt 2>/dev/null
+          chmod 644 tls.crt tls.key        # throw-away key, read by the container user
+          docker run -d --name pk3 --read-only --tmpfs /tmp --cap-drop ALL -p 8443:8080 \
+            -v "$PWD/tls.crt:/run/secrets/tls_cert:ro" -v "$PWD/tls.key:/run/secrets/tls_key:ro" \
+            -e TLS_CERT_FILE=/run/secrets/tls_cert -e TLS_KEY_FILE=/run/secrets/tls_key proxykeep:ci
+          healthy pk3
+          curl -fsS --cacert tls.crt --resolve proxykeep.example.org:8443:127.0.0.1 https://proxykeep.example.org:8443/healthz
+          if curl -fsS http://127.0.0.1:8443/healthz 2>/dev/null; then echo "::error::plain HTTP answered"; exit 1; fi
+          docker logs pk3 > pk3.log 2>&1
+          grep -q "serving HTTPS" pk3.log
+          if grep -q "BEGIN" pk3.log; then echo "::error::PEM in the log"; exit 1; fi
+          docker rm -f pk3
       - name: The image holds the pinned versions and nothing else (besides pip)
         run: >-
           docker run --rm --read-only

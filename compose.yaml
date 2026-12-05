@@ -13,16 +13,23 @@ services:
     container_name: proxykeep
     restart: unless-stopped
     ports:
-      - "8080:8080"         # reach ProxyKeep directly on this port, not through NPM
+      - "8080:8080"         # reach ProxyKeep directly on this port, not through NPM (https:// with TLS)
     env_file: .env
     environment:
       NPM_PASSWORD_FILE: /run/secrets/npm_password
       ADGUARD_PASSWORD_FILE: /run/secrets/adguard_password
+      # HTTPS for ProxyKeep itself (recommended, see README "Important"): put the certificate
+      # (with its chain) and its key into secrets/, then uncomment the two lines here, the two
+      # under "secrets:" of the service and the two at the end of the file.
+      #TLS_CERT_FILE: /run/secrets/tls_cert
+      #TLS_KEY_FILE: /run/secrets/tls_key
     volumes:
       - proxykeep-data:/data
     secrets:
       - npm_password
       - adguard_password
+      #- tls_cert
+      #- tls_key
     read_only: true
     tmpfs:
       - /tmp
@@ -39,3 +46,7 @@ secrets:
     file: ./secrets/npm_password
   adguard_password:
     file: ./secrets/adguard_password
+  #tls_cert:
+  #  file: ./secrets/tls_cert
+  #tls_key:
+  #  file: ./secrets/tls_key
