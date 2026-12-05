@@ -13,7 +13,7 @@ def test_allowed_hosts_config():
     assert config.load({}).allowed_hosts == ()
     s = config.load({"ALLOWED_HOSTS": " ProxyKeep.Example.org , *.example.net,[2001:db8::5]"})
     assert s.allowed_hosts == ("proxykeep.example.org", "*.example.net", "2001:db8::5")
-    for bad in ("a b", "evil/x", "-x.org", "x.org:8080"):
+    for bad in ("a b", "evil/x", "-x.org", "x.org:8080", "abc.de:8080", "2001:db8::zz"):
         with pytest.raises(config.ConfigError, match="ALLOWED_HOSTS"):
             config.load({"ALLOWED_HOSTS": bad})
 

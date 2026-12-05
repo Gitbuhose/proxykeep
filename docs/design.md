@@ -624,9 +624,18 @@ NPM refuses the other because a redirection host the user cannot see uses it.
     `LISTEN_HOST` stay allowed for the health check.
   - `EXTRA_CA_FILE` also counts for HTTPS to NPM and AdGuard (system CAs plus the file;
     unreadable file → system CAs only, the check stays on).
-  - Answers from NPM/AdGuard: at most 16 MiB, deeply nested JSON is a protocol error.
+  - Answers from NPM/AdGuard: asked uncompressed (`Accept-Encoding: identity`; a packed
+    answer is a protocol error, since it would be unpacked before counting), at most
+    16 MiB, deeply nested JSON is a protocol error (whether `json` raises depends on the
+    stack: it did locally, not on the CI runner – the client's type check catches both).
+  - Two `Content-Type` headers in a request are refused (Starlette reads the first, the
+    body check the last).
+  - An `ADMIN_USER` or `set-password` name that MySQL's unique index treats as an existing
+    account in another spelling is a clear error, not a traceback or a change of that account.
   - The sign-in brake counts IPv6 addresses by their /64.
-  - CI: a version tag publishes an image only if its commit is in `main`.
+  - CI: a version tag publishes an image only if its commit is in `main`. This guards
+    against mistakes; someone with write access could remove the step in the tagged
+    commit, which the tag ruleset (`v*`, maintainers only) covers.
 - **First start:** setup page protected by a setup code from the container log.
 - **Switch runs in the background** (decided 2026-12-03, instead of the request as in
   HomeKeep): the run page refreshes itself (`<meta http-equiv="refresh">`, no script).

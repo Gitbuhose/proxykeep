@@ -30,3 +30,17 @@ def test_get_account_compares_exactly(client):
         assert auth.get_account(conn, "admin").name == "admin"
         assert auth.get_account(conn, "ADMIN") is None
         assert auth.get_account(conn, "ádmin") is None
+
+
+def test_other_spelling_of_the_env_admin(client):
+    """On MySQL `Admin` and `admin` are one name for the unique index: a clear error instead of a
+    traceback at start. SQLite compares exactly and simply has two accounts."""
+    engine = client.app.state.pk.engine
+    good = auth.hash_password("another-long-password")
+    if engine.dialect.name == "mysql":
+        with pytest.raises(auth.AuthError, match="an account exists as 'admin'"):
+            auth.sync_env_admin(engine, "Admin", good)
+    else:
+        assert auth.sync_env_admin(engine, "Admin", good) == "created"
+    with engine.connect() as conn:
+        assert auth.get_account(conn, "admin").name == "admin"

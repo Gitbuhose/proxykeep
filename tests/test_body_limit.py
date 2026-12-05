@@ -61,3 +61,14 @@ def test_upload_path_has_its_own_larger_limit(client):
     body = "chain=" + "A" * (2 * webapp.UPLOAD_MAX_BODY + 10)
     r = client.post("/certificates/upload", content=body, headers=FORM)
     assert r.status_code == 413 and r.text == "Content Too Large"
+
+
+def test_multipart_variants_and_double_content_type(client):
+    chunks = (b"--x\r\n" + b"a" * 1000 for _ in range(10))
+    r = client.post("/login", content=chunks, headers={"Content-Type": "MULTIPART/Form-Data; boundary=x"})
+    assert r.status_code == 415                                        # chunked, upper case
+    r = client.post("/login", content="user=a", headers=[("Content-Type", "multipart/form-data; boundary=x"),
+                                                         ("Content-Type", "application/x-www-form-urlencoded")])
+    assert r.status_code == 400 and r.text == "Bad Request"          # refused here, before Starlette parses
+    r = client.post("/login", content="", headers={"Content-Type": "Application/X-WWW-Form-URLencoded; charset=UTF-8"})
+    assert r.status_code != 415

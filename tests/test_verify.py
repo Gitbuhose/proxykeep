@@ -107,3 +107,22 @@ def test_unreadable_extra_ca_keeps_checking(tmp_path):
             _handshake(srv.getsockname()[1], context)
     finally:
         srv.close()
+
+
+def test_system_cas_stay_trusted_with_extra_ca(tmp_path, monkeypatch):
+    """With EXTRA_CA_FILE the system CAs still count: a NPM with a certificate from a "system" CA
+    (here: SSL_CERT_FILE, which OpenSSL reads as its default store) must still pass."""
+    config.verify_context.cache_clear()
+    system_dir, own_dir = tmp_path / "system", tmp_path / "own"
+    system_dir.mkdir()
+    own_dir.mkdir()
+    system_root = _pki(system_dir)
+    own_root = _pki(own_dir)
+    monkeypatch.setenv("SSL_CERT_FILE", str(system_root))
+    srv = _tls_server(system_dir)
+    try:
+        context = config.load({"EXTRA_CA_FILE": str(own_root)}).npm_verify
+        _handshake(srv.getsockname()[1], context)
+    finally:
+        srv.close()
+        config.verify_context.cache_clear()

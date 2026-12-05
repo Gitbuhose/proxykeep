@@ -46,7 +46,11 @@ class BodyLimit:
         if scope["type"] != "http" or scope["method"] in ("GET", "HEAD", "OPTIONS"):
             await self.app(scope, receive, send)
             return
-        headers = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in scope["headers"]}
+        raw = [(k.decode("latin-1").lower(), v.decode("latin-1")) for k, v in scope["headers"]]
+        if sum(1 for k, _ in raw if k == "content-type") > 1:      # Starlette would read the first,
+            await _plain(send, 400, "Bad Request")                  # this check the last
+            return
+        headers = dict(raw)
         limit = self.per_path.get(scope["path"], self.default)
         length = headers.get("content-length", "").strip()
         if length and not length.isdigit():

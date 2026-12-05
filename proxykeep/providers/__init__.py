@@ -51,7 +51,9 @@ def error_check(area: str, name: str, exc: ProviderError) -> Check:
 def make_client(base_url: str, *, verify: bool | ssl.SSLContext, timeout: float,
                 transport: httpx.BaseTransport | None, auth=None) -> httpx.Client:
     return httpx.Client(base_url=base_url, timeout=timeout, verify=verify, transport=transport, auth=auth,
-                        follow_redirects=False, trust_env=False, headers={"User-Agent": USER_AGENT})
+                        follow_redirects=False, trust_env=False,
+                        # uncompressed answers only, so the size limit counts what reaches the memory
+                        headers={"User-Agent": USER_AGENT, "Accept-Encoding": "identity"})
 
 
 MAX_ANSWER = 16 * 1024 * 1024    # bytes of one answer from NPM or AdGuard; a larger one is refused
@@ -63,7 +65,10 @@ def _read_limited(client: httpx.Client, system: str, method: str, path: str, **k
     request = client.build_request(method, path, **kw)
     resp = client.send(request, stream=True)
     try:
-        if int(resp.headers.get("content-length") or 0) > MAX_ANSWER:
+        if resp.headers.get("content-encoding", "identity").strip().lower() not in ("identity", ""):
+            raise ProviderError(system, PROTOCOL, resp.status_code)     # asked for identity: a packed answer
+        length = (resp.headers.get("content-length") or "0").strip()  # would be unpacked before counting
+        if not length.isdigit() or int(length) > MAX_ANSWER:
             raise ProviderError(system, PROTOCOL, resp.status_code)
         body, size = [], 0
         for chunk in resp.iter_bytes():

@@ -10,6 +10,7 @@ someone without AdGuard leaves that one empty). Values are never logged; `Settin
 from __future__ import annotations
 
 import functools
+import ipaddress
 import os
 import re
 import ssl
@@ -21,7 +22,7 @@ SECRET_NAMES = ("NPM_PASSWORD", "ADGUARD_PASSWORD", "DATABASE_PASSWORD", "APP_SE
 DNS_PROVIDERS = ("adguard", "none")
 DB_MIGRATE_MODES = ("auto", "off")
 COOKIE_SECURE_MODES = ("auto", "true", "false")
-HOST_RE = re.compile(r"^(\*\.)?[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?$|^[0-9a-f:.]+:[0-9a-f:.]*$")
+HOST_RE = re.compile(r"^(\*\.)?[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?$")
 DOMAIN_RE = re.compile(r"^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$")
 USER_RE = re.compile(r"^[A-Za-z0-9._@-]{1,64}$")
 
@@ -191,6 +192,14 @@ def verify_context(extra_ca_file: str | None) -> bool | ssl.SSLContext:
     return context
 
 
+def _is_ip(text: str) -> bool:
+    try:
+        ipaddress.ip_address(text)
+    except ValueError:
+        return False
+    return True
+
+
 def load(env: Mapping[str, str] | None = None) -> Settings:
     env = os.environ if env is None else env
     data_dir = (env.get("DATA_DIR") or "/data").rstrip("/") or "/"
@@ -220,7 +229,7 @@ def load(env: Mapping[str, str] | None = None) -> Settings:
     allowed_hosts = tuple(h.strip().lower().strip("[]") for h in (env.get("ALLOWED_HOSTS") or "").split(",")
                           if h.strip())
     for h in allowed_hosts:
-        if not HOST_RE.match(h):
+        if not (HOST_RE.match(h) or _is_ip(h)):
             raise ConfigError(f"ALLOWED_HOSTS: {h!r} is no host name or address (a leading *. is allowed)")
 
     tls_cert = (env.get("TLS_CERT_FILE") or "").strip() or None

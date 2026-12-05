@@ -109,6 +109,11 @@ def cmd_set_password(settings: config.Settings, args) -> int:
         print(f"error: {exc}", file=sys.stderr)
         return 1
     with engine.begin() as conn:
+        try:
+            auth.refuse_other_spelling(conn, name)
+        except auth.AuthError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
         if auth.set_password_hash(conn, name, pw_hash):
             print(f"password of {name!r} changed; all its sessions have ended")
         else:

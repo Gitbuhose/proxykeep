@@ -6,6 +6,7 @@ import pytest
 
 from proxykeep import providers
 from proxykeep.providers import PROTOCOL, ProviderError, make_client, request_json
+from proxykeep.providers.npm import NpmClient
 
 
 def _client(handler):
@@ -19,7 +20,28 @@ def test_normal_answer_passes_with_headers():
 
 
 def test_deeply_nested_json_is_a_protocol_error():
-    c = _client(lambda r: httpx.Response(200, content=b"[" * 100_000 + b"]" * 100_000))
+    """Whether json raises RecursionError depends on the stack (it did locally on 3.13 and 3.15,
+    not on the CI runner's 3.15, measured): either way the client reports a protocol error."""
+    nested = b"[" * 100_000 + b"]" * 100_000
+
+    def handler(request):
+        if request.url.path == "/api/tokens":
+            return httpx.Response(200, json={"token": "t", "expires": "2099-01-01T00:00:00Z"})
+        return httpx.Response(200, content=nested)
+
+    with NpmClient("http://npm.example.org", "pk@example.org", "pw", transport=httpx.MockTransport(handler)) as npm:
+        with pytest.raises(ProviderError) as e:
+            npm.proxy_hosts()
+    assert e.value.kind == PROTOCOL
+
+
+def test_request_json_maps_recursion_error(monkeypatch):
+    """Where json does raise RecursionError, request_json turns it into a protocol error."""
+    def boom(self, **kw):
+        raise RecursionError("too deep")
+
+    monkeypatch.setattr(httpx.Response, "json", boom)
+    c = _client(lambda r: httpx.Response(200, content=b"[]"))
     with pytest.raises(ProviderError) as e:
         request_json(c, "npm", "GET", "/api/x")
     assert e.value.kind == PROTOCOL
@@ -62,3 +84,23 @@ def test_announced_size_is_refused_before_reading(monkeypatch):
     with pytest.raises(ProviderError):
         request_json(c, "npm", "GET", "/api/x")
     assert read == []
+
+
+def test_identity_is_asked_and_packed_answers_are_refused():
+    import gzip
+    seen = []
+
+    def handler(request):
+        seen.append(request.headers.get("accept-encoding"))
+        return httpx.Response(200, content=gzip.compress(b'{"a": 1}'), headers={"content-encoding": "gzip"})
+
+    with pytest.raises(ProviderError) as e:
+        request_json(_client(handler), "npm", "GET", "/api/x")
+    assert e.value.kind == PROTOCOL and seen == ["identity"]
+
+
+def test_bad_content_length_in_an_answer():
+    c = _client(lambda r: httpx.Response(200, content=b"{}", headers={"content-length": "abc"}))
+    with pytest.raises(ProviderError) as e:
+        request_json(c, "npm", "GET", "/api/x")
+    assert e.value.kind == PROTOCOL
