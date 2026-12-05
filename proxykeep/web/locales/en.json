@@ -475,5 +475,8 @@
   "finding.transport_cookie_insecure": "COOKIE_SECURE=false although ProxyKeep serves HTTPS: the session cookie may also travel over plain HTTP",
   "finding.tls_cert_expired": "ProxyKeep's own certificate (TLS_CERT_FILE) expired on {date}",
   "finding.tls_cert_not_yet_valid": "ProxyKeep's own certificate (TLS_CERT_FILE) is valid only from {date}",
-  "finding.tls_cert_expires_soon": "ProxyKeep's own certificate (TLS_CERT_FILE) expires in {days} days ({date}) – renew it and restart ProxyKeep"
+  "finding.tls_cert_expires_soon": "ProxyKeep's own certificate (TLS_CERT_FILE) expires in {days} days ({date}) – renew it and restart ProxyKeep",
+  "overview.alpha_title": "Alpha – test phase.",
+  "overview.alpha_text": "ProxyKeep has not yet been tried in real setups. Try a switch on a host that may fail for a moment first, keep a backup of NPM's /data, and check the result in NPM.",
+  "footer.alpha": "alpha, test phase"
 }
