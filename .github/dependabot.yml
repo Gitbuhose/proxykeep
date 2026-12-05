@@ -1,15 +1,28 @@
-# Keep actions, the base image and Python dependencies current.
+# Keep actions, the base image (digest) and the pinned Python packages (requirements*.txt) current.
+# cooldown: a new release is proposed only after 7 days, so a hijacked release is more likely
+# to be found and pulled before it lands here.
 version: 2
 updates:
   - package-ecosystem: github-actions
     directory: /
     schedule:
       interval: weekly
+    cooldown:
+      default-days: 7
   - package-ecosystem: docker
     directory: /
     schedule:
       interval: weekly
+    cooldown:
+      default-days: 7
   - package-ecosystem: pip
     directory: /
     schedule:
       interval: weekly
+    cooldown:
+      default-days: 7
+    # one pull request for all packages: the three lock files share most pins, and single
+    # pull requests would collide with each other
+    groups:
+      python-packages:
+        patterns: ["*"]

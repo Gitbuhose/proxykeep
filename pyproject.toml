@@ -16,9 +16,14 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-web = ["fastapi>=0.110", "uvicorn>=0.29", "jinja2>=3.1", "python-multipart>=0.0.9"]
+web = [
+    "fastapi>=0.110", "uvicorn>=0.29", "jinja2>=3.1", "python-multipart>=0.0.9",
+    # pulled in by fastapi; 1.46.0 breaks fastapi 0.165.1 (get_logger() signature, measured 2026-12-04).
+    # Remove once the newest fastapi works with the newest opentelemetry-api (check at each fastapi update).
+    "opentelemetry-api!=1.46.0",
+]
 mysql = ["pymysql>=1.1"]   # pure Python, nothing to compile in the slim image
-dev = ["pytest>=8", "ruff>=0.6"]
+dev = ["pytest>=8", "ruff>=0.6", "uv>=0.5", "pyyaml>=6"]   # uv: tools/lock.py; pyyaml: workflow tests
 
 [project.scripts]
 proxykeep = "proxykeep.cli:main"
@@ -51,7 +56,8 @@ ignore = ["S101"]   # assert is fine in tests
 [tool.ruff.lint.per-file-ignores]
 "tests/*" = ["S"]
 "tools/private.py" = ["S603", "S607"]   # runs git, by design
+"tools/lock.py" = ["S603"]              # runs uv, by design
 
 [tool.ruff.lint.isort]
 known-first-party = ["proxykeep"]
-known-local-folder = ["private", "fakes", "webhelp", "certgen", "scenario", "conftest", "switchhelp"]
+known-local-folder = ["private", "lock", "fakes", "webhelp", "certgen", "scenario", "conftest", "switchhelp"]
