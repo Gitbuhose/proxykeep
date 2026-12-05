@@ -128,7 +128,13 @@ def test_hint_for_mysql_over_the_network():
     tls = {"TLS_CERT_FILE": "/a", "TLS_KEY_FILE": "/b"}
     assert _keys(**tls, DATABASE_URL="mysql+pymysql://pk@db.example.org:3306/pk") == ["transport_db_plain"]
     assert _keys(**tls, DATABASE_URL="mysql+pymysql://pk@db.example.org:3306/pk?ssl_ca=/run/ca.pem") == []
+    assert _keys(**tls, DATABASE_URL="mysql+pymysql://pk@db.example.org/pk?charset=utf8mb4&ssl_capath=/c") == []
+    for query in ("charset=utf8mb4", "ssl=false", "ssl_disabled=true", "ssl_ca=/run/ca.pem&ssl_check_hostname=false",
+                  "ssl_ca="):
+        url = f"mysql+pymysql://pk@db.example.org/pk?{query}"
+        assert _keys(**tls, DATABASE_URL=url) == ["transport_db_plain"], query
     assert _keys(**tls, DATABASE_URL="mysql+pymysql://pk@db:3306/pk") == []
+    assert _keys(**tls, DATABASE_URL="mysql+pymysql://pk@/pk?unix_socket=/run/mysqld/mysqld.sock") == []
     assert _keys(**tls, DATABASE_URL="sqlite:////data/x.sqlite") == []
 
 
@@ -278,7 +284,8 @@ def test_serve_refuses_a_wrong_pair(tmp_path):
 
 def test_serve_warns_about_plain_http(tmp_path):
     port = str(_free_port())
-    env = _env(tmp_path, LISTEN_PORT=port, NPM_URL="http://npm.example.org:81")
+    env = _env(tmp_path, LISTEN_PORT=port, NPM_URL="http://npm.example.org:81", DNS_PROVIDER="adguard",
+               ADGUARD_URL="http://adguard:3000")
     server = subprocess.Popen([sys.executable, "-m", "proxykeep", "serve"], env=env,
                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     try:
@@ -293,3 +300,4 @@ def test_serve_warns_about_plain_http(tmp_path):
         out, _ = server.communicate(timeout=10)
     assert "WARNING proxykeep: ProxyKeep is served over plain HTTP" in out
     assert "WARNING proxykeep: NPM is reached over plain HTTP at npm.example.org" in out
+    assert "INFO proxykeep: AdGuard is reached over plain HTTP at adguard, assumed to be a container" in out

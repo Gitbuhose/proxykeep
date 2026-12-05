@@ -17,7 +17,7 @@ import os
 import ssl
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlsplit
 
 from proxykeep.config import ConfigError, Settings
 
@@ -137,9 +137,19 @@ def hints(settings: Settings) -> list[Hint]:
         elif parts.scheme == "https" and not verify:
             out.append(Hint("warn", f"transport_{name}_noverify", {"host": parts.hostname}))
     db = urlsplit(settings.database_url)
-    if db.scheme.startswith("mysql") and locality(db.hostname) == "network" and "ssl" not in db.query.lower():
+    if db.scheme.startswith("mysql") and db.hostname and locality(db.hostname) == "network" \
+            and not mysql_tls_checked(db.query):
         out.append(Hint("warn", "transport_db_plain", {"host": db.hostname}))
     return out
+
+
+def mysql_tls_checked(query: str) -> bool:
+    """The MySQL URL asks for TLS with a CA to check against, and does not switch the check off
+    (SQLAlchemy hands ssl_* to pymysql, measured for ssl_ca)."""
+    params = {k.lower(): v.strip().lower() for k, v in parse_qsl(query, keep_blank_values=True)}
+    if params.get("ssl_disabled") in ("1", "true", "yes") or params.get("ssl_check_hostname") in ("0", "false", "no"):
+        return False
+    return bool(params.get("ssl_ca") or params.get("ssl_capath"))
 
 
 def certificate_hint(info: TlsInfo | None, now: datetime | None = None) -> Hint | None:
