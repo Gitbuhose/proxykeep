@@ -3,6 +3,9 @@
 {% block title %}{{ t('overview.title') }}{% endblock %}
 {% block content %}
 <h1 class="h3 mb-3">{{ t('overview.title') }}</h1>
+<div class="alert alert-warning small" role="note" id="alpha">
+  <strong>{{ t('overview.alpha_title') }}</strong> {{ t('overview.alpha_text') }}
+</div>
 {{ source_errors(inv) }}
 
 <div class="row g-3 mb-4">

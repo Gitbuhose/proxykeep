@@ -7,6 +7,12 @@
 
 # ProxyKeep
 
+> [!WARNING]
+> **Alpha – ProxyKeep is in its test phase.** It works against the automated tests and a
+> test instance of NPM 2.17.1, but it has not yet been tried in real setups. It changes
+> certificates on live proxy hosts: try it on hosts you can afford to lose for a moment,
+> keep a backup of NPM's `/data`, and please report what you find in the issues.
+
 A small companion container for **Nginx Proxy Manager** (NPM) and **AdGuard Home** that
 does what neither interface can:
 
@@ -21,10 +27,10 @@ does what neither interface can:
 
 [Deutsche Kurzfassung](README.de.md)
 
-> **Status:** early development (stage 2 of the [design](docs/design.md) built).
+> **Status:** alpha, in its test phase (stage 2 of the [design](docs/design.md) built).
 > ProxyKeep shows the overview, proxy hosts, certificates and the DNS comparison,
 > uploads an own certificate with key check, switches proxy hosts to it and cleans up
-> expired certificates. Not for production use yet.
+> expired certificates. Not yet tested in real setups.
 
 ## What it shows
 
