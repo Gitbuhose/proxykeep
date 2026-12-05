@@ -36,6 +36,7 @@ so a page view does not sign in again each time.
 
 from __future__ import annotations
 
+import ssl
 import threading
 import time
 from dataclasses import dataclass
@@ -208,7 +209,7 @@ def parse_certificate(item: dict) -> NpmCertificate:
 
 
 class NpmClient:
-    def __init__(self, base_url: str, user: str, password: str, *, verify: bool = True,
+    def __init__(self, base_url: str, user: str, password: str, *, verify: bool | ssl.SSLContext = True,
                  timeout: float | httpx.Timeout = 10.0, transport: httpx.BaseTransport | None = None,
                  tokens: TokenCache | None = None):
         self._user = user
@@ -337,7 +338,7 @@ def version_text(info: dict) -> str:
     return f"{v.get('major', 0)}.{v.get('minor', 0)}.{v.get('revision', 0)}"
 
 
-def check(base_url: str, user: str, password: str, *, verify: bool = True,
+def check(base_url: str, user: str, password: str, *, verify: bool | ssl.SSLContext = True,
           transport: httpx.BaseTransport | None = None) -> list[Check]:
     out: list[Check] = []
     with NpmClient(base_url, user, password, verify=verify, transport=transport) as npm:

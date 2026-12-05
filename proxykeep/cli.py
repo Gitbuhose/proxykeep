@@ -126,12 +126,12 @@ def cmd_check(settings: config.Settings, _args) -> int:
     tr = Translator()
     checks = []
     if settings.npm_configured:
-        checks += npm.check(settings.npm_url, settings.npm_user, settings.npm_password, verify=settings.npm_tls_verify)
+        checks += npm.check(settings.npm_url, settings.npm_user, settings.npm_password, verify=settings.npm_verify)
     else:
         print("npm: not configured")
     if settings.adguard_configured:
         checks += adguard.check(settings.adguard_url, settings.adguard_user, settings.adguard_password,
-                                settings.rewrite_target, verify=settings.adguard_tls_verify)
+                                settings.rewrite_target, verify=settings.adguard_verify)
     elif settings.dns_provider != "none":
         print("dns: not configured")
     for c in checks:

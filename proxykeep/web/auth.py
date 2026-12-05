@@ -137,8 +137,11 @@ class Account:
 
 
 def get_account(conn: Connection, name: str) -> Account | None:
+    """The account with exactly this name. MySQL's collation compares without case and accents
+    (`ádmin` matched `admin`, measured), so the stored name is compared again here: both
+    databases then behave alike, and name variants never reach an account."""
     row = conn.execute(select(account).where(account.c.name == name)).first()
-    if row is None:
+    if row is None or row.name != name:
         return None
     return Account(row.id, row.name, row.password_hash, row.generation)
 

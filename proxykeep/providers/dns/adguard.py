@@ -13,6 +13,8 @@ slowed down and cached.
 
 from __future__ import annotations
 
+import ssl
+
 import httpx
 
 from proxykeep.providers import NOT_FOUND, PROTOCOL, Check, ProviderError, error_check, make_client, request_json
@@ -24,8 +26,8 @@ SYSTEM = "adguard"
 class AdGuard:
     name = "adguard"
 
-    def __init__(self, base_url: str, user: str, password: str, *, verify: bool = True, timeout: float = 10.0,
-                 transport: httpx.BaseTransport | None = None):
+    def __init__(self, base_url: str, user: str, password: str, *, verify: bool | ssl.SSLContext = True,
+                 timeout: float = 10.0, transport: httpx.BaseTransport | None = None):
         self._http = make_client(base_url, verify=verify, timeout=timeout, transport=transport,
                                  auth=httpx.BasicAuth(user, password))
 
@@ -76,7 +78,7 @@ class AdGuard:
         raise NotImplementedError("writing rewrites arrives with stage 3")
 
 
-def check(base_url: str, user: str, password: str, rewrite_target: str | None, *, verify: bool = True,
+def check(base_url: str, user: str, password: str, rewrite_target: str | None, *, verify: bool | ssl.SSLContext = True,
           transport: httpx.BaseTransport | None = None) -> list[Check]:
     out: list[Check] = []
     with AdGuard(base_url, user, password, verify=verify, transport=transport) as ag:

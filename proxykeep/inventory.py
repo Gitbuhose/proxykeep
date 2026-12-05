@@ -141,7 +141,7 @@ def load(settings: Settings, *, tokens: TokenCache | None = None, npm_transport:
     if settings.npm_configured:
         try:
             with NpmClient(settings.npm_url, settings.npm_user, settings.npm_password,
-                           verify=settings.npm_tls_verify, timeout=READ_TIMEOUT, transport=npm_transport,
+                           verify=settings.npm_verify, timeout=READ_TIMEOUT, transport=npm_transport,
                            tokens=tokens) as npm:
                 npm_certs = npm.certificates()
                 hosts = npm.proxy_hosts()
@@ -152,7 +152,7 @@ def load(settings: Settings, *, tokens: TokenCache | None = None, npm_transport:
     if with_dns and settings.adguard_configured:
         try:
             with AdGuard(settings.adguard_url, settings.adguard_user, settings.adguard_password,
-                         verify=settings.adguard_tls_verify, timeout=READ_TIMEOUT, transport=dns_transport) as ag:
+                         verify=settings.adguard_verify, timeout=READ_TIMEOUT, transport=dns_transport) as ag:
                 inv.rewrites = ag.list()
                 inv.dns_ok = True
                 try:

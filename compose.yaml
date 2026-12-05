@@ -32,7 +32,7 @@ services:
       #- tls_key
     read_only: true
     tmpfs:
-      - /tmp
+      - /tmp:size=16m        # RAM of the host: keep it small (ProxyKeep itself writes nothing there)
     cap_drop:
       - ALL
     security_opt:

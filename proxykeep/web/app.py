@@ -10,6 +10,7 @@ before it listens.
 
 from __future__ import annotations
 
+import ipaddress
 import logging
 import re
 import secrets
@@ -31,6 +32,7 @@ from fastapi.templating import Jinja2Templates
 from sqlalchemy import Engine
 from sqlalchemy.exc import IntegrityError
 from starlette.concurrency import run_in_threadpool
+from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from proxykeep import (
     __version__,
@@ -55,7 +57,7 @@ from proxykeep.resolver import Resolver
 from proxykeep.secret import Secret
 from proxykeep.web import auth
 from proxykeep.web.i18n import LANGS, Translator, pick_lang
-from proxykeep.web.security import SecurityHeaders, same_origin
+from proxykeep.web.security import BodyLimit, SecurityHeaders, same_origin
 
 log = logging.getLogger("proxykeep.web")
 
@@ -66,6 +68,7 @@ REFRESH_AFTER = 300          # re-issue the session cookie at most every 5 minut
 # The upload form: four fields of at most 64 KiB, URL-encoded (a few characters grow to
 # three). Anything bigger is refused before it is read.
 UPLOAD_MAX_BODY = 512 * 1024
+FORM_MAX_BODY = 64 * 1024        # every other form: a few short fields
 UPLOAD_FIELDS = ("csrf_token", "name", "certificate", "chain", "key")
 DATE_PARAMS = {"date", "current", "until"}
 ISO_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}([+-]\d{2}:\d{2})?$")
@@ -121,6 +124,18 @@ def _startup(settings: Settings, engine: Engine | None) -> tuple[Engine, str | N
     return engine, code
 
 
+def throttle_address(ip: str) -> str:
+    try:
+        addr = ipaddress.ip_address(ip)
+    except ValueError:
+        return ip
+    if addr.version == 4:
+        return str(addr)
+    if addr.ipv4_mapped is not None:
+        return str(addr.ipv4_mapped)
+    return str(ipaddress.ip_network(f"{addr}/64", strict=False))
+
+
 def create_app(settings: Settings, engine: Engine | None = None, *,
                npm_transport: httpx.BaseTransport | None = None,
                dns_transport: httpx.BaseTransport | None = None, resolver: Resolver | None = None,
@@ -152,6 +167,16 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
                   lifespan=lifespan)
     app.state.pk = state
     app.add_middleware(SecurityHeaders)
+    # outermost: before any route or form parsing (the upload route reads its body itself and
+    # gives its own message up to UPLOAD_MAX_BODY; twice that is refused here)
+    app.add_middleware(BodyLimit, default=FORM_MAX_BODY, per_path={"/certificates/upload": 2 * UPLOAD_MAX_BODY})
+    if settings.allowed_hosts:
+        # against DNS rebinding: a foreign name pointed at ProxyKeep's address gets 400. Loopback and
+        # LISTEN_HOST stay allowed for the health check.
+        # Starlette compares IPv6 hosts with their brackets ("[::1]", measured)
+        names = [*settings.allowed_hosts, "127.0.0.1", "localhost", "::1", settings.listen_host]
+        names = [f"[{n}]" if ":" in n else n for n in names]
+        app.add_middleware(TrustedHostMiddleware, allowed_hosts=names, www_redirect=False)
     static_dir = resources.files("proxykeep.web") / "static"
     app.mount("/static", StaticFiles(directory=str(static_dir)), name="static")
     templates = Jinja2Templates(directory=str(resources.files("proxykeep.web") / "templates"))
@@ -171,6 +196,11 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
 
     def client_ip(request: Request) -> str:
         return request.client.host if request.client else "unknown"
+
+    def brake_key(ip: str) -> str:
+        """The address the sign-in brake counts: an IPv6 address by its /64, since one device
+        usually holds a whole /64 and could take a fresh address for every attempt."""
+        return f"ip:{throttle_address(ip)}"
 
     def current(request: Request) -> tuple[auth.Session, auth.Account] | None:
         s = state.signer.load(request.cookies.get(SESSION_COOKIE))
@@ -405,7 +435,7 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
 
     def open_npm() -> npm_provider.NpmClient:
         return npm_provider.NpmClient(settings.npm_url, settings.npm_user, settings.npm_password,
-                                      verify=settings.npm_tls_verify, timeout=WRITE_TIMEOUT,
+                                      verify=settings.npm_verify, timeout=WRITE_TIMEOUT,
                                       transport=state.npm_transport, tokens=state.tokens)
 
     def upload_work(request: Request, sess, data: dict[str, str], key: Secret) -> Response:
@@ -488,14 +518,14 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
         checks: list[Check] = []
         if settings.npm_configured:
             checks += npm_provider.check(settings.npm_url, settings.npm_user, settings.npm_password,
-                                         verify=settings.npm_tls_verify, transport=state.npm_transport)
+                                         verify=settings.npm_verify, transport=state.npm_transport)
         else:
             checks.append(Check("npm", "config", "unknown", "detail.not_configured"))
         if settings.dns_provider == "none":
             checks.append(Check("dns", "config", "unknown", "detail.dns.disabled"))
         elif settings.adguard_configured:
             checks += adguard_provider.check(settings.adguard_url, settings.adguard_user, settings.adguard_password,
-                                             settings.rewrite_target, verify=settings.adguard_tls_verify,
+                                             settings.rewrite_target, verify=settings.adguard_verify,
                                              transport=state.dns_transport)
         else:
             checks.append(Check("dns", "config", "unknown", "detail.not_configured"))
@@ -541,7 +571,7 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
     def runner() -> switch.Runner:
         def open_npm():
             return npm_provider.NpmClient(settings.npm_url, settings.npm_user, settings.npm_password,
-                                          verify=settings.npm_tls_verify, timeout=WRITE_TIMEOUT,
+                                          verify=settings.npm_verify, timeout=WRITE_TIMEOUT,
                                           transport=state.npm_transport, tokens=state.tokens)
         return switch.Runner(engine, open_npm, state.probe, settings.probe_target, sleep=state.sleep)
 
@@ -741,13 +771,13 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
             return render(request, "setup.html", {"name": name, "error": error, "error_params": params},
                           status=status, pre=pre)
 
-        wait = state.throttle.attempt(f"ip:{ip}")          # booked as a failure until it succeeds
+        wait = state.throttle.attempt(brake_key(ip))          # booked as a failure until it succeeds
         if wait > 0:
             return again("error.wait", 429, seconds=int(wait) + 1)
         if not auth.check_setup_code(code, state.setup_code):
             auth.log_failure(ip, "(setup)")
             return again("error.setup_code", 401)
-        state.throttle.succeeded(f"ip:{ip}")               # right code: typos below cost no waiting
+        state.throttle.succeeded(brake_key(ip))               # right code: typos below cost no waiting
         if not USER_RE.match(name):
             return again("error.user_name")
         if password != confirm:
@@ -786,7 +816,7 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
             return forbidden(request)
         ip = client_ip(request)
         name = name.strip()[:64]
-        keys = (f"ip:{ip}", f"user:{name.lower()}")
+        keys = (brake_key(ip), f"user:{name.lower()}")
         wait = state.throttle.attempt(*keys)                # booked as a failure until it succeeds
         if wait > 0:
             return render(request, "login.html", {"name": name, "error": "error.wait",
