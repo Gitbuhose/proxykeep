@@ -146,6 +146,10 @@ def get_account(conn: Connection, name: str) -> Account | None:
     return Account(row.id, row.name, row.password_hash, row.generation)
 
 
+class SpellingError(AuthError):
+    """The user name exists in another spelling (MySQL)."""
+
+
 def stored_spelling(conn: Connection, name: str) -> str | None:
     """The stored name the database itself considers equal to `name` (on MySQL also another
     spelling of it), or None."""
@@ -158,7 +162,7 @@ def refuse_other_spelling(conn: Connection, name: str) -> None:
     with a traceback, changing it would change the first. Say so plainly instead."""
     stored = stored_spelling(conn, name)
     if stored is not None and stored != name:
-        raise AuthError(f"an account exists as {stored!r}; write the user name exactly like that")
+        raise SpellingError(f"an account exists as {stored!r}; write the user name exactly like that")
 
 
 def has_account(conn: Connection) -> bool:

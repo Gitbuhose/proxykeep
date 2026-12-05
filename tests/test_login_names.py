@@ -44,3 +44,22 @@ def test_other_spelling_of_the_env_admin(client):
         assert auth.sync_env_admin(engine, "Admin", good) == "created"
     with engine.connect() as conn:
         assert auth.get_account(conn, "admin").name == "admin"
+
+
+def test_start_names_admin_user_for_another_spelling(settings_factory, monkeypatch, capsys):
+    """The start-up message names ADMIN_USER, not ADMIN_PASSWORD_HASH (only MySQL has the case)."""
+    import uvicorn
+
+    from proxykeep import cli, config
+    settings = settings_factory(DNS_PROVIDER="none")
+    if not settings.database_url.startswith("mysql"):
+        pytest.skip("only MySQL treats Admin and admin as one name")
+    setup_account(make_client(settings))
+    good = auth.hash_password("another-long-password")
+    env_settings = settings_factory(DNS_PROVIDER="none", ADMIN_USER="Admin", ADMIN_PASSWORD_HASH=good)
+    monkeypatch.setattr(config, "load", lambda *a, **k: env_settings)
+    started = []
+    monkeypatch.setattr(uvicorn, "run", lambda *a, **k: started.append(1))     # never serve in a test
+    assert cli.main(["serve"]) == cli.EXIT_CONFIG
+    assert started == []
+    assert "configuration error: ADMIN_USER: an account exists as 'admin'" in capsys.readouterr().err

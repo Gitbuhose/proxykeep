@@ -204,9 +204,10 @@ def main(argv: list[str] | None = None) -> int:
         print(f"configuration error: {exc}", file=sys.stderr)
         return EXIT_CONFIG
     except ValueError as exc:
-        from proxykeep.web.auth import AuthError
-        if isinstance(exc, AuthError):            # e.g. a mangled ADMIN_PASSWORD_HASH
-            print(f"configuration error: ADMIN_PASSWORD_HASH: {exc}", file=sys.stderr)
+        from proxykeep.web.auth import AuthError, SpellingError
+        if isinstance(exc, AuthError):            # a mangled ADMIN_PASSWORD_HASH, or ADMIN_USER in another spelling
+            variable = "ADMIN_USER" if isinstance(exc, SpellingError) else "ADMIN_PASSWORD_HASH"
+            print(f"configuration error: {variable}: {exc}", file=sys.stderr)
             return EXIT_CONFIG
         raise
     except Exception as exc:

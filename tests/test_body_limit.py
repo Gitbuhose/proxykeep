@@ -70,5 +70,6 @@ def test_multipart_variants_and_double_content_type(client):
     r = client.post("/login", content="user=a", headers=[("Content-Type", "multipart/form-data; boundary=x"),
                                                          ("Content-Type", "application/x-www-form-urlencoded")])
     assert r.status_code == 400 and r.text == "Bad Request"          # refused here, before Starlette parses
-    r = client.post("/login", content="", headers={"Content-Type": "Application/X-WWW-Form-URLencoded; charset=UTF-8"})
-    assert r.status_code != 415
+    r = client.post("/login", content="user=a",
+                    headers={"Content-Type": "Application/X-WWW-Form-URLencoded; charset=UTF-8"})
+    assert r.status_code != 415                                        # a body, so the type is checked
