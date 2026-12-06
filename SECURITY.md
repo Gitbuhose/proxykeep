@@ -23,7 +23,9 @@ Until version 1.0, only the newest release and `main` receive fixes.
 - Credentials come only from environment variables or `*_FILE` secret files.
 - Every request that changes data needs a signed-in session (or, for sign-in and setup, a
   pre-sign-in cookie), a per-form token and a matching `Origin` (or `Referer`) header. The
-  only exception is the language switch, which sets a cookie and nothing else.
+  only exceptions are the language switch, which sets a cookie and nothing else, and
+  `?fresh=1` on the DNS page, which only empties the resolver cache.
+- Request bodies must be URL-encoded forms and small; this is checked before any route.
 - Failed sign-ins are slowed down per address and per user name; signing out ends all
   sessions of the account.
 - The container runs as an unprivileged user and writes only to `/data`.

@@ -32,6 +32,68 @@ class SecurityHeaders(BaseHTTPMiddleware):
         return response
 
 
+class BodyLimit:
+    """Before every route, also before sign-in and token checks: a request with a body must be
+    a URL-encoded form and small. ProxyKeep's forms are all URL-encoded; refusing everything
+    else keeps Starlette's multipart parser, which spools file parts to /tmp without a size
+    limit (measured: 50 MiB to /login were accepted), from ever running. The body is read here,
+    in memory, and handed on unchanged."""
+
+    def __init__(self, app, default: int, per_path: dict[str, int] | None = None):
+        self.app, self.default, self.per_path = app, default, per_path or {}
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http" or scope["method"] in ("GET", "HEAD", "OPTIONS"):
+            await self.app(scope, receive, send)
+            return
+        raw = [(k.decode("latin-1").lower(), v.decode("latin-1")) for k, v in scope["headers"]]
+        if sum(1 for k, _ in raw if k == "content-type") > 1:      # Starlette would read the first,
+            await _plain(send, 400, "Bad Request")                  # this check the last
+            return
+        headers = dict(raw)
+        limit = self.per_path.get(scope["path"], self.default)
+        length = headers.get("content-length", "").strip()
+        if length and not length.isdigit():
+            await _plain(send, 400, "Bad Request")
+            return
+        has_body = (length not in ("", "0")) or "transfer-encoding" in headers
+        kind = headers.get("content-type", "").split(";")[0].strip().lower()
+        if has_body and kind != "application/x-www-form-urlencoded":
+            await _plain(send, 415, "Unsupported Media Type")
+            return
+        if length and int(length) > limit:
+            await _plain(send, 413, "Content Too Large")
+            return
+        body = bytearray()
+        while True:
+            message = await receive()
+            if message["type"] == "http.disconnect":
+                return
+            body += message.get("body", b"")
+            if len(body) > limit:
+                await _plain(send, 413, "Content Too Large")
+                return
+            if not message.get("more_body", False):
+                break
+        handed = False
+
+        async def replay():
+            nonlocal handed
+            if not handed:
+                handed = True
+                return {"type": "http.request", "body": bytes(body), "more_body": False}
+            return await receive()
+
+        await self.app(scope, replay, send)
+
+
+async def _plain(send, status: int, text: str) -> None:
+    headers = [(b"content-type", b"text/plain; charset=utf-8"), (b"cache-control", b"no-store")]
+    headers += [(k.lower().encode(), v.encode()) for k, v in HEADERS.items()]
+    await send({"type": "http.response.start", "status": status, "headers": headers})
+    await send({"type": "http.response.body", "body": text.encode()})
+
+
 def _netloc(scheme: str, netloc: str) -> str:
     netloc = netloc.lower()
     for default in ((":80", "http"), (":443", "https")):

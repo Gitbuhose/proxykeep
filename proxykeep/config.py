@@ -9,8 +9,11 @@ someone without AdGuard leaves that one empty). Values are never logged; `Settin
 
 from __future__ import annotations
 
+import functools
+import ipaddress
 import os
 import re
+import ssl
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from urllib.parse import urlsplit
@@ -19,6 +22,7 @@ SECRET_NAMES = ("NPM_PASSWORD", "ADGUARD_PASSWORD", "DATABASE_PASSWORD", "APP_SE
 DNS_PROVIDERS = ("adguard", "none")
 DB_MIGRATE_MODES = ("auto", "off")
 COOKIE_SECURE_MODES = ("auto", "true", "false")
+HOST_RE = re.compile(r"^(\*\.)?[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?$")
 DOMAIN_RE = re.compile(r"^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$")
 USER_RE = re.compile(r"^[A-Za-z0-9._@-]{1,64}$")
 
@@ -134,6 +138,7 @@ class Settings:
 
     listen_host: str = "0.0.0.0"   # noqa: S104 - the container is reached on its own port
     listen_port: int = 8080
+    allowed_hosts: tuple[str, ...] = ()   # Host header names ProxyKeep answers to (empty: any)
     tls_cert_file: str | None = None   # serve HTTPS: certificate (chain) and its key, as files
     tls_key_file: str | None = None
     tz: str = "UTC"
@@ -141,6 +146,15 @@ class Settings:
     @property
     def tls_enabled(self) -> bool:
         return bool(self.tls_cert_file and self.tls_key_file)
+
+    @property
+    def npm_verify(self) -> bool | ssl.SSLContext:
+        """For httpx: no check, or the system CAs plus EXTRA_CA_FILE."""
+        return verify_context(self.extra_ca_file) if self.npm_tls_verify else False
+
+    @property
+    def adguard_verify(self) -> bool | ssl.SSLContext:
+        return verify_context(self.extra_ca_file) if self.adguard_tls_verify else False
 
     @property
     def npm_configured(self) -> bool:
@@ -161,6 +175,29 @@ class Settings:
     def adguard_configured(self) -> bool:
         return self.dns_provider == "adguard" and bool(self.adguard_url and self.adguard_user
                                                        and self.adguard_password)
+
+
+@functools.lru_cache(maxsize=4)
+def verify_context(extra_ca_file: str | None) -> bool | ssl.SSLContext:
+    """True (httpx's default store) without EXTRA_CA_FILE; else a context trusting the system
+    CAs and the file's certificates. An unreadable file leaves the system CAs only: a server
+    with an own CA then fails the check, which is the safe side (the chain check logs why)."""
+    if not extra_ca_file:
+        return True
+    context = ssl.create_default_context()       # system CAs, as the chain check uses them
+    try:
+        context.load_verify_locations(cafile=extra_ca_file)
+    except (OSError, ssl.SSLError):
+        pass
+    return context
+
+
+def _is_ip(text: str) -> bool:
+    try:
+        ipaddress.ip_address(text)
+    except ValueError:
+        return False
+    return True
 
 
 def load(env: Mapping[str, str] | None = None) -> Settings:
@@ -188,6 +225,12 @@ def load(env: Mapping[str, str] | None = None) -> Settings:
         ZoneInfo(tz)
     except Exception:
         raise ConfigError(f"TZ: unknown time zone {tz!r}") from None
+
+    allowed_hosts = tuple(h.strip().lower().strip("[]") for h in (env.get("ALLOWED_HOSTS") or "").split(",")
+                          if h.strip())
+    for h in allowed_hosts:
+        if not (HOST_RE.match(h) or _is_ip(h)):
+            raise ConfigError(f"ALLOWED_HOSTS: {h!r} is no host name or address (a leading *. is allowed)")
 
     tls_cert = (env.get("TLS_CERT_FILE") or "").strip() or None
     tls_key = (env.get("TLS_KEY_FILE") or "").strip() or None
@@ -224,6 +267,7 @@ def load(env: Mapping[str, str] | None = None) -> Settings:
         session_max_days=_int(env, "SESSION_MAX_DAYS", 7, 1, 90),
         listen_host=(env.get("LISTEN_HOST") or "0.0.0.0").strip(),  # noqa: S104
         listen_port=_int(env, "LISTEN_PORT", 8080, 1, 65535),
+        allowed_hosts=allowed_hosts,
         tls_cert_file=tls_cert,
         tls_key_file=tls_key,
         tz=tz,

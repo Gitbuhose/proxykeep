@@ -137,10 +137,32 @@ class Account:
 
 
 def get_account(conn: Connection, name: str) -> Account | None:
+    """The account with exactly this name. MySQL's collation compares without case and accents
+    (`ádmin` matched `admin`, measured), so the stored name is compared again here: both
+    databases then behave alike, and name variants never reach an account."""
     row = conn.execute(select(account).where(account.c.name == name)).first()
-    if row is None:
+    if row is None or row.name != name:
         return None
     return Account(row.id, row.name, row.password_hash, row.generation)
+
+
+class SpellingError(AuthError):
+    """The user name exists in another spelling (MySQL)."""
+
+
+def stored_spelling(conn: Connection, name: str) -> str | None:
+    """The stored name the database itself considers equal to `name` (on MySQL also another
+    spelling of it), or None."""
+    row = conn.execute(select(account.c.name).where(account.c.name == name)).first()
+    return row.name if row is not None else None
+
+
+def refuse_other_spelling(conn: Connection, name: str) -> None:
+    """MySQL's unique index treats `Admin` and `admin` as one name: creating the second would fail
+    with a traceback, changing it would change the first. Say so plainly instead."""
+    stored = stored_spelling(conn, name)
+    if stored is not None and stored != name:
+        raise SpellingError(f"an account exists as {stored!r}; write the user name exactly like that")
 
 
 def has_account(conn: Connection) -> bool:
@@ -181,6 +203,7 @@ def sync_env_admin(engine: Engine, name: str, password_hash: str | None) -> str:
     with engine.begin() as conn:
         acc = get_account(conn, name)
         if acc is None:
+            refuse_other_spelling(conn, name)
             create_account(conn, name, password_hash)
             return "created"
         if not _same(acc.password_hash, password_hash):

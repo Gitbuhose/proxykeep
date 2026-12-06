@@ -19,7 +19,7 @@ three things neither interface can:
 2. **Create a proxy host and its DNS rewrite in one step** – plus a comparison showing
    where NPM and DNS have drifted apart.
 3. **Later: certificates via ACME with external account binding** (bought certificates
-   from providers such as IONOS, Sectigo, ZeroSSL) fetched and rolled out automatically.
+   from commercial CAs such as Sectigo or ZeroSSL) fetched and rolled out automatically.
 
 ## Why another tool
 
@@ -493,8 +493,8 @@ NPM refuses the other because a redirection host the user cannot see uses it.
    the maintainer's own NPM and AdGuard first, then the repository goes **public**.
 3. **Create host with DNS rewrite**, buttons in the comparison (create, switch, delete).
 4. **ACME with EAB:** certificate via DNS-01 (`acme` library, DNS providers as building
-   blocks, IONOS first), rolled out automatically on a timer. Long completion times
-   (measured at IONOS: ~25 min) must work.
+   blocks, one commercial CA first), rolled out automatically on a timer. Long completion
+   times (measured at a commercial CA: ~25 min) must work.
 5. **LXC installation**, official: guide, systemd unit, update path, run once in CI in a
    Debian/Ubuntu container.
 6. *(optional)* more DNS providers, expiry warnings by webhook (Home Assistant, ntfy,
@@ -556,7 +556,7 @@ NPM refuses the other because a redirection host the user cannot see uses it.
 - AdGuard: `/control/rewrite/settings` (global switch) exists only in newer versions
   (404 before); older versions return rewrites without `enabled`.
 - AdGuard has no permission levels → store its credentials only as a secret.
-- ACME at IONOS: completion ~25 min, only one order at a time (`400 serverInternal` for
+- ACME with EAB at a commercial CA: completion ~25 min, only one order at a time (`400 serverInternal` for
   the second), certbot gives up after 90 s and loses the key → create key and CSR
   yourself.
 
@@ -611,6 +611,31 @@ NPM refuses the other because a redirection host the user cannot see uses it.
   every user gives a warning in the log. Running behind an own TLS proxy is
   possible but documented with its limit (one client address for everyone); trusting
   proxy headers stays for later.
+- **Hardening from the security review** (2026-12-05):
+  - Request bodies: an outer ASGI layer accepts only URL-encoded forms (415 otherwise)
+    and at most 64 KiB (the upload route twice its own 512 KiB), read in memory before
+    any route. Starlette's multipart parser never runs, so nothing spools to `/tmp`
+    (measured before: 50 MiB to `/login` were accepted). `/tmp` is a 16 MiB tmpfs in
+    `compose.yaml`.
+  - Account names are compared exactly also on MySQL (its collation ignores case and
+    accents): name variants never reach an account, so the per-name brake cannot be
+    sidestepped with them.
+  - `ALLOWED_HOSTS` (optional) refuses foreign `Host` names (DNS rebinding); loopback and
+    `LISTEN_HOST` stay allowed for the health check.
+  - `EXTRA_CA_FILE` also counts for HTTPS to NPM and AdGuard (system CAs plus the file;
+    unreadable file → system CAs only, the check stays on).
+  - Answers from NPM/AdGuard: asked uncompressed (`Accept-Encoding: identity`; a packed
+    answer is a protocol error, since it would be unpacked before counting), at most
+    16 MiB, deeply nested JSON is a protocol error (whether `json` raises depends on the
+    stack: it did locally, not on the CI runner – the client's type check catches both).
+  - Two `Content-Type` headers in a request are refused (Starlette reads the first, the
+    body check the last).
+  - An `ADMIN_USER` or `set-password` name that MySQL's unique index treats as an existing
+    account in another spelling is a clear error, not a traceback or a change of that account.
+  - The sign-in brake counts IPv6 addresses by their /64.
+  - CI: a version tag publishes an image only if its commit is in `main`. This guards
+    against mistakes; someone with write access could remove the step in the tagged
+    commit, which the tag ruleset (`v*`, maintainers only) covers.
 - **First start:** setup page protected by a setup code from the container log.
 - **Switch runs in the background** (decided 2026-12-03, instead of the request as in
   HomeKeep): the run page refreshes itself (`<meta http-equiv="refresh">`, no script).

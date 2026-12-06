@@ -22,7 +22,7 @@ does what neither interface can:
 2. **Create a proxy host and its DNS rewrite together**, and show where NPM and DNS have
    drifted apart.
 3. **Later: fetch certificates via ACME with external account binding** (bought
-   certificates from providers such as IONOS, Sectigo or ZeroSSL) and roll them out
+   certificates from commercial CAs such as Sectigo or ZeroSSL) and roll them out
    automatically.
 
 [Deutsche Kurzfassung](README.de.md)
@@ -143,6 +143,13 @@ With a MySQL container in the same stack, also fetch `compose.mysql.yaml`, add
   carries the database password and the stored password hash.
 - **Do not expose ProxyKeep to the internet.** It can change your proxy, your DNS and
   your certificates.
+- **Give ProxyKeep its own host name and set `ALLOWED_HOSTS` to it.** Browsers send a
+  cookie to every port of a host name, so a neighbouring application on the same name
+  could receive ProxyKeep's session cookie. `ALLOWED_HOSTS` also refuses requests that
+  reach ProxyKeep through a foreign name (DNS rebinding).
+- **`APP_SECRET` and backups of `/data` are worth as much as your password:** whoever has
+  the secret can sign a session cookie. Keep `.env` at mode 600 (or use
+  `APP_SECRET_FILE`) and store backups of the volume privately.
 - **Give ProxyKeep its own NPM user**, not an administrator: permissions "Proxy Hosts" and
   "Certificates" set to *manage*, visibility *All Items*. Accounts with two-factor
   sign-in cannot be used through the API.
@@ -178,7 +185,8 @@ them all with comments. Passwords can be given as files (`NPM_PASSWORD_FILE`,
 | --- | --- | --- |
 | `NPM_URL`, `NPM_USER` | – | NPM admin URL (port 81) and the ProxyKeep user's e-mail |
 | `NPM_TLS_PROBE` | host of `NPM_URL`, port 443 | where the TLS probe of a switch connects (`host:port`), or `off` |
-| `EXTRA_CA_FILE` | – | PEM file with your own CA(s), trusted in the chain check besides the system CAs |
+| `EXTRA_CA_FILE` | – | PEM file with your own CA(s), trusted besides the system CAs in the chain check and for HTTPS to NPM and AdGuard (certificates need key identifiers, as Python checks strictly; read at start) |
+| `ALLOWED_HOSTS` | – | comma-separated host names (or addresses) ProxyKeep answers to, `*.` allowed; others get 400. Loopback stays allowed for the health check |
 | `DNS_PROVIDER` | `adguard` | `adguard` or `none` |
 | `ADGUARD_URL`, `ADGUARD_USER` | – | AdGuard Home web interface and user |
 | `DOMAINS` | – | your domains, comma-separated |

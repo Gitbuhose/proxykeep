@@ -109,6 +109,11 @@ def cmd_set_password(settings: config.Settings, args) -> int:
         print(f"error: {exc}", file=sys.stderr)
         return 1
     with engine.begin() as conn:
+        try:
+            auth.refuse_other_spelling(conn, name)
+        except auth.AuthError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
         if auth.set_password_hash(conn, name, pw_hash):
             print(f"password of {name!r} changed; all its sessions have ended")
         else:
@@ -126,12 +131,12 @@ def cmd_check(settings: config.Settings, _args) -> int:
     tr = Translator()
     checks = []
     if settings.npm_configured:
-        checks += npm.check(settings.npm_url, settings.npm_user, settings.npm_password, verify=settings.npm_tls_verify)
+        checks += npm.check(settings.npm_url, settings.npm_user, settings.npm_password, verify=settings.npm_verify)
     else:
         print("npm: not configured")
     if settings.adguard_configured:
         checks += adguard.check(settings.adguard_url, settings.adguard_user, settings.adguard_password,
-                                settings.rewrite_target, verify=settings.adguard_tls_verify)
+                                settings.rewrite_target, verify=settings.adguard_verify)
     elif settings.dns_provider != "none":
         print("dns: not configured")
     for c in checks:
@@ -199,9 +204,10 @@ def main(argv: list[str] | None = None) -> int:
         print(f"configuration error: {exc}", file=sys.stderr)
         return EXIT_CONFIG
     except ValueError as exc:
-        from proxykeep.web.auth import AuthError
-        if isinstance(exc, AuthError):            # e.g. a mangled ADMIN_PASSWORD_HASH
-            print(f"configuration error: ADMIN_PASSWORD_HASH: {exc}", file=sys.stderr)
+        from proxykeep.web.auth import AuthError, SpellingError
+        if isinstance(exc, AuthError):            # a mangled ADMIN_PASSWORD_HASH, or ADMIN_USER in another spelling
+            variable = "ADMIN_USER" if isinstance(exc, SpellingError) else "ADMIN_PASSWORD_HASH"
+            print(f"configuration error: {variable}: {exc}", file=sys.stderr)
             return EXIT_CONFIG
         raise
     except Exception as exc:

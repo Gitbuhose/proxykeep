@@ -10,6 +10,7 @@ Rules for every client:
 
 from __future__ import annotations
 
+import ssl
 import time
 from dataclasses import dataclass, field
 
@@ -47,16 +48,44 @@ def error_check(area: str, name: str, exc: ProviderError) -> Check:
     return Check(area, name, "fail", f"err.{exc.kind}", {"status": exc.status or ""})
 
 
-def make_client(base_url: str, *, verify: bool, timeout: float,
+def make_client(base_url: str, *, verify: bool | ssl.SSLContext, timeout: float,
                 transport: httpx.BaseTransport | None, auth=None) -> httpx.Client:
     return httpx.Client(base_url=base_url, timeout=timeout, verify=verify, transport=transport, auth=auth,
-                        follow_redirects=False, trust_env=False, headers={"User-Agent": USER_AGENT})
+                        follow_redirects=False, trust_env=False,
+                        # uncompressed answers only, so the size limit counts what reaches the memory
+                        headers={"User-Agent": USER_AGENT, "Accept-Encoding": "identity"})
+
+
+MAX_ANSWER = 16 * 1024 * 1024    # bytes of one answer from NPM or AdGuard; a larger one is refused
+
+
+def _read_limited(client: httpx.Client, system: str, method: str, path: str, **kw) -> httpx.Response:
+    """Send and read the answer, at most MAX_ANSWER bytes (a broken or hostile server could
+    otherwise fill the memory)."""
+    request = client.build_request(method, path, **kw)
+    resp = client.send(request, stream=True)
+    try:
+        if resp.headers.get("content-encoding", "identity").strip().lower() not in ("identity", ""):
+            raise ProviderError(system, PROTOCOL, resp.status_code)     # asked for identity: a packed answer
+        length = (resp.headers.get("content-length") or "0").strip()  # would be unpacked before counting
+        if not length.isdigit() or int(length) > MAX_ANSWER:
+            raise ProviderError(system, PROTOCOL, resp.status_code)
+        body, size = [], 0
+        for chunk in resp.iter_bytes():
+            size += len(chunk)
+            if size > MAX_ANSWER:
+                raise ProviderError(system, PROTOCOL, resp.status_code)
+            body.append(chunk)
+    finally:
+        resp.close()
+    headers = [(k, v) for k, v in resp.headers.multi_items() if k.lower() not in ("content-encoding", "content-length")]
+    return httpx.Response(resp.status_code, headers=headers, content=b"".join(body), request=request)
 
 
 def _send(client: httpx.Client, system: str, method: str, path: str, **kw) -> tuple[httpx.Response, int]:
     start = time.monotonic()
     try:
-        resp = client.request(method, path, **kw)
+        resp = _read_limited(client, system, method, path, **kw)
     except httpx.TimeoutException:
         raise ProviderError(system, TIMEOUT) from None
     except httpx.ConnectError as exc:
@@ -83,7 +112,7 @@ def request_json(client: httpx.Client, system: str, method: str, path: str, **kw
     resp, ms = _send(client, system, method, path, **kw)
     try:
         return resp.json(), ms
-    except ValueError:
+    except (ValueError, RecursionError):           # RecursionError: deeply nested JSON (measured)
         raise ProviderError(system, PROTOCOL, resp.status_code) from None
 
 

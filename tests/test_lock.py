@@ -303,3 +303,31 @@ def test_pypi_errors_are_one_line(monkeypatch):
     with pytest.raises(lock.LockError, match=r"^six==1\.17\.0: PyPI not reachable \(URLError, 3 attempts\)$"):
         lock._pypi_hashes("six", "1.17.0", attempts=3, pause=0)
     assert len(calls) == 3
+
+
+def test_tags_publish_only_commits_in_main():
+    """A tag on a commit outside main would otherwise publish an image of unreviewed code."""
+    steps = _workflow()["jobs"]["image"]["steps"]
+    names = [s.get("name", s.get("uses", "")) for s in steps]
+    check = names.index("A version tag publishes only a commit that is in main")
+    login = next(i for i, s in enumerate(steps) if s.get("uses", "").startswith("docker/login-action@"))
+    assert check < login
+    step = steps[check]
+    assert step["if"] == "startsWith(github.ref, 'refs/tags/')"
+    assert "compare/main...$GITHUB_SHA" in step["run"] and "exit 1" in step["run"]
+
+
+@pytest.mark.parametrize(("status", "ok"), [("identical", True), ("behind", True), ("ahead", False),
+                                             ("diverged", False)])
+def test_tag_step_logic(tmp_path, status, ok):
+    """Run the step's script with a stand-in `gh` that answers the compare status."""
+    import subprocess
+    step = next(s for s in _workflow()["jobs"]["image"]["steps"]
+                if s.get("name") == "A version tag publishes only a commit that is in main")
+    gh = tmp_path / "gh"
+    gh.write_text(f"#!/bin/sh\necho {status}\n")
+    gh.chmod(0o755)
+    r = subprocess.run(["bash", "-e", "-c", step["run"]], capture_output=True, text=True,
+                       env={"PATH": f"{tmp_path}:/usr/bin:/bin", "GITHUB_REPOSITORY": "gitbuhose/proxykeep",
+                            "GITHUB_SHA": "0" * 40})
+    assert (r.returncode == 0) is ok, r.stdout + r.stderr
