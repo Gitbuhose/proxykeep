@@ -232,7 +232,11 @@ class NpmClient:
         self._token: str | None = None
         self._tokens = tokens
         self._key = (base_url, user)
-        self._http = make_client(base_url, verify=verify, timeout=timeout, transport=transport)
+        # No keep-alive: every change to a host reloads NPM's nginx, which also serves the
+        # admin port, and the old nginx worker closes an idle kept-alive connection without
+        # reading a request already on its way ("server disconnected", measured). A new
+        # connection is served to the end.
+        self._http = make_client(base_url, verify=verify, timeout=timeout, transport=transport, keepalive=False)
 
     def __enter__(self) -> NpmClient:
         return self

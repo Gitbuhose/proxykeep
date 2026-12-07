@@ -34,6 +34,9 @@ from proxykeep import config, tlsprobe
 from proxykeep.providers.npm import NpmClient
 from proxykeep.web.app import create_app
 
+# Every change to a host reloads NPM's nginx, which drops idle kept-alive connections to the
+# admin port (see docs/design.md): one connection per request, as in ProxyKeep.
+NO_KEEPALIVE = httpx.Limits(max_keepalive_connections=0)
 URL = os.environ.get("PROXYKEEP_LIVE_NPM_URL")
 TLS = os.environ.get("PROXYKEEP_LIVE_NPM_TLS", "")
 pytestmark = pytest.mark.skipif(not URL, reason="PROXYKEEP_LIVE_NPM_URL not set (only in the npm-live CI job)")
@@ -148,7 +151,7 @@ def files_for(cert_pem: str, key_text: str, chain: str | None = None, *, names: 
 
 def test_measure_the_certificate_api():
     created = []
-    with httpx.Client(base_url=URL, timeout=60, trust_env=False) as c:
+    with httpx.Client(base_url=URL, timeout=60, trust_env=False, limits=NO_KEEPALIVE) as c:
         h = admin_free_token(c)
         good = ec.generate_private_key(ec.SECP256R1())
         lf = make_leaf(good)

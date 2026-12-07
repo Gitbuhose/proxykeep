@@ -50,9 +50,11 @@ def error_check(area: str, name: str, exc: ProviderError) -> Check:
 
 
 def make_client(base_url: str, *, verify: bool | ssl.SSLContext, timeout: float,
-                transport: httpx.BaseTransport | None, auth=None) -> httpx.Client:
+                transport: httpx.BaseTransport | None, auth=None, keepalive: bool = True) -> httpx.Client:
+    """`keepalive=False`: every request on a connection of its own (see NpmClient)."""
+    limits = httpx.Limits() if keepalive else httpx.Limits(max_keepalive_connections=0)
     return httpx.Client(base_url=base_url, timeout=timeout, verify=verify, transport=transport, auth=auth,
-                        follow_redirects=False, trust_env=False,
+                        follow_redirects=False, trust_env=False, limits=limits,
                         # uncompressed answers only, so the size limit counts what reaches the memory
                         headers={"User-Agent": USER_AGENT, "Accept-Encoding": "identity"})
 

@@ -527,6 +527,18 @@ real setup.
   `advanced_config`.
 - The new `certificate_id` is saved **before** the nginx test. Per host: log first, then
   PUT, then read `nginx_online` back, stop at the first error.
+- **Every change to a host reloads NPM's nginx, and nginx also serves the admin port**
+  (port 81 proxies `/api/` to the backend). On a reload the old nginx worker closes its
+  idle keep-alive connections without reading a request that is already on its way
+  (`ngx_close_idle_connections`, nginx source); a connection it has just accepted is
+  served to the end. A client that reuses a kept-alive connection right after a PUT
+  therefore sometimes gets "server disconnected without sending a response" or a reset –
+  for the next GET or even the next PUT, which then never reached NPM. Seen once in the
+  CI set-up; reproduced with plain nginx in front of a backend that reloads it (5 of
+  3,000 rounds with keep-alive, 0 of 10,000 without). ProxyKeep's NPM client therefore
+  keeps no connection alive: one TCP connection per request (a few milliseconds on a
+  local network). Requests are not repeated automatically; a PUT or POST may not be safe
+  to send twice.
 - NPM accepts **expired certificates** on PUT – the tool has to check.
 - `expires_on` is **one hour** off the real expiry in the maintainer's installation; in
   CI (NPM 2.17.1, SQLite, no `TZ`) it matched to the second. It seems to depend on time

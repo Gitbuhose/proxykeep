@@ -140,6 +140,72 @@ def test_client_ignores_proxy_environment(monkeypatch):
     client.close()
 
 
+class _CountingNpm:
+    """FakeNpm behind a real HTTP/1.1 server on 127.0.0.1 that counts TCP connections
+    (MockTransport has none, and keep-alive only shows on real sockets)."""
+
+    def __init__(self):
+        import http.server
+        import threading
+
+        fake, self.connections, self.requests = FakeNpm(), 0, 0
+        outer = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"          # keeps a connection open unless the client closes it
+
+            def setup(self):
+                outer.connections += 1
+                super().setup()
+
+            def log_message(self, *args):
+                pass
+
+            def _any(self):
+                outer.requests += 1
+                body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                resp = fake.handler(httpx.Request(self.command, f"{NPM_URL}{self.path}",
+                                                  headers=dict(self.headers.items()), content=body))
+                self.send_response(resp.status_code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(resp.content)))
+                self.end_headers()
+                self.wfile.write(resp.content)
+
+            do_GET = do_PUT = do_POST = _any
+
+        self.fake = fake
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server.daemon_threads = True
+        self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+def test_npm_client_uses_a_new_connection_per_request():
+    """A reload of NPM's nginx closes idle kept-alive connections to the admin port without
+    reading a request already on its way; NpmClient therefore keeps none."""
+    srv = _CountingNpm()
+    try:
+        with httpx.Client(base_url=srv.url, trust_env=False) as plain:    # the server does keep-alive
+            for _ in range(3):
+                plain.get("/api/")
+        assert (srv.connections, srv.requests) == (1, 3)
+        srv.connections = srv.requests = 0
+        srv.fake.host(7, ["app.example.org"], cert=1)
+        with npm.NpmClient(srv.url, srv.fake.user, srv.fake.password) as client:
+            client.proxy_host(7)                       # sign-in and GET
+            client.set_certificate(7, 2)               # PUT: NPM reloads nginx here
+            assert client.proxy_host(7).certificate_id == 2
+        assert srv.requests == 4
+        assert srv.connections == srv.requests
+    finally:
+        srv.close()
+
+
 def test_adguard_all_fine():
     fake = FakeAdGuard()
     checks = adguard.check(AG_URL, fake.user, fake.password, "npm.example.org", transport=fake.transport())
