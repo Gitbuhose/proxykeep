@@ -212,9 +212,9 @@ def test_background_thread(settings_factory):
     setup_account(c)
     assert start(c).status_code == 303
     engine = c.app.state.pk.engine
-    for _ in range(100):
+    for _ in range(100):           # the run ends first, then the lock goes (finally): wait for both
         with engine.connect() as conn:
-            if runs.get(conn, 1).status != runs.RUNNING:
+            if runs.get(conn, 1).status != runs.RUNNING and runs.lock_busy(conn) is None:
                 break
         time.sleep(0.05)
     with engine.connect() as conn:
