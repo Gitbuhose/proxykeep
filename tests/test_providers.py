@@ -144,11 +144,11 @@ class _CountingNpm:
     """FakeNpm behind a real HTTP/1.1 server on 127.0.0.1 that counts TCP connections
     (MockTransport has none, and keep-alive only shows on real sockets)."""
 
-    def __init__(self):
+    def __init__(self, *, ignore_close=False):
         import http.server
         import threading
 
-        fake, self.connections, self.requests = FakeNpm(), 0, 0
+        fake, self.connections, self.requests, self.closing = FakeNpm(), 0, 0, 0
         outer = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -163,6 +163,7 @@ class _CountingNpm:
 
             def _any(self):
                 outer.requests += 1
+                outer.closing += self.headers.get("Connection", "").lower() == "close"
                 body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
                 resp = fake.handler(httpx.Request(self.command, f"{NPM_URL}{self.path}",
                                                   headers=dict(self.headers.items()), content=body))
@@ -171,6 +172,8 @@ class _CountingNpm:
                 self.send_header("Content-Length", str(len(resp.content)))
                 self.end_headers()
                 self.wfile.write(resp.content)
+                if ignore_close:               # a server that keeps the connection open regardless
+                    self.close_connection = False
 
             do_GET = do_PUT = do_POST = _any
 
@@ -178,30 +181,35 @@ class _CountingNpm:
         self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.server.daemon_threads = True
         self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
 
     def close(self):
         self.server.shutdown()
         self.server.server_close()
 
 
-def test_npm_client_uses_a_new_connection_per_request():
+@pytest.mark.parametrize("ignore_close", [False, True])
+def test_npm_client_uses_a_new_connection_per_request(ignore_close):
     """A reload of NPM's nginx closes idle kept-alive connections to the admin port without
-    reading a request already on its way; NpmClient therefore keeps none."""
-    srv = _CountingNpm()
+    reading a request already on its way; NpmClient therefore keeps none. `Connection: close`
+    makes both sides close after the answer (httpx does not reuse such a connection even if
+    the server keeps it open: ignore_close); the pool without kept-alive connections is a
+    second line behind it."""
+    srv = _CountingNpm(ignore_close=ignore_close)
     try:
         with httpx.Client(base_url=srv.url, trust_env=False) as plain:    # the server does keep-alive
             for _ in range(3):
                 plain.get("/api/")
         assert (srv.connections, srv.requests) == (1, 3)
-        srv.connections = srv.requests = 0
+        srv.connections = srv.requests = srv.closing = 0
         srv.fake.host(7, ["app.example.org"], cert=1)
         with npm.NpmClient(srv.url, srv.fake.user, srv.fake.password) as client:
             client.proxy_host(7)                       # sign-in and GET
-            client.set_certificate(7, 2)               # PUT: NPM reloads nginx here
+            client.set_certificate(7, 2)               # PUT: NPM reloads nginx right after its answer
             assert client.proxy_host(7).certificate_id == 2
         assert srv.requests == 4
         assert srv.connections == srv.requests
+        assert srv.closing == srv.requests            # nginx closes after the answer as well
     finally:
         srv.close()
 

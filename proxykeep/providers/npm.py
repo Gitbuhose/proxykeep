@@ -234,8 +234,9 @@ class NpmClient:
         self._key = (base_url, user)
         # No keep-alive: every change to a host reloads NPM's nginx, which also serves the
         # admin port, and the old nginx worker closes an idle kept-alive connection without
-        # reading a request already on its way ("server disconnected", measured). A new
-        # connection is served to the end.
+        # reading a request already on its way ("server disconnected"; seen once on NPM,
+        # reproduced with plain nginx). A connection it has just accepted is served to the
+        # end (nginx source). See docs/design.md.
         self._http = make_client(base_url, verify=verify, timeout=timeout, transport=transport, keepalive=False)
 
     def __enter__(self) -> NpmClient:

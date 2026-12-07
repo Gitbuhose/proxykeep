@@ -69,7 +69,9 @@ def test_hidden_host_types_are_forbidden_for_this_user():
 def test_many_switches_in_a_row(expect):
     """Every PUT reloads NPM's nginx and the next request follows at once, as in a run over
     many hosts. With kept-alive connections this broke now and then ("server disconnected
-    without sending a response"). Ends on the main certificate again."""
+    without sending a response"). A smoke test against the real NPM, not the guard: the race
+    is rare, so thirty rounds would seldom catch a return to keep-alive (that is
+    tests/test_providers.py). Ends on the main certificate again."""
     host, rounds, errors = expect["hosts"]["app.example.org"], 30, []
     with client() as npm:
         try:
