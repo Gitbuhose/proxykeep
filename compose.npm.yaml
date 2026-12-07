@@ -1,0 +1,22 @@
+# Joins ProxyKeep to the Docker network of an NPM container on the same host, so ProxyKeep
+# reaches NPM's admin port by container name and nothing crosses the network in clear text:
+#   docker compose -f compose.yaml -f compose.npm.yaml up -d
+#
+# In .env:
+#   NPM_NETWORK=<the network of the NPM container>, shown by
+#     docker inspect <npm container> --format '{{range $name, $_ := .NetworkSettings.Networks}}{{$name}} {{end}}'
+#   NPM_URL=http://<npm container name>:81
+# The TLS probe of a switch then goes to <npm container name>:443 by itself (NPM_TLS_PROBE).
+# With compose.mysql.yaml as well, name all three files (-f compose.yaml -f compose.mysql.yaml
+# -f compose.npm.yaml); ProxyKeep stays in its own network for the database too.
+
+services:
+  proxykeep:
+    networks:
+      - default
+      - npm
+
+networks:
+  npm:
+    external: true
+    name: ${NPM_NETWORK:?set NPM_NETWORK in .env (the Docker network of the NPM container)}

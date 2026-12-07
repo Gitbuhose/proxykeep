@@ -218,6 +218,8 @@ jobs:
           for f in npm_password adguard_password db_password db_root_password; do printf x > secrets/$f; done
           docker compose -f compose.yaml config -q
           docker compose -f compose.yaml -f compose.mysql.yaml config -q
+          NPM_NETWORK=npm_default docker compose -f compose.yaml -f compose.npm.yaml config -q
+          NPM_NETWORK=npm_default docker compose -f compose.yaml -f compose.mysql.yaml -f compose.npm.yaml config -q
 
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550  # v4.8.0
         if: github.event_name != 'pull_request'
