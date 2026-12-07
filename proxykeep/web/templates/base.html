@@ -11,18 +11,19 @@
   {% block head %}{% endblock %}
 </head>
 <body>
-<nav class="navbar navbar-expand-lg pk-top border-bottom">
-  <div class="container">
+<nav class="navbar navbar-expand pk-top border-bottom">
+  {# narrow: brand and account on the first line, the links below and wrapping; wide: one line #}
+  <div class="container flex-wrap row-gap-1">
     <a class="navbar-brand pk-brand" href="/"><img src="/static/logo.svg" alt="" width="28" height="28"><span>Proxy<b>Keep</b></span></a>
     {% if user %}
-    <ul class="navbar-nav me-auto flex-wrap">
+    <ul class="navbar-nav me-auto flex-wrap pk-nav">
       {% for href, key in [('/', 'nav.overview'), ('/hosts', 'nav.hosts'), ('/certificates', 'nav.certificates'), ('/dns', 'nav.dns'), ('/switch', 'nav.switch'), ('/runs', 'nav.runs'), ('/connection', 'nav.connection')] %}
       <li class="nav-item"><a class="nav-link{% if path == href or (href == '/runs' and path.startswith('/runs/')) %} active{% endif %}" href="{{ href }}">{{ t(key) }}</a></li>
       {% endfor %}
     </ul>
     {% endif %}
-    <div class="d-flex align-items-center gap-3 ms-auto small">
-      <span class="text-body-secondary">{{ t('nav.language') }}:
+    <div class="d-flex align-items-center gap-3 ms-auto small pk-account">
+      <span class="text-body-secondary text-nowrap">{{ t('nav.language') }}:
         {% for code in langs %}<a class="pk-lang{% if code == lang %} fw-semibold{% endif %}" href="/lang/{{ code }}?next={{ path | urlencode }}">{{ code | upper }}</a>{% if not loop.last %} · {% endif %}{% endfor %}
       </span>
       {% if user %}

@@ -30,6 +30,13 @@
 [data-bs-theme="dark"] .btn-primary { --bs-btn-color: var(--pk-ink); --bs-btn-hover-color: #fff; }
 
 .pk-top { background: var(--bs-tertiary-bg); }
+/* Navigation: below 1200 px the links get a line of their own under brand and account and
+   wrap there; from 1200 px everything fits in one line (measured with the German labels). */
+.pk-account { order: 2; }
+.pk-nav { order: 3; width: 100%; }
+@media (min-width: 1200px) {
+  .pk-nav { order: 1; width: auto; }
+}
 .pk-brand { display: inline-flex; align-items: center; gap: .5rem; font: 700 1.2rem "Bricolage Grotesque", system-ui, sans-serif; }
 .pk-brand b { color: var(--pk-keep); font-weight: 700; }
 .pk-lang { text-decoration: none; }
