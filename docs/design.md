@@ -536,8 +536,9 @@ real setup.
   for the next GET or even the next PUT, which then never reached NPM. Seen once in the
   CI set-up; reproduced with plain nginx in front of a backend that reloads it (5 of
   3,000 rounds with keep-alive, 0 of 10,000 without). Against NPM 2.17.1 in CI it did not
-  show in 648 rounds with keep-alive (2026-12-07): httpx found most connections already
-  closed before reusing them, so the window is short but real. ProxyKeep's NPM client
+  show in 648 rounds with keep-alive (2026-12-07; 511 new connections for about 1,296
+  requests: apparently httpx saw most closed connections before reusing them), so the
+  window is short but real. ProxyKeep's NPM client
   therefore keeps no connection alive: one TCP connection per request, sent with
   `Connection: close` so nginx closes it after the answer too, HTTP/1.1 only (with
   HTTP/2 nginx counts even a fresh connection as idle). Over HTTPS each request now pays a full

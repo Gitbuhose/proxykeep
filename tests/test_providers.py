@@ -209,7 +209,7 @@ def test_npm_client_uses_a_new_connection_per_request(ignore_close):
             assert client.proxy_host(7).certificate_id == 2
         assert srv.requests == 4
         assert srv.connections == srv.requests
-        assert srv.closing == srv.requests            # nginx closes after the answer as well
+        assert srv.closing == srv.requests            # every request asks the server to close
     finally:
         srv.close()
 
