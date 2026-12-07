@@ -527,6 +527,25 @@ real setup.
   `advanced_config`.
 - The new `certificate_id` is saved **before** the nginx test. Per host: log first, then
   PUT, then read `nginx_online` back, stop at the first error.
+- **Every change to a host reloads NPM's nginx, and nginx also serves the admin port**
+  (port 81 proxies `/api/` to the backend). On a reload the old nginx worker closes its
+  idle keep-alive connections without reading a request that is already on its way
+  (`ngx_close_idle_connections`, nginx source); a connection it has just accepted is
+  served to the end. A client that reuses a kept-alive connection right after a PUT
+  therefore sometimes gets "server disconnected without sending a response" or a reset –
+  for the next GET or even the next PUT, which then never reached NPM. Seen once in the
+  CI set-up; reproduced with plain nginx in front of a backend that reloads it (5 of
+  3,000 rounds with keep-alive, 0 of 10,000 without). Against NPM 2.17.1 in CI it did not
+  show in 648 rounds with keep-alive (2026-12-07; 511 new connections for about 1,296
+  requests: apparently httpx saw most closed connections before reusing them), so the
+  window is short but real. ProxyKeep's NPM client
+  therefore keeps no connection alive: one TCP connection per request, sent with
+  `Connection: close` so nginx closes it after the answer too, HTTP/1.1 only (with
+  HTTP/2 nginx counts even a fresh connection as idle). Over HTTPS each request now pays a full
+  TLS handshake. After a connection error a request is not sent again; a PUT or POST may
+  not be safe to send twice. Not covered: a reverse proxy with its own upstream
+  keep-alive in front of NPM's admin port (it can still hit the race and answer 502/504);
+  reaching the admin port through an NPM proxy host is fine (no upstream keep-alive).
 - NPM accepts **expired certificates** on PUT – the tool has to check.
 - `expires_on` is **one hour** off the real expiry in the maintainer's installation; in
   CI (NPM 2.17.1, SQLite, no `TZ`) it matched to the second. It seems to depend on time

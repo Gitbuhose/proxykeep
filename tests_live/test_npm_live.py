@@ -64,3 +64,26 @@ def test_hidden_host_types_are_forbidden_for_this_user():
     with client() as npm, pytest.raises(ProviderError) as exc:
         npm._get("/api/nginx/redirection-hosts")
     assert exc.value.kind == FORBIDDEN
+
+
+def test_many_switches_in_a_row(expect):
+    """Every PUT reloads NPM's nginx and the next request follows at once, as in a run over
+    many hosts. With kept-alive connections this broke now and then ("server disconnected
+    without sending a response"). A smoke test against the real NPM, not the guard: the race
+    is rare, so thirty rounds would seldom catch a return to keep-alive (that is
+    tests/test_providers.py). Ends on the main certificate again."""
+    host, rounds, errors = expect["hosts"]["app.example.org"], 30, []
+    with client() as npm:
+        try:
+            for i in range(rounds):
+                to = expect["spare_id"] if i % 2 == 0 else expect["main_id"]
+                try:
+                    npm.set_certificate(host, to)
+                    if npm.proxy_host(host).certificate_id != to:
+                        errors.append(f"round {i}: not switched")
+                except ProviderError as exc:
+                    errors.append(f"round {i}: {exc}")
+        finally:
+            npm.set_certificate(host, expect["main_id"])
+    print(f"\nmeasured: {rounds} switches in a row (PUT, then GET at once), errors: {errors or 0}")
+    assert errors == []

@@ -32,6 +32,9 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
 
+# Every change to a host reloads NPM's nginx, which drops idle kept-alive connections to the
+# admin port (see docs/design.md): one connection per request, as in ProxyKeep.
+NO_KEEPALIVE = httpx.Limits(max_keepalive_connections=0)
 URL = os.environ["PROXYKEEP_LIVE_NPM_URL"].rstrip("/")
 ADMIN = os.environ["PROXYKEEP_LIVE_NPM_ADMIN"]
 ADMIN_PW = os.environ["PROXYKEEP_LIVE_NPM_ADMIN_PASSWORD"]
@@ -162,7 +165,7 @@ def host(c: httpx.Client, h: dict, domains: list[str], cert_id: int) -> int:
 
 
 def main() -> None:
-    with httpx.Client(base_url=URL, timeout=60, trust_env=False) as c:
+    with httpx.Client(base_url=URL, timeout=60, trust_env=False, limits=NO_KEEPALIVE) as c:
         info = wait_ready(c)
         v = info.get("version", {})
         say(f"NPM {v.get('major')}.{v.get('minor')}.{v.get('revision')} up, setup={info.get('setup')}")

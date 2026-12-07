@@ -50,11 +50,18 @@ def error_check(area: str, name: str, exc: ProviderError) -> Check:
 
 
 def make_client(base_url: str, *, verify: bool | ssl.SSLContext, timeout: float,
-                transport: httpx.BaseTransport | None, auth=None) -> httpx.Client:
+                transport: httpx.BaseTransport | None, auth=None, keepalive: bool = True) -> httpx.Client:
+    """`keepalive=False`: every request on a connection of its own, closed after the answer
+    on both sides (see NpmClient). HTTP/1.1 only: with HTTP/2, nginx counts even a fresh
+    connection as idle on a reload."""
+    # uncompressed answers only, so the size limit counts what reaches the memory
+    headers = {"User-Agent": USER_AGENT, "Accept-Encoding": "identity"}
+    extra = {}
+    if not keepalive:
+        headers["Connection"] = "close"
+        extra["limits"] = httpx.Limits(max_connections=100, max_keepalive_connections=0)
     return httpx.Client(base_url=base_url, timeout=timeout, verify=verify, transport=transport, auth=auth,
-                        follow_redirects=False, trust_env=False,
-                        # uncompressed answers only, so the size limit counts what reaches the memory
-                        headers={"User-Agent": USER_AGENT, "Accept-Encoding": "identity"})
+                        follow_redirects=False, trust_env=False, headers=headers, **extra)
 
 
 MAX_ANSWER = 16 * 1024 * 1024    # bytes of one answer from NPM or AdGuard; a larger one is refused

@@ -23,6 +23,9 @@ import pytest
 from proxykeep.providers import AUTH, RATE_LIMITED, ProviderError
 from proxykeep.providers.npm import NpmClient, TokenCache, check
 
+# Every change to a host reloads NPM's nginx, which drops idle kept-alive connections to the
+# admin port (see docs/design.md): one connection per request, as in ProxyKeep.
+NO_KEEPALIVE = httpx.Limits(max_keepalive_connections=0)
 URL = os.environ.get("PROXYKEEP_LIVE_NPM_URL")
 pytestmark = pytest.mark.skipif(not URL, reason="PROXYKEEP_LIVE_NPM_URL not set (only in the npm-live CI job)")
 
@@ -34,7 +37,7 @@ LIMITED = "limited-ci@example.org"            # only the rate limit test signs i
 
 @pytest.fixture(scope="module")
 def admin():
-    with httpx.Client(base_url=URL, timeout=30, trust_env=False) as c:
+    with httpx.Client(base_url=URL, timeout=30, trust_env=False, limits=NO_KEEPALIVE) as c:
         r = c.post("/api/tokens", json={"identity": os.environ["PROXYKEEP_LIVE_NPM_ADMIN"],
                                         "secret": os.environ["PROXYKEEP_LIVE_NPM_ADMIN_PASSWORD"]})
         r.raise_for_status()
@@ -43,7 +46,7 @@ def admin():
 
 
 def raw_sign_in(identity: str, secret: str) -> int:
-    with httpx.Client(base_url=URL, timeout=30, trust_env=False) as c:
+    with httpx.Client(base_url=URL, timeout=30, trust_env=False, limits=NO_KEEPALIVE) as c:
         return c.post("/api/tokens", json={"identity": identity, "secret": secret}).status_code
 
 
@@ -84,7 +87,7 @@ def test_account_without_password_then_disabled(admin):
         assert token
 
         admin.put(f"/api/users/{uid}", json={"is_disabled": True}).raise_for_status()
-        with httpx.Client(base_url=URL, timeout=30, trust_env=False) as c:
+        with httpx.Client(base_url=URL, timeout=30, trust_env=False, limits=NO_KEEPALIVE) as c:
             status = c.get("/api/users/me", headers={"Authorization": f"Bearer {token}"}).status_code
         print(f"measured: token of a disabled account -> HTTP {status}")
         assert status == 400
