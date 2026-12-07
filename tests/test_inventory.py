@@ -87,6 +87,42 @@ def test_disabled_account_with_a_cached_token_shows_as_refused_sign_in():
     assert tokens.get((NPM_URL, f.user)) is None                     # the refused token is gone
 
 
+def test_disabled_account_stays_refused_on_the_same_client():
+    """After the fresh sign-in failed, the refused token must not be used again (it would
+    show the raw "HTTP 400" on the next request of the same client)."""
+    f = scenario.npm()
+    tokens = TokenCache()
+    with NpmClient(NPM_URL, f.user, f.password, transport=f.transport(), tokens=tokens) as npm:
+        npm.proxy_hosts()
+    f.disabled = True
+    with NpmClient(NPM_URL, f.user, f.password, transport=f.transport(), tokens=tokens) as npm:
+        for _ in range(2):
+            with pytest.raises(ProviderError) as exc:
+                npm.proxy_hosts()
+            assert (exc.value.kind, exc.value.status) == (AUTH, 400)
+    assert f.calls.count("GET /api/nginx/proxy-hosts") == 2          # the first page view and the old token
+
+
+def test_cached_token_dropped_after_500():
+    """NPM answers 500 to a token whose signature no longer fits (new keys.json, from its
+    source): the cached token goes, the request is not repeated, the next one signs in."""
+    f = scenario.npm()
+    tokens = TokenCache()
+    with NpmClient(NPM_URL, f.user, f.password, transport=f.transport(), tokens=tokens) as npm:
+        npm.proxy_hosts()
+    f.fail["/api/nginx/proxy-hosts"] = 500
+    with NpmClient(NPM_URL, f.user, f.password, transport=f.transport(), tokens=tokens) as npm, \
+            pytest.raises(ProviderError) as exc:
+        npm.proxy_hosts()
+    assert (exc.value.kind, exc.value.status) == (HTTP, 500)
+    assert tokens.get((NPM_URL, f.user)) is None and f.logins == 1
+    assert f.calls.count("GET /api/nginx/proxy-hosts") == 2
+    del f.fail["/api/nginx/proxy-hosts"]
+    with NpmClient(NPM_URL, f.user, f.password, transport=f.transport(), tokens=tokens) as npm:
+        assert len(npm.proxy_hosts()) == 11
+    assert f.logins == 2
+
+
 def test_request_refused_with_400_is_never_sent_twice():
     """A 400 with a working account is NPM refusing the request itself: ProxyKeep signs in
     afresh to tell the two apart, but does not repeat the request (it may be a POST)."""

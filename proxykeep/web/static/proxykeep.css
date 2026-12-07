@@ -31,7 +31,9 @@
 
 .pk-top { background: var(--bs-tertiary-bg); }
 /* Navigation: below 1200 px the links get a line of their own under brand and account and
-   wrap there; from 1200 px everything fits in one line (measured with the German labels). */
+   wrap there; from 1200 px everything fits in one line (measured with the German labels).
+   The DOM keeps the wide order (brand, links, account), so below 1200 px the tab order
+   reaches the links before the account – accepted, the two lines are clearly apart. */
 .pk-account { order: 2; }
 .pk-nav { order: 3; width: 100%; }
 @media (min-width: 1200px) {

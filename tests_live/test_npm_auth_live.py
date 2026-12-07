@@ -6,8 +6,12 @@ not 401; the token of a disabled account is refused with 400 as well; more than 
 sign-ins a minute for one address and account answer 429. ProxyKeep shows all of them as
 "sign-in refused" or "too many attempts", never as "unexpected answer".
 
-Uses throwaway accounts made with the admin account, so the user of the other live tests
-is never refused or slowed down. Outside that job the whole file is skipped."""
+Uses throwaway accounts made with the admin account; the user of the other live tests
+only gets two failed sign-ins (of the 10 a minute before NPM slows it down). Failed
+sign-ins from this address in the whole job: at most 2 in setup_npm.py and 18 here (429
+answers count too), below NPM's 30 a minute per address; the later files have none.
+Outside that job the whole file is skipped. NPM's limit needs CI=false in the service
+(GitHub hands CI=true to service containers, and NPM then switches the limit off)."""
 
 from __future__ import annotations
 

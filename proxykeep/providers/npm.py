@@ -8,8 +8,10 @@ Measured against NPM 2.17.1:
                         sign-in answer with requires_2fa instead of a token. A refused sign-in
                         (wrong password, unknown e-mail, disabled account, account without a
                         password) is 400, not 401 (NPM's AuthError; measured on a real NPM
-                        and in the CI job npm-live). More than 10 failures a minute for one
-                        address and account, or 30 for one address, answer 429.
+                        and in the CI job npm-live). So is a request NPM's schema refuses,
+                        which ProxyKeep never sends; a 400 here therefore counts as "sign-in
+                        refused". More than 10 failures a minute for one address and
+                        account (measured) or 30 for one address (source) answer 429.
 - GET  /api/users/me?expand=permissions -> {id, name, email, roles, permissions: {...}}
   Without expand the permissions are missing. A non-admin user needs visibility "all"
   and "manage" on proxy hosts and certificates.
@@ -35,9 +37,11 @@ Measured against NPM 2.17.1:
   (stage 2b; measured in CI, see docs/design.md)
 
 The token from POST /api/tokens lives 24 h. TokenCache keeps it in memory (never on disk)
-so a page view does not sign in again each time. A cached token can stop working: 401 when
-the password was changed since, 400 when the account was disabled or deleted (NPM's source
-2.17.1 also answers 400 for an expired token, which the cache does not keep that long).
+so a page view does not sign in again each time. A cached token can stop working: 400 when
+the account was disabled or deleted (measured in CI); from NPM's source only: 401 when the
+password was changed since, 400 when expired (the cache keeps a token at most an hour),
+500 when its signature no longer fits (a new keys.json) – the cached token is then dropped
+without sending the request again.
 After either answer to the first request with a cached token, ProxyKeep signs in afresh:
 a disabled account then shows as the clear "sign-in refused". Only after a 401 is the
 request sent once more; after a 400 with a working sign-in, the 400 stands (NPM refused
@@ -275,6 +279,9 @@ class NpmClient:
         try:
             data, _ = send(self._http, SYSTEM, method, path, headers={"Authorization": f"Bearer {self._token}"}, **kw)
         except ProviderError as exc:
+            if cached and exc.kind == HTTP and exc.status == 500:
+                self._tokens.drop(self._key, self._token)   # maybe NPM's new keys.json: sign in next time
+                raise
             if not cached or not (exc.kind == AUTH or (exc.kind == HTTP and exc.status == 400)):
                 raise
             self._tokens.drop(self._key, self._token)

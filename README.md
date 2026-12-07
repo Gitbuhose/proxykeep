@@ -140,11 +140,15 @@ curl -fsSLO https://raw.githubusercontent.com/gitbuhose/proxykeep/main/compose.n
 ```
 
 Set `NPM_NETWORK=<that network>` and `NPM_URL=http://<npm container name>:81` in `.env`
-and start with `docker compose -f compose.yaml -f compose.npm.yaml up -d`. The traffic
-stays inside the host, ProxyKeep raises no clear-text warning for NPM, and the TLS probe
-of a switch goes to `<npm container name>:443` by itself. `NPM_URL=http://<host
-address>:81` works too and does not leave the host either, but ProxyKeep cannot tell an
-address of its own host from any other and warns about clear text.
+and start with `docker compose -f compose.yaml -f compose.npm.yaml up -d`; with
+`COMPOSE_FILE=compose.yaml:compose.npm.yaml` in `.env`, a plain `docker compose up -d` or
+`pull` uses both files. The traffic stays inside the host and the TLS probe of a switch
+goes to `<npm container name>:443` by itself. For a container name without a dot
+ProxyKeep raises no clear-text warning, only notes the assumption that it is a container
+in the same Docker network. Every other container in NPM's network can reach ProxyKeep at
+`proxykeep:8080` as well (behind its sign-in). `NPM_URL=http://<host address>:81` works
+too and does not leave the host either, but ProxyKeep cannot tell an address of its own
+host from any other and warns about clear text.
 
 **NPM on another host:** `NPM_URL=http://<npm host>:81` works without anything else, and
 the clear-text warning is right: the password and uploaded keys cross the network.
@@ -225,6 +229,7 @@ them all with comments. Passwords can be given as files (`NPM_PASSWORD_FILE`,
 | --- | --- | --- |
 | `NPM_URL`, `NPM_USER` | – | NPM admin URL (port 81) and the ProxyKeep user's e-mail |
 | `NPM_NETWORK` | – | only for `compose.npm.yaml`: the Docker network of the NPM container ([Where NPM runs](#where-npm-runs)) |
+| `NPM_TLS_VERIFY` | `true` | check NPM's certificate when `NPM_URL` is `https://` (system CAs plus `EXTRA_CA_FILE`) |
 | `NPM_TLS_PROBE` | host of `NPM_URL`, port 443 | where the TLS probe of a switch connects (`host:port`), or `off` |
 | `EXTRA_CA_FILE` | – | PEM file with your own CA(s), trusted besides the system CAs in the chain check and for HTTPS to NPM and AdGuard (certificates need key identifiers, as Python checks strictly; read at start) |
 | `ALLOWED_HOSTS` | – | comma-separated host names (or addresses) ProxyKeep answers to, `*.` allowed; others get 400. Loopback stays allowed for the health check |
