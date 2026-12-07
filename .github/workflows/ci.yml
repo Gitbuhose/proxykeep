@@ -135,6 +135,8 @@ jobs:
           if grep -q "SKIPPED" live.log; then echo "::error::live tests were skipped"; exit 1; fi
       - name: "TEMPORARY: keep-alive across nginx reloads (measurement, remove before merge)"
         if: always()
+        env:
+          MEASURE_SECONDS: "150"      # per way of measuring
         run: python tests_live/measure_keepalive.py
 
   image:
