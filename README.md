@@ -9,7 +9,8 @@
 
 > [!WARNING]
 > **Alpha – ProxyKeep is in its test phase.** It works against the automated tests and a
-> test instance of NPM 2.17.1, but it has not yet been tried in real setups. It changes
+> test instance of NPM 2.17.1, and first tries in a real setup went well (a switch with
+> undo, an upload, a clean-up); wider testing is still missing. It changes
 > certificates on live proxy hosts: try it on hosts you can afford to lose for a moment,
 > keep a backup of NPM's `/data`, and please report what you find in the issues.
 
@@ -30,7 +31,7 @@ does what neither interface can:
 > **Status:** alpha, in its test phase (stage 2 of the [design](docs/design.md) built).
 > ProxyKeep shows the overview, proxy hosts, certificates and the DNS comparison,
 > uploads an own certificate with key check, switches proxy hosts to it and cleans up
-> expired certificates. Not yet tested in real setups.
+> expired certificates. First tries in a real setup went well; wider testing is still missing.
 
 ## What it shows
 
@@ -85,7 +86,7 @@ does what neither interface can:
 Tested against NPM 2.17.1: the CI reads from a real NPM of that version, uploads a
 certificate through ProxyKeep, switches two hosts there and back, and deletes expired
 certificates. AdGuard Home is replaced by a stand-in shaped after answers measured
-on a live installation.
+on a live installation; reading rewrites was tried on AdGuard Home v1.0.0.
 
 ## Why
 
@@ -125,6 +126,47 @@ With a MySQL container in the same stack, also fetch `compose.mysql.yaml`, add
 `secrets/db_password` and `secrets/db_root_password`, and start with
 `docker compose -f compose.yaml -f compose.mysql.yaml up -d`.
 
+## Where NPM runs
+
+ProxyKeep signs in to NPM's admin port (81, plain HTTP) with the password of its NPM
+user, and an upload sends the private key the same way. Where NPM runs decides how that
+connection is protected.
+
+**NPM on the same Docker host (recommended):** put ProxyKeep into NPM's Docker network.
+Find the network and fetch `compose.npm.yaml`:
+
+```sh
+docker inspect <npm container> --format '{{range $name, $_ := .NetworkSettings.Networks}}{{$name}} {{end}}'
+curl -fsSLO https://raw.githubusercontent.com/gitbuhose/proxykeep/main/compose.npm.yaml
+```
+
+Set `NPM_NETWORK=<that network>` and `NPM_URL=http://<npm container name>:81` in `.env`
+and start with `docker compose -f compose.yaml -f compose.npm.yaml up -d`; with
+`COMPOSE_FILE=compose.yaml:compose.npm.yaml` in `.env`, a plain `docker compose up -d` or
+`pull` uses both files. The traffic stays inside the host and the TLS probe of a switch
+goes to `<npm container name>:443` by itself. For a container name without a dot
+ProxyKeep raises no clear-text warning, only notes the assumption that it is a container
+in the same Docker network. Every other container in NPM's network can reach ProxyKeep at
+`proxykeep:8080` as well (behind its sign-in). `NPM_URL=http://<host address>:81` works
+too and does not leave the host either, but ProxyKeep cannot tell an address of its own
+host from any other and warns about clear text.
+
+**NPM on another host:** `NPM_URL=http://<npm host>:81` works without anything else, and
+the clear-text warning is right: the password and uploaded keys cross the network.
+Protect the connection in one of two ways, and let only ProxyKeep's host reach port 81:
+
+- **HTTPS for NPM's admin interface:** a proxy host in NPM for its own admin port with a
+  certificate, then `NPM_URL=https://<that name>`. ProxyKeep checks the certificate
+  (`NPM_TLS_VERIFY`; an own CA in `EXTRA_CA_FILE`). Switch that proxy host in a run of its
+  own, after the others went well: if its new certificate failed, ProxyKeep would lose
+  its way into NPM.
+- **A network only the two hosts share** (VLAN, VPN, WireGuard).
+
+**AdGuard Home** works the same way. Its password goes with every request (HTTP basic
+auth): on the same host a shared Docker network, as above with AdGuard's network, or the
+host address; on another host AdGuard's own HTTPS (*Settings → Encryption settings*) or a
+proxy host in NPM, then `ADGUARD_URL=https://…`.
+
 ## Important
 
 - **Reach ProxyKeep directly on its port, not through NPM.** A certificate that went
@@ -134,7 +176,8 @@ With a MySQL container in the same stack, also fetch `compose.mysql.yaml`, add
   password and the same key from ProxyKeep to NPM (NPM's admin port 81 speaks plain HTTP).
   Give ProxyKeep its own certificate (`TLS_CERT_FILE`, `TLS_KEY_FILE`, see Quick start),
   and put ProxyKeep and NPM into one Docker network so `NPM_URL` can be
-  `http://<npm container name>:81` and the traffic never leaves the host. ProxyKeep warns
+  `http://<npm container name>:81` and the traffic never leaves the host (see
+  [Where NPM runs](#where-npm-runs)). ProxyKeep warns
   on the overview, the connection page and in its log about every connection that carries
   passwords or keys unprotected. Loopback counts as local; a host name without a dot is
   taken for a container in the same Docker network, which the connection page states as an
@@ -151,8 +194,10 @@ With a MySQL container in the same stack, also fetch `compose.mysql.yaml`, add
   the secret can sign a session cookie. Keep `.env` at mode 600 (or use
   `APP_SECRET_FILE`) and store backups of the volume privately.
 - **Give ProxyKeep its own NPM user**, not an administrator: permissions "Proxy Hosts" and
-  "Certificates" set to *manage*, visibility *All Items*. Accounts with two-factor
-  sign-in cannot be used through the API.
+  "Certificates" set to *manage*, visibility *All Items*. A user created in NPM's
+  interface has **no password** until you set one (⋮ menu → *Set Password*); until then
+  NPM refuses its sign-in. Changed permissions apply at once, ProxyKeep needs no restart.
+  Accounts with two-factor sign-in cannot be used through the API.
 - **AdGuard Home drops DNS queries above `ratelimit` (default 20 per second and /24)**
   without an answer. ProxyKeep stays below that, but other clients in the same subnet
   count as well; names that time out show as "not checked".
@@ -184,6 +229,8 @@ them all with comments. Passwords can be given as files (`NPM_PASSWORD_FILE`,
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `NPM_URL`, `NPM_USER` | – | NPM admin URL (port 81) and the ProxyKeep user's e-mail |
+| `NPM_NETWORK` | – | only for `compose.npm.yaml`: the Docker network of the NPM container ([Where NPM runs](#where-npm-runs)) |
+| `NPM_TLS_VERIFY` | `true` | check NPM's certificate when `NPM_URL` is `https://` (system CAs plus `EXTRA_CA_FILE`) |
 | `NPM_TLS_PROBE` | host of `NPM_URL`, port 443 | where the TLS probe of a switch connects (`host:port`), or `off` |
 | `EXTRA_CA_FILE` | – | PEM file with your own CA(s), trusted besides the system CAs in the chain check and for HTTPS to NPM and AdGuard (certificates need key identifiers, as Python checks strictly; read at start) |
 | `ALLOWED_HOSTS` | – | comma-separated host names (or addresses) ProxyKeep answers to, `*.` allowed; others get 400. Loopback stays allowed for the health check |

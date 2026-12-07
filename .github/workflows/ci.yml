@@ -100,6 +100,9 @@ jobs:
           INITIAL_ADMIN_EMAIL: proxykeep-ci@example.org      # lower case, NPM compares it that way
           INITIAL_ADMIN_PASSWORD: ci-npm-admin-password
           DISABLE_IPV6: "true"
+          # GitHub hands CI=true to service containers too (measured 2026-12-07), and NPM then
+          # switches its limit on failed sign-ins off; the live test measures that limit
+          CI: "false"
         ports: ["8181:81", "8443:443"]          # 443: the TLS probe of the switch test
         volumes:                     # NPM refuses to start unless both are mounts (measured)
           - npm-data:/data
@@ -218,6 +221,8 @@ jobs:
           for f in npm_password adguard_password db_password db_root_password; do printf x > secrets/$f; done
           docker compose -f compose.yaml config -q
           docker compose -f compose.yaml -f compose.mysql.yaml config -q
+          NPM_NETWORK=npm_default docker compose -f compose.yaml -f compose.npm.yaml config -q
+          NPM_NETWORK=npm_default docker compose -f compose.yaml -f compose.mysql.yaml -f compose.npm.yaml config -q
 
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550  # v4.8.0
         if: github.event_name != 'pull_request'

@@ -40,7 +40,7 @@ from sqlalchemy import Engine
 
 from proxykeep import certactions, certcheck, certs
 from proxykeep.certcheck import Problem
-from proxykeep.providers import NOT_FOUND, PROTOCOL, TIMEOUT, ProviderError
+from proxykeep.providers import HTTP, NOT_FOUND, PROTOCOL, TIMEOUT, ProviderError
 from proxykeep.providers.npm import NpmClient
 from proxykeep.secret import Secret
 
@@ -407,7 +407,9 @@ def delete(engine: Engine, open_npm: Callable[[], NpmClient], view, actor: str) 
             npm.delete_certificate(view.npm.id)
     except Exception as exc:  # noqa: BLE001
         params = {**_error(exc), "id": view.npm.id}
-        message = "delete.msg.in_use" if isinstance(exc, ProviderError) and exc.status == 400 else "delete.msg.failed"
+        # only NPM's 400 to the DELETE itself means "in use"; a refused sign-in is 400 too (kind auth)
+        in_use = isinstance(exc, ProviderError) and exc.kind == HTTP and exc.status == 400
+        message = "delete.msg.in_use" if in_use else "delete.msg.failed"
         _finish(engine, action_id, certactions.ERROR, message, params)
         log.warning("deleting NPM certificate %d by %r failed (%s)", view.npm.id, actor, params["error"])
         return Result(False, action_id, view.npm.id, message, params)

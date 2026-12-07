@@ -23,8 +23,9 @@ READ_TIMEOUT = httpx.Timeout(4.0, connect=2.0)     # pages: a missing system mus
 WRITE_TIMEOUT = httpx.Timeout(30.0, connect=5.0)   # a switch: NPM tests and reloads nginx per host
 
 # Error kinds, also used as translation keys (err.<kind>)
-UNREACHABLE, TIMEOUT, TLS, AUTH, FORBIDDEN, NOT_FOUND, HTTP, PROTOCOL, TWO_FACTOR, REDIRECT = (
-    "unreachable", "timeout", "tls", "auth", "forbidden", "not_found", "http", "protocol", "two_factor", "redirect")
+UNREACHABLE, TIMEOUT, TLS, AUTH, FORBIDDEN, NOT_FOUND, HTTP, PROTOCOL, TWO_FACTOR, REDIRECT, RATE_LIMITED = (
+    "unreachable", "timeout", "tls", "auth", "forbidden", "not_found", "http", "protocol", "two_factor", "redirect",
+    "rate_limited")
 
 
 class ProviderError(RuntimeError):
@@ -102,6 +103,8 @@ def _send(client: httpx.Client, system: str, method: str, path: str, **kw) -> tu
         raise ProviderError(system, FORBIDDEN, 403)
     if resp.status_code == 404:
         raise ProviderError(system, NOT_FOUND, 404)
+    if resp.status_code == 429:
+        raise ProviderError(system, RATE_LIMITED, 429)
     if resp.status_code >= 300:
         raise ProviderError(system, HTTP, resp.status_code)
     return resp, ms

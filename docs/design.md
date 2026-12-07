@@ -518,6 +518,10 @@ NPM refuses the other because a redirection host the user cannot see uses it.
 
 ## Known traps (measured in HomeKeep, NPM 2.17.1 / AdGuard Home)
 
+AdGuard Home v1.0.0 (stable since late November 2026) keeps the configuration of v0.107;
+later minor versions may break compatibility. Reading rewrites was tried on v1.0.0 in a
+real setup.
+
 - `PUT /api/nginx/proxy-hosts/{id}` with **only `{"certificate_id": N}`** is enough; all
   other fields stay. **Never send the whole host back:** non-admins may not change
   `advanced_config`.
@@ -547,6 +551,26 @@ NPM refuses the other because a redirection host the user cannot see uses it.
   host. `DELETE` refuses while any host uses the certificate (also host types the user
   may not read).
 - Non-admin users need visibility "All Items", otherwise they see only their own entries.
+  Changed permissions apply at once (measured in a real setup, 2026-12-06).
+- **A refused sign-in is 400, not 401** (`AuthError` in `lib/error.js`): wrong password,
+  unknown e-mail, disabled account, and an account without a password – a user created
+  in NPM's interface has none until *Set Password* (⋮ menu). Measured in a real setup and
+  in the CI job `npm-live`. ProxyKeep maps a 400 of `POST /api/tokens` to "sign-in
+  refused". The token of a disabled or deleted account is refused with 400 as well (CI);
+  after a 400 to the first request with a cached token, ProxyKeep signs in afresh, which
+  shows a disabled account as "sign-in refused", and otherwise lets the 400 stand without
+  sending the request again. From NPM's source only (2.17.1): an expired token is 400 (the
+  cache keeps a token at most an hour), a token issued before a password change 401
+  (ProxyKeep signs in afresh and sends the request once more – nothing happened), a
+  token whose signature no longer fits (new `keys.json`) 500 (ProxyKeep drops the cached
+  token without sending again; the next request signs in).
+- **Failed sign-ins are limited:** more than 10 a minute per client address and account
+  answer 429 with `Retry-After` (measured in CI); from the source also more than 30 per
+  address; successful sign-ins do not count. Shown as "too many attempts". `CI=true` in
+  NPM's environment switches the limit off – and GitHub hands `CI=true` to service
+  containers (measured), so the CI job sets `CI: "false"` for NPM.
+- A 400 of `POST /api/tokens` always counts as "sign-in refused"; NPM's schema check would
+  answer 400 as well, but ProxyKeep never sends an empty identity or secret.
 - `GET /api/users/me` reports permissions only with `?expand=permissions`.
 - Accounts with two-factor sign-in get `requires_2fa` instead of a token – unusable for
   the API.

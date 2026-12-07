@@ -341,6 +341,22 @@ def test_npm_refuses_a_certificate_in_use_elsewhere(site):
     assert npm.find_cert(25) is not None
 
 
+def test_refused_sign_in_while_deleting_is_not_in_use(site):
+    """NPM 2.17.1 refuses a sign-in with 400 as well; only a 400 to the DELETE itself
+    means "in use" (here: the account was disabled between the page and the click)."""
+    from datetime import UTC, datetime
+
+    from proxykeep import inventory, upload
+    from proxykeep.providers.npm import parse_certificate
+    c, npm = site
+    view = inventory._view(parse_certificate(npm.find_cert(25)), 0, datetime.now(UTC))
+    npm.disabled = True
+    r = upload.delete(c.app.state.pk.engine, lambda: NpmClient(ENV["NPM_URL"], npm.user, npm.password,
+                                                               transport=npm.transport()), view, "admin")
+    assert (r.ok, r.message, r.params["error"], r.params["status"]) == (False, "delete.msg.failed", "auth", 400)
+    assert actions(c)[0].message == "delete.msg.failed"
+
+
 def test_delete_form_token_is_per_certificate(site):
     c, npm = site
     page = c.get("/certificates").text

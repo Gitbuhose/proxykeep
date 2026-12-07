@@ -9,7 +9,8 @@
 
 > [!WARNING]
 > **Alpha – ProxyKeep ist in der Testphase.** Es läuft gegen die automatischen Tests und
-> eine Testinstanz von NPM 2.17.1, ist aber noch nicht in echten Umgebungen erprobt. Es
+> eine Testinstanz von NPM 2.17.1; erste Versuche in einer echten Umgebung (ein Wechsel mit
+> Rückgängig, ein Upload, ein Aufräumen) liefen gut, breitere Tests fehlen noch. Es
 > ändert Zertifikate an laufenden Proxy Hosts: zuerst an Hosts ausprobieren, die kurz
 > ausfallen dürfen, eine Sicherung von NPMs `/data` bereithalten und Auffälliges bitte in
 > den Issues melden.
@@ -26,7 +27,8 @@ Ein kleiner Container neben **Nginx Proxy Manager** und **AdGuard Home**:
 > **Stand:** Alpha, in der Testphase (Stufe 2 gebaut). ProxyKeep zeigt Übersicht, Proxy
 > Hosts, Zertifikate und DNS-Abgleich, lädt ein eigenes Zertifikat mit Schlüsselprüfung
 > hoch, stellt Proxy Hosts darauf um (Prüfung, Protokoll je Host, TLS-Probe, Rückgängig)
-> und räumt abgelaufene Zertifikate auf. Noch nicht in echten Umgebungen erprobt.
+> und räumt abgelaufene Zertifikate auf. Erste Versuche in einer echten Umgebung liefen gut,
+> breitere Tests fehlen noch.
 
 Die ausführliche Anleitung steht in der [englischen README](README.md). Das Wichtigste:
 
@@ -35,11 +37,23 @@ Die ausführliche Anleitung steht in der [englischen README](README.md). Das Wic
 - **Nicht ins Internet stellen.**
 - **Ohne HTTPS geht alles im Klartext durchs Netz:** Passwort, Sitzung und hochgeladene
   Schlüssel. ProxyKeep ein eigenes Zertifikat geben (`TLS_CERT_FILE`, `TLS_KEY_FILE`,
-  Zeilen in `compose.yaml`) und ProxyKeep und NPM in ein Docker-Netz legen
-  (`NPM_URL=http://<NPM-Containername>:81`). ProxyKeep warnt auf der Übersicht, der
-  Verbindungsseite und im Log vor jeder ungeschützten Verbindung.
+  Zeilen in `compose.yaml`). ProxyKeep warnt auf der Übersicht, der Verbindungsseite und
+  im Log vor jeder ungeschützten Verbindung.
+- **NPM auf demselben Docker-Host:** ProxyKeep in das Docker-Netz des NPM legen –
+  `compose.npm.yaml` dazuholen, in `.env` `NPM_NETWORK=<Netz des NPM-Containers>` und
+  `NPM_URL=http://<NPM-Containername>:81`, Start mit
+  `docker compose -f compose.yaml -f compose.npm.yaml up -d` (oder
+  `COMPOSE_FILE=compose.yaml:compose.npm.yaml` in `.env`). Mit der Host-Adresse geht
+  es auch, ProxyKeep warnt dann aber vor Klartext, weil es die eigene Host-Adresse nicht
+  erkennt.
+- **NPM auf einem anderen Host:** Die Klartext-Warnung ist berechtigt. Den Admin-Port per
+  HTTPS-Proxy-Host im NPM erreichbar machen (`NPM_URL=https://…`; diesen Proxy Host erst
+  in einem eigenen Lauf umstellen, wenn die anderen geklappt haben) oder ein Netz nur für
+  die beiden Hosts nutzen (VLAN, VPN). Für AdGuard Home gilt dasselbe.
 - Für ProxyKeep einen **eigenen NPM-Benutzer** ohne Administratorrechte anlegen: „Proxy
-  Hosts“ und „Certificates“ verwalten, Sichtbarkeit „Alle Elemente“.
+  Hosts“ und „Certificates“ verwalten, Sichtbarkeit „Alle Elemente“. Ein in der
+  Oberfläche angelegter Benutzer hat **kein Passwort**, bis man es im ⋮-Menü per „Set
+  Password“ setzt; bis dahin lehnt der NPM die Anmeldung ab.
 - Passwörter gehören in Dateien unter `secrets/` (siehe `secrets/README.md`), alle
   übrigen Einstellungen in `.env` (Vorlage `.env.example`).
 - Der DNS-Abgleich löst Namen über den Resolver des Containers auf. Fragt der Docker-Host

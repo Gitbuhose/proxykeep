@@ -7,7 +7,7 @@ from datetime import UTC, datetime, timedelta
 import pytest
 
 from proxykeep import config, dnscheck, inventory
-from proxykeep.providers import AUTH, FORBIDDEN, PROTOCOL, ProviderError
+from proxykeep.providers import AUTH, FORBIDDEN, HTTP, PROTOCOL, ProviderError
 from proxykeep.providers.npm import NpmClient, TokenCache, parse_certificate, parse_proxy_host
 
 import scenario
@@ -69,6 +69,73 @@ def test_revoked_token_signs_in_once_more():
     with NpmClient(NPM_URL, f.user, f.password, transport=f.transport(), tokens=tokens) as npm:
         assert len(npm.proxy_hosts()) == 11
     assert f.logins == 2
+
+
+def test_disabled_account_with_a_cached_token_shows_as_refused_sign_in():
+    """NPM answers 400 to the token of a disabled or deleted account; signing in afresh
+    turns that into "sign-in refused" instead of "unexpected answer (HTTP 400)"."""
+    f = scenario.npm()
+    tokens = TokenCache()
+    with NpmClient(NPM_URL, f.user, f.password, transport=f.transport(), tokens=tokens) as npm:
+        npm.proxy_hosts()
+    f.disabled = True
+    with NpmClient(NPM_URL, f.user, f.password, transport=f.transport(), tokens=tokens) as npm, \
+            pytest.raises(ProviderError) as exc:
+        npm.proxy_hosts()
+    assert (exc.value.kind, exc.value.status) == (AUTH, 400)
+    assert f.calls.count("GET /api/nginx/proxy-hosts") == 2          # not sent again after the 400
+    assert tokens.get((NPM_URL, f.user)) is None                     # the refused token is gone
+
+
+def test_disabled_account_stays_refused_on_the_same_client():
+    """After the fresh sign-in failed, the refused token must not be used again (it would
+    show the raw "HTTP 400" on the next request of the same client)."""
+    f = scenario.npm()
+    tokens = TokenCache()
+    with NpmClient(NPM_URL, f.user, f.password, transport=f.transport(), tokens=tokens) as npm:
+        npm.proxy_hosts()
+    f.disabled = True
+    with NpmClient(NPM_URL, f.user, f.password, transport=f.transport(), tokens=tokens) as npm:
+        for _ in range(2):
+            with pytest.raises(ProviderError) as exc:
+                npm.proxy_hosts()
+            assert (exc.value.kind, exc.value.status) == (AUTH, 400)
+    assert f.calls.count("GET /api/nginx/proxy-hosts") == 2          # the first page view and the old token
+
+
+def test_cached_token_dropped_after_500():
+    """NPM answers 500 to a token whose signature no longer fits (new keys.json, from its
+    source): the cached token goes, the request is not repeated, the next one signs in."""
+    f = scenario.npm()
+    tokens = TokenCache()
+    with NpmClient(NPM_URL, f.user, f.password, transport=f.transport(), tokens=tokens) as npm:
+        npm.proxy_hosts()
+    f.fail["/api/nginx/proxy-hosts"] = 500
+    with NpmClient(NPM_URL, f.user, f.password, transport=f.transport(), tokens=tokens) as npm:
+        with pytest.raises(ProviderError) as exc:
+            npm.proxy_hosts()
+        assert (exc.value.kind, exc.value.status) == (HTTP, 500)
+        assert tokens.get((NPM_URL, f.user)) is None and f.logins == 1
+        assert f.calls.count("GET /api/nginx/proxy-hosts") == 2
+        del f.fail["/api/nginx/proxy-hosts"]
+        assert len(npm.proxy_hosts()) == 11                         # the same client signs in again
+    assert f.logins == 2
+
+
+def test_request_refused_with_400_is_never_sent_twice():
+    """A 400 with a working account is NPM refusing the request itself: ProxyKeep signs in
+    afresh to tell the two apart, but does not repeat the request (it may be a POST)."""
+    f = scenario.npm()
+    tokens = TokenCache()
+    with NpmClient(NPM_URL, f.user, f.password, transport=f.transport(), tokens=tokens) as npm:
+        npm.proxy_hosts()
+    f.create_fail = 400
+    with NpmClient(NPM_URL, f.user, f.password, transport=f.transport(), tokens=tokens) as npm, \
+            pytest.raises(ProviderError) as exc:
+        npm.create_certificate("test")
+    assert (exc.value.kind, exc.value.status) == (HTTP, 400)
+    assert f.calls.count("POST /api/nginx/certificates") == 1 and f.logins == 2
+    assert tokens.get((NPM_URL, f.user)) is not None                 # the fresh token is kept
 
 
 def test_fresh_token_that_fails_is_not_retried():
