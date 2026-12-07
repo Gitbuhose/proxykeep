@@ -478,6 +478,6 @@
   "finding.tls_cert_not_yet_valid": "ProxyKeeps eigenes Zertifikat (TLS_CERT_FILE) gilt erst ab {date}",
   "finding.tls_cert_expires_soon": "ProxyKeeps eigenes Zertifikat (TLS_CERT_FILE) läuft in {days} Tagen ab ({date}) – erneuern und ProxyKeep neu starten",
   "overview.alpha_title": "Alpha – Testphase.",
-  "overview.alpha_text": "ProxyKeep ist noch nicht in echten Umgebungen erprobt. Einen Wechsel zuerst an einem Host ausprobieren, der kurz ausfallen darf, eine Sicherung von NPMs /data bereithalten und das Ergebnis im NPM prüfen.",
+  "overview.alpha_text": "Erste Versuche mit ProxyKeep in einer echten Umgebung liefen gut, breitere Tests fehlen aber noch. Einen Wechsel zuerst an einem Host ausprobieren, der kurz ausfallen darf, eine Sicherung von NPMs /data bereithalten und das Ergebnis im NPM prüfen.",
   "footer.alpha": "Alpha, Testphase"
 }

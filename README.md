@@ -9,7 +9,8 @@
 
 > [!WARNING]
 > **Alpha – ProxyKeep is in its test phase.** It works against the automated tests and a
-> test instance of NPM 2.17.1, but it has not yet been tried in real setups. It changes
+> test instance of NPM 2.17.1, and first tries in a real setup went well (a switch with
+> undo, an upload, a clean-up); wider testing is still missing. It changes
 > certificates on live proxy hosts: try it on hosts you can afford to lose for a moment,
 > keep a backup of NPM's `/data`, and please report what you find in the issues.
 
@@ -30,7 +31,7 @@ does what neither interface can:
 > **Status:** alpha, in its test phase (stage 2 of the [design](docs/design.md) built).
 > ProxyKeep shows the overview, proxy hosts, certificates and the DNS comparison,
 > uploads an own certificate with key check, switches proxy hosts to it and cleans up
-> expired certificates. Not yet tested in real setups.
+> expired certificates. First tries in a real setup went well; wider testing is still missing.
 
 ## What it shows
 
