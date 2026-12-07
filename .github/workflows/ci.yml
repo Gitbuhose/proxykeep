@@ -130,6 +130,10 @@ jobs:
         run: |
           pytest -q -rs -s tests_live | tee live.log      # -s: the tests print what they measured
           if grep -q "SKIPPED" live.log; then echo "::error::live tests were skipped"; exit 1; fi
+      - name: TEMPORARY diagnosis of NPM's sign-in limit (remove before merge)
+        if: always()
+        run: |
+          docker exec ${{ job.services.npm.id }} sh -c 'printenv | grep -E "^(CI|DEBUG|NODE_ENV|DISABLE_RATE_LIMIT|NPM_PEER_SECRET)=" | sed "s/SECRET=.*/SECRET=(set)/"; ls /app/lib/express/ 2>&1; grep -n "isCI()\|CI ===\|NODE_ENV ===\|DISABLE_RATE" /app/lib/express/rate-limit.js 2>&1 | head; grep -n "RateLimiter" /app/routes/tokens.js 2>&1 | head'
 
   image:
     needs: [lint, test-sqlite, test-mysql, npm-live]
