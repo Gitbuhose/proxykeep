@@ -40,7 +40,8 @@ Die ausführliche Anleitung steht in der [englischen README](README.md). Das Wic
 - **NPM auf demselben Docker-Host:** ProxyKeep in das Docker-Netz des NPM legen –
   `compose.npm.yaml` dazuholen, in `.env` `NPM_NETWORK=<Netz des NPM-Containers>` und
   `NPM_URL=http://<NPM-Containername>:81`, Start mit
-  `docker compose -f compose.yaml -f compose.npm.yaml up -d`. Mit der Host-Adresse geht
+  `docker compose -f compose.yaml -f compose.npm.yaml up -d` (oder
+  `COMPOSE_FILE=compose.yaml:compose.npm.yaml` in `.env`). Mit der Host-Adresse geht
   es auch, ProxyKeep warnt dann aber vor Klartext, weil es die eigene Host-Adresse nicht
   erkennt.
 - **NPM auf einem anderen Host:** Die Klartext-Warnung ist berechtigt. Den Admin-Port per

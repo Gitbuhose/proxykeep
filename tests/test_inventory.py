@@ -111,15 +111,14 @@ def test_cached_token_dropped_after_500():
     with NpmClient(NPM_URL, f.user, f.password, transport=f.transport(), tokens=tokens) as npm:
         npm.proxy_hosts()
     f.fail["/api/nginx/proxy-hosts"] = 500
-    with NpmClient(NPM_URL, f.user, f.password, transport=f.transport(), tokens=tokens) as npm, \
-            pytest.raises(ProviderError) as exc:
-        npm.proxy_hosts()
-    assert (exc.value.kind, exc.value.status) == (HTTP, 500)
-    assert tokens.get((NPM_URL, f.user)) is None and f.logins == 1
-    assert f.calls.count("GET /api/nginx/proxy-hosts") == 2
-    del f.fail["/api/nginx/proxy-hosts"]
     with NpmClient(NPM_URL, f.user, f.password, transport=f.transport(), tokens=tokens) as npm:
-        assert len(npm.proxy_hosts()) == 11
+        with pytest.raises(ProviderError) as exc:
+            npm.proxy_hosts()
+        assert (exc.value.kind, exc.value.status) == (HTTP, 500)
+        assert tokens.get((NPM_URL, f.user)) is None and f.logins == 1
+        assert f.calls.count("GET /api/nginx/proxy-hosts") == 2
+        del f.fail["/api/nginx/proxy-hosts"]
+        assert len(npm.proxy_hosts()) == 11                         # the same client signs in again
     assert f.logins == 2
 
 

@@ -42,7 +42,7 @@ the account was disabled or deleted (measured in CI); from NPM's source only: 40
 password was changed since, 400 when expired (the cache keeps a token at most an hour),
 500 when its signature no longer fits (a new keys.json) – the cached token is then dropped
 without sending the request again.
-After either answer to the first request with a cached token, ProxyKeep signs in afresh:
+After a 400 or 401 to the first request with a cached token, ProxyKeep signs in afresh:
 a disabled account then shows as the clear "sign-in refused". Only after a 401 is the
 request sent once more; after a 400 with a working sign-in, the 400 stands (NPM refused
 the request itself, and a request must not go to NPM twice).
@@ -281,6 +281,7 @@ class NpmClient:
         except ProviderError as exc:
             if cached and exc.kind == HTTP and exc.status == 500:
                 self._tokens.drop(self._key, self._token)   # maybe NPM's new keys.json: sign in next time
+                self._token = None
                 raise
             if not cached or not (exc.kind == AUTH or (exc.kind == HTTP and exc.status == 400)):
                 raise
