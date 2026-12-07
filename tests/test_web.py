@@ -228,7 +228,8 @@ def test_connection_test_wrong_password_shows_no_body(settings_factory, caplog):
     c, npm, _ = _signed_in(settings_factory, NPM_PASSWORD="wrong-password-xyz")
     page = c.get("/connection")
     r = c.post("/connection", data={"csrf_token": token(page.text, "/connection")})
-    assert "pk-state-fail" in r.text and "HTTP 401" in r.text
+    assert "pk-state-fail" in r.text and "HTTP 400" in r.text and "Sign-in refused" in r.text
+    assert "Unexpected answer" not in r.text
     assert SECRET_IN_BODY not in r.text and SECRET_IN_BODY not in caplog.text
     assert "wrong-password-xyz" not in caplog.text
 

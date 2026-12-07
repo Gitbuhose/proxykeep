@@ -5,7 +5,11 @@ proxy hosts and certificates (stage 1), a host's certificate (stage 2).
 Measured against NPM 2.17.1:
 - GET  /api/            -> {status, setup, version: {major, minor, revision}}, no sign-in
 - POST /api/tokens      {identity, secret} -> {token, expires}; accounts with two-factor
-                        sign-in answer with requires_2fa instead of a token
+                        sign-in answer with requires_2fa instead of a token. A refused sign-in
+                        (wrong password, unknown e-mail, disabled account, account without a
+                        password) is 400, not 401 (NPM's AuthError; measured on a real NPM
+                        and in the CI job npm-live). More than 10 failures a minute for one
+                        address and account, or 30 for one address, answer 429.
 - GET  /api/users/me?expand=permissions -> {id, name, email, roles, permissions: {...}}
   Without expand the permissions are missing. A non-admin user needs visibility "all"
   and "manage" on proxy hosts and certificates.
@@ -31,7 +35,13 @@ Measured against NPM 2.17.1:
   (stage 2b; measured in CI, see docs/design.md)
 
 The token from POST /api/tokens lives 24 h. TokenCache keeps it in memory (never on disk)
-so a page view does not sign in again each time.
+so a page view does not sign in again each time. A cached token can stop working: 401 when
+the password was changed since, 400 when the account was disabled or deleted (NPM's source
+2.17.1 also answers 400 for an expired token, which the cache does not keep that long).
+After either answer to the first request with a cached token, ProxyKeep signs in afresh:
+a disabled account then shows as the clear "sign-in refused". Only after a 401 is the
+request sent once more; after a 400 with a working sign-in, the 400 stands (NPM refused
+the request itself, and a request must not go to NPM twice).
 """
 
 from __future__ import annotations
@@ -47,6 +57,7 @@ import httpx
 from proxykeep.certs import pem_blocks
 from proxykeep.providers import (
     AUTH,
+    HTTP,
     PROTOCOL,
     TWO_FACTOR,
     Check,
@@ -236,8 +247,13 @@ class NpmClient:
         return data, ms
 
     def login(self) -> int:
-        data, ms = request_json(self._http, SYSTEM, "POST", "/api/tokens",
-                                json={"identity": self._user, "secret": self._password})
+        try:
+            data, ms = request_json(self._http, SYSTEM, "POST", "/api/tokens",
+                                    json={"identity": self._user, "secret": self._password})
+        except ProviderError as exc:
+            if exc.kind == HTTP and exc.status == 400:              # NPM refuses a sign-in with 400
+                raise ProviderError(SYSTEM, AUTH, 400) from None
+            raise
         if isinstance(data, dict) and data.get("requires_2fa"):
             raise ProviderError(SYSTEM, TWO_FACTOR)
         token = data.get("token") if isinstance(data, dict) else None
@@ -259,10 +275,14 @@ class NpmClient:
         try:
             data, _ = send(self._http, SYSTEM, method, path, headers={"Authorization": f"Bearer {self._token}"}, **kw)
         except ProviderError as exc:
-            if not (cached and exc.kind == AUTH):
+            if not cached or not (exc.kind == AUTH or (exc.kind == HTTP and exc.status == 400)):
                 raise
-            self._tokens.drop(self._key, self._token)       # revoked or NPM restarted: sign in once more
-            self.login()
+            self._tokens.drop(self._key, self._token)
+            self._token = None
+            self.login()               # raises "sign-in refused" for a disabled or deleted account
+            if exc.kind != AUTH:
+                raise                  # 400 although the account is fine: NPM refused the request itself
+            # 401: the password was changed since; nothing happened, so send it once more
             data, _ = send(self._http, SYSTEM, method, path, headers={"Authorization": f"Bearer {self._token}"}, **kw)
         return data
 

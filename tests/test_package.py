@@ -53,7 +53,7 @@ def test_every_key_used_in_templates_and_code_exists():
     # dynamic keys: area.*, check.*, state.*, err.<kind>
     from proxykeep import providers
     kinds = [getattr(providers, n) for n in ("UNREACHABLE", "TIMEOUT", "TLS", "AUTH", "FORBIDDEN", "NOT_FOUND",
-                                              "HTTP", "PROTOCOL", "TWO_FACTOR", "REDIRECT")]
+                                              "HTTP", "PROTOCOL", "TWO_FACTOR", "REDIRECT", "RATE_LIMITED")]
     for key in [f"err.{k}" for k in kinds] + [f"state.{s}" for s in ("ok", "warn", "fail", "unknown")]:
         assert key in en, key
 

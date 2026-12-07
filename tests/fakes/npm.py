@@ -3,7 +3,9 @@
 
 Proxy hosts and certificates are raw NPM objects (`hosts`, `certs`); host() and cert()
 build typical ones. Each sign-in hands out a new token; revoke() makes all of them
-invalid, like an NPM restart with a new secret.
+invalid with 401, like a password change since the sign-in. As in NPM 2.17.1, a refused
+sign-in is 400; `disabled` refuses the sign-in and every token with 400 (a disabled or
+deleted account), and after `login_limit` failed sign-ins the answer is 429.
 
 PUT /api/nginx/proxy-hosts/{id} follows NPM's source and the HomeKeep measurement: the
 schema allows no unknown fields, the new certificate_id is saved *before* the nginx
@@ -68,6 +70,9 @@ class FakeNpm:
         self.delete_fail: int | None = None
         self.mangle_chain = False                          # store a different chain than sent
         self.get_cert_fail: set[int] = set()
+        self.disabled = False                              # account disabled: sign-in and tokens refused (400)
+        self.login_limit: int | None = None                # failed sign-ins before NPM answers 429
+        self.failed_logins = 0
 
     def revoke(self) -> None:
         self.valid_tokens.clear()
@@ -105,9 +110,14 @@ class FakeNpm:
                                              "version": {"major": v[0], "minor": v[1], "revision": v[2]}})
         if request.method == "POST" and path == "/api/tokens":
             body = json.loads(request.content)
-            if body.get("identity") != self.user or body.get("secret") != self.password:
-                # NPM's error body; must never reach a log or an exception text
-                return httpx.Response(401, json={"error": {"code": 401, "message": f"Invalid {SECRET_IN_BODY}"}})
+            if self.login_limit is not None and self.failed_logins >= self.login_limit:
+                return httpx.Response(429, headers={"Retry-After": "60"},
+                                      json={"error": {"code": 429, "message": "Too many login attempts."}})
+            if body.get("identity") != self.user or body.get("secret") != self.password or self.disabled:
+                # NPM 2.17.1 refuses a sign-in with 400 (AuthError); its error body must never
+                # reach a log or an exception text
+                self.failed_logins += 1
+                return httpx.Response(400, json={"error": {"code": 400, "message": f"Invalid {SECRET_IN_BODY}"}})
             if self.requires_2fa:
                 return httpx.Response(200, json={"requires_2fa": True, "challenge_token": "abc"})
             self.logins += 1
@@ -117,6 +127,8 @@ class FakeNpm:
         auth = request.headers.get("authorization", "")
         if not auth.startswith("Bearer ") or auth[7:] not in self.valid_tokens:
             return httpx.Response(401, json={"error": {"message": "unauthorised"}})
+        if self.disabled:                                  # "User cannot be loaded for Token"
+            return httpx.Response(400, json={"error": {"code": 400, "message": SECRET_IN_BODY}})
         if path in self.fail:
             return httpx.Response(self.fail[path], json={"error": {"message": SECRET_IN_BODY}})
         if request.method == "GET" and path == "/api/users/me":

@@ -51,7 +51,39 @@ def test_npm_wrong_password(caplog):
     fake = FakeNpm()
     checks = npm.check(NPM_URL, fake.user, "wrong", transport=fake.transport())
     assert states(checks) == [("reachable", "ok"), ("login", "fail")]
-    assert checks[1].detail == "err.auth" and checks[1].params["status"] == 401
+    assert checks[1].detail == "err.auth" and checks[1].params["status"] == 400   # NPM 2.17.1: 400, not 401
+    assert SECRET_IN_BODY not in caplog.text
+
+
+def test_npm_refused_sign_in_is_auth_for_every_reason():
+    """NPM 2.17.1 answers 400 for a wrong password, an unknown e-mail, a disabled account
+    and an account without a password; all of them are "sign-in refused", not "unexpected"."""
+    fake = FakeNpm()
+    for user, password in ((fake.user, "wrong"), ("nobody@example.org", fake.password)):
+        with pytest.raises(ProviderError) as info:
+            npm.NpmClient(NPM_URL, user, password, transport=fake.transport()).login()
+        assert (info.value.kind, info.value.status) == ("auth", 400)
+    fake.disabled = True
+    checks = npm.check(NPM_URL, fake.user, fake.password, transport=fake.transport())
+    assert states(checks) == [("reachable", "ok"), ("login", "fail")] and checks[1].detail == "err.auth"
+
+
+def test_npm_other_errors_of_the_sign_in_keep_their_kind():
+    client = npm.NpmClient(NPM_URL, "proxykeep@example.org", "pw", transport=httpx.MockTransport(
+        lambda r: httpx.Response(500, json={"error": {"message": SECRET_IN_BODY}})))
+    with pytest.raises(ProviderError) as info:
+        client.login()
+    assert (info.value.kind, info.value.status) == ("http", 500)
+
+
+def test_npm_too_many_sign_ins(caplog):
+    caplog.set_level(logging.DEBUG)
+    fake = FakeNpm()
+    fake.login_limit = 2
+    for _ in range(2):
+        npm.check(NPM_URL, fake.user, "wrong", transport=fake.transport())
+    checks = npm.check(NPM_URL, fake.user, fake.password, transport=fake.transport())
+    assert checks[1].detail == "err.rate_limited" and checks[1].params["status"] == 429
     assert SECRET_IN_BODY not in caplog.text
 
 
