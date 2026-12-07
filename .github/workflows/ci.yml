@@ -133,6 +133,9 @@ jobs:
         run: |
           pytest -q -rs -s tests_live | tee live.log      # -s: the tests print what they measured
           if grep -q "SKIPPED" live.log; then echo "::error::live tests were skipped"; exit 1; fi
+      - name: "TEMPORARY: keep-alive across nginx reloads (measurement, remove before merge)"
+        if: always()
+        run: python tests_live/measure_keepalive.py
 
   image:
     needs: [lint, test-sqlite, test-mysql, npm-live]
