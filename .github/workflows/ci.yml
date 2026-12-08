@@ -58,8 +58,8 @@ jobs:
     runs-on: ubuntu-latest
     services:
       mysql:
-        # pinned by digest (measured 2026-12-04); not updated by Dependabot, refresh by hand
-        image: mysql:8.4
+        # 8.4 LTS, pinned by digest (measured 2026-12-08: 8.4.13); not updated by Dependabot, refresh by hand
+        image: mysql:8.4@sha256:32e5836cf9530d670b55a27114f647c7d6bca27efacb87b47f83b41e7362c378
         env:
           MYSQL_ROOT_PASSWORD: ci-root-password
           MYSQL_DATABASE: proxykeep_test
@@ -87,11 +87,6 @@ jobs:
         run: |
           pytest -q -rs | tee pytest.log
           if grep -q "SKIPPED" pytest.log; then echo "::error::MySQL tests were skipped"; exit 1; fi
-      - name: TEMPORARY measure the MySQL 8.4 digest - remove before merge
-        if: always()
-        run: |
-          docker image inspect mysql:8.4 --format '{{json .RepoDigests}}'
-          docker exec ${{ job.services.mysql.id }} mysqld --version
 
   npm-live:
     # Against a real NPM, the version the known traps were measured on: read test (stage 1),

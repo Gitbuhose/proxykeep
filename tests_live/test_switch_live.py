@@ -56,7 +56,17 @@ def served(name: str) -> str:
 
 
 def test_nginx_serves_the_certificate_by_name(expect):
-    assert served("app.example.org") == colons(expect["main_sha256"])
+    """test_npm_live.py ends with a PUT back to the main certificate, and NPM reloads nginx
+    only after its answer (design.md): wait for the reload instead of asking at once (that
+    race failed once in CI, 2026-12-08)."""
+    import time
+    want, start = colons(expect["main_sha256"]), time.monotonic()
+    got = served("app.example.org")
+    while got != want and time.monotonic() - start < 15:
+        time.sleep(0.25)
+        got = served("app.example.org")
+    print(f"\nmeasured: nginx served the main certificate after {time.monotonic() - start:.2f} s")
+    assert got == want
 
 
 def test_switch_and_undo_through_the_web(expect, tmp_path):
