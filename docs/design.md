@@ -1,6 +1,6 @@
 # ProxyKeep – design
 
-_Status: stage 2 (switch, upload, clean-up) · started 2026-12-03 · Python · SQLite/MySQL · GPL-3.0-or-later.
+_Status: v0.1.0, stage 2 (switch, upload, clean-up) · started 2026-12-03 · Python · SQLite/MySQL · GPL-3.0-or-later.
 Origin: the "proxy & certificates" module of the maintainer's HomeKeep dashboard (PHP),
 whose measurements and logic are taken over; no code is copied._
 
@@ -493,6 +493,9 @@ NPM refuses the other because a redirection host the user cannot see uses it.
    undo, lock, TLS probe) and 2b (upload with key check, clean-up) built.
    → **v0.1** after a security review; a release candidate (`v0.1.0-rc.1`) is tried on
    the maintainer's own NPM and AdGuard first, then the repository goes **public**.
+   Done: public since 2026-12-05; rc.1 (2026-12-06) and rc.2 (2026-12-07) ran on the
+   maintainer's setup; a second security review led to rc.3 (2026-12-08), which passed
+   the acceptance there (four hosts switched and back); **v0.1.0** follows from it.
 3. **Create host with DNS rewrite**, buttons in the comparison (create, switch, delete).
 4. **ACME with EAB:** certificate via DNS-01 (`acme` library, DNS providers as building
    blocks, one commercial CA first), rolled out automatically on a timer. Long completion

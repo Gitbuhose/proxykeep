@@ -479,7 +479,7 @@
   "finding.tls_cert_expired": "ProxyKeep's own certificate (TLS_CERT_FILE) expired on {date}",
   "finding.tls_cert_not_yet_valid": "ProxyKeep's own certificate (TLS_CERT_FILE) is valid only from {date}",
   "finding.tls_cert_expires_soon": "ProxyKeep's own certificate (TLS_CERT_FILE) expires in {days} days ({date}) – renew it and restart ProxyKeep",
-  "overview.alpha_title": "Alpha – test phase.",
-  "overview.alpha_text": "First tries of ProxyKeep in a real setup went well, but wider testing is still missing. Try a switch on a host that may fail for a moment first, keep a backup of NPM's /data, and check the result in NPM.",
-  "footer.alpha": "alpha, test phase"
+  "overview.early_title": "Early version.",
+  "overview.early_text": "ProxyKeep runs in a real setup, but wider use is still missing. Try a switch on a host that may fail for a moment first, keep a backup of NPM's /data, and check the result in NPM.",
+  "footer.stage": "early version"
 }

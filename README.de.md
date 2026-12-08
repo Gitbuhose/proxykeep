@@ -8,12 +8,12 @@
 # ProxyKeep (Kurzfassung)
 
 > [!WARNING]
-> **Alpha – ProxyKeep ist in der Testphase.** Es läuft gegen die automatischen Tests und
-> eine Testinstanz von NPM 2.17.1; erste Versuche in einer echten Umgebung (ein Wechsel mit
-> Rückgängig, ein Upload, ein Aufräumen) liefen gut, breitere Tests fehlen noch. Es
-> ändert Zertifikate an laufenden Proxy Hosts: zuerst an Hosts ausprobieren, die kurz
-> ausfallen dürfen, eine Sicherung von NPMs `/data` bereithalten und Auffälliges bitte in
-> den Issues melden.
+> **Frühe Version (v0.1).** ProxyKeep ist gegen die automatischen Tests und eine
+> Testinstanz von NPM 2.17.1 geprüft, hatte zwei Sicherheitsprüfungen und läuft in einer
+> echten Umgebung (Wechsel mit Rückgängig, ein Upload, ein Aufräumen); breiterer Einsatz
+> fehlt noch. Es ändert Zertifikate an laufenden Proxy Hosts: einen Wechsel zuerst an
+> Hosts ausprobieren, die kurz ausfallen dürfen, eine Sicherung von NPMs `/data`
+> bereithalten und Auffälliges bitte in den Issues melden.
 
 Ein kleiner Container neben **Nginx Proxy Manager** und **AdGuard Home**:
 
@@ -24,11 +24,11 @@ Ein kleiner Container neben **Nginx Proxy Manager** und **AdGuard Home**:
 3. **Später: Zertifikate per ACME mit EAB** (gekaufte Zertifikate kommerzieller Anbieter) holen
    und automatisch verteilen.
 
-> **Stand:** Alpha, in der Testphase (Stufe 2 gebaut). ProxyKeep zeigt Übersicht, Proxy
+> **Stand:** v0.1, eine frühe Version (Stufe 2 gebaut). ProxyKeep zeigt Übersicht, Proxy
 > Hosts, Zertifikate und DNS-Abgleich, lädt ein eigenes Zertifikat mit Schlüsselprüfung
 > hoch, stellt Proxy Hosts darauf um (Prüfung, Protokoll je Host, TLS-Probe, Rückgängig)
-> und räumt abgelaufene Zertifikate auf. Erste Versuche in einer echten Umgebung liefen gut,
-> breitere Tests fehlen noch.
+> und räumt abgelaufene Zertifikate auf. Es läuft in einer echten Umgebung; breiterer
+> Einsatz fehlt noch.
 
 Die ausführliche Anleitung steht in der [englischen README](README.md). Das Wichtigste:
 

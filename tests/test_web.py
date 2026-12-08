@@ -282,11 +282,11 @@ def test_connection_test_not_configured(settings_factory):
     assert r.text.count("pk-state-unknown") == 2
 
 
-def test_alpha_notice(settings_factory):
+def test_early_version_notice(settings_factory):
     c = make_client(settings_factory(DNS_PROVIDER="none"))
-    assert "alpha, test phase" in c.get("/setup").text          # footer, also before signing in
+    assert "· early version" in c.get("/setup").text            # footer, also before signing in
     setup_account(c)
     page = c.get("/").text
-    assert 'id="alpha"' in page and "Alpha – test phase." in page
+    assert 'id="early"' in page and "Early version." in page
     de = c.get("/", headers={"Accept-Language": "de-DE,de;q=0.9"}).text
-    assert "Alpha – Testphase." in de and "Alpha, Testphase" in de
+    assert "Frühe Version." in de and "· frühe Version" in de
