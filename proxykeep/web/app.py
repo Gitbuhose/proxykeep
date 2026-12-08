@@ -71,7 +71,7 @@ REFRESH_AFTER = 300          # re-issue the session cookie at most every 5 minut
 UPLOAD_MAX_BODY = 512 * 1024
 FORM_MAX_BODY = 64 * 1024        # every other form: a few short fields
 BODY_TIMEOUT = 15.0              # seconds for a whole request body (an upload in the LAN takes milliseconds)
-BODY_SLOTS = 64                  # request bodies read at the same time
+BODY_SLOTS = 64                  # bodies still incomplete after 1 s, read at the same time (no signed session)
 UPLOAD_FIELDS = ("csrf_token", "name", "certificate", "chain", "key")
 DATE_PARAMS = {"date", "current", "until"}
 ISO_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}([+-]\d{2}:\d{2})?$")
@@ -180,7 +180,7 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
 
     def signed_session(scope) -> bool:
         """A validly signed, unexpired session cookie (no database look-up): only then may a
-        body be bigger than a plain form."""
+        body be bigger than a plain form, and only then does a slow body need no place."""
         return state.signer.load(HTTPConnection(scope).cookies.get(SESSION_COOKIE)) is not None
 
     # before any route or form parsing (the upload route reads its body itself and gives its
@@ -188,7 +188,7 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
     # session everything above FORM_MAX_BODY). Only TrustedHostMiddleware, Starlette's
     # ServerErrorMiddleware and SecurityHeaders (see _App) sit outside it.
     app.add_middleware(BodyLimit, default=FORM_MAX_BODY, per_path={"/certificates/upload": 2 * UPLOAD_MAX_BODY},
-                       timeout=BODY_TIMEOUT, slots=BODY_SLOTS, allow_big=signed_session)
+                       timeout=BODY_TIMEOUT, slots=BODY_SLOTS, signed=signed_session)
     if settings.allowed_hosts:
         # against DNS rebinding: a foreign name pointed at ProxyKeep's address gets 400. Loopback and
         # LISTEN_HOST stay allowed for the health check.

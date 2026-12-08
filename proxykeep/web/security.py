@@ -43,6 +43,7 @@ class SecurityHeaders:
 
         async def send_with_headers(message):
             if message["type"] == "http.response.start":
+                message.setdefault("headers", [])            # optional in ASGI
                 headers = MutableHeaders(scope=message)
                 for k, v in HEADERS.items():
                     headers.setdefault(k, v)
@@ -64,15 +65,21 @@ class BodyLimit:
     likes (measured: a silent body held for 45 s, 500 slow bodies for over 60 s), and every
     waiting body sits in memory (measured: 300 bodies of 1 MiB to the upload path took the
     process from 111 to 464 MiB, and it did not shrink after they closed). So the whole body
-    must arrive within `timeout` seconds (else 408), at most `slots` bodies are read at a
-    time (else 503), and a bigger limit from `per_path` applies only if `allow_big(scope)`
-    says so – the app lets only requests with a validly signed session cookie send more
-    than `default` bytes."""
+    must arrive within `timeout` seconds (else 408), and a bigger limit from `per_path`
+    applies only if `signed(scope)` says so – the app passes a check for a validly signed
+    session cookie.
+
+    Without a signed session, a body still incomplete after `grace` seconds needs one of
+    `slots` places to go on (else 503, no queue). A form from a browser arrives with its
+    headers, so sign-in never competes for a place; only bodies that are really slow do.
+    (A plain cap on all bodies let 64 idle connections block every POST, sign-in included
+    – found in the second review.) Signed requests need no place: only the administrator's
+    browser has such a cookie."""
 
     def __init__(self, app, default: int, per_path: dict[str, int] | None = None, *, timeout: float = 15.0,
-                 slots: int = 64, allow_big: Callable[[dict], bool] | None = None):
+                 grace: float = 1.0, slots: int = 64, signed: Callable[[dict], bool] | None = None):
         self.app, self.default, self.per_path = app, default, per_path or {}
-        self.timeout, self.allow_big = timeout, allow_big or (lambda scope: True)
+        self.timeout, self.grace, self.signed = timeout, grace, signed or (lambda scope: True)
         self.slots = asyncio.Semaphore(slots)
 
     async def __call__(self, scope, receive, send):
@@ -84,9 +91,8 @@ class BodyLimit:
             await _plain(send, 400, "Bad Request")                  # this check the last
             return
         headers = dict(raw)
-        limit = self.default
-        if scope["path"] in self.per_path and self.allow_big(scope):
-            limit = self.per_path[scope["path"]]
+        signed = self.signed(scope)
+        limit = self.per_path[scope["path"]] if signed and scope["path"] in self.per_path else self.default
         length = headers.get("content-length", "").strip()
         if length and not length.isdigit():
             await _plain(send, 400, "Bad Request")
@@ -99,17 +105,21 @@ class BodyLimit:
         if length and int(length) > limit:
             await _plain(send, 413, "Content Too Large")
             return
-        if self.slots.locked():                                     # all slots busy: no queue
-            await _plain(send, 503, "Service Unavailable", retry_after=True)
+        body = bytearray()
+        loop = asyncio.get_running_loop()
+        try:
+            async with asyncio.timeout(self.timeout):
+                state = await _read(receive, body, limit, None if signed else loop.time() + self.grace)
+                if state == SLOW:
+                    if self.slots.locked():                         # all places taken: no queue
+                        await _plain(send, 503, "Service Unavailable", retry_after=True)
+                        return
+                    async with self.slots:
+                        state = await _read(receive, body, limit, None)
+        except TimeoutError:
+            await _plain(send, 408, "Request Timeout")
             return
-        async with self.slots:
-            try:
-                async with asyncio.timeout(self.timeout):
-                    body = await _read(receive, limit)
-            except TimeoutError:
-                await _plain(send, 408, "Request Timeout")
-                return
-        if body is None:                                            # client went away
+        if state == GONE:                                           # client went away
             return
         if len(body) > limit:
             await _plain(send, 413, "Content Too Large")
@@ -126,17 +136,29 @@ class BodyLimit:
         await self.app(scope, replay, send)
 
 
-async def _read(receive, limit: int) -> bytearray | None:
-    """The whole body, or as soon as it is longer than `limit`, the part read so far; None
-    if the client disconnected."""
-    body = bytearray()
+DONE, SLOW, GONE = "done", "slow", "gone"
+
+
+async def _read(receive, body: bytearray, limit: int, until: float | None) -> str:
+    """Add to `body` until it is complete or longer than `limit` (DONE), the client went away
+    (GONE) or the loop time `until` passed (SLOW; the message being awaited stays with the
+    server and comes with the next receive)."""
     while True:
-        message = await receive()
+        try:
+            if until is None:
+                message = await receive()
+            else:
+                async with asyncio.timeout_at(until):
+                    message = await receive()
+        except TimeoutError:
+            if until is None:
+                raise
+            return SLOW
         if message["type"] == "http.disconnect":
-            return None
+            return GONE
         body += message.get("body", b"")
         if len(body) > limit or not message.get("more_body", False):
-            return body
+            return DONE
 
 
 async def _plain(send, status: int, text: str, retry_after: bool = False) -> None:

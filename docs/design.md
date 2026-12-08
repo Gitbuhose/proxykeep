@@ -686,20 +686,23 @@ real setup.
     body as long as the client likes (measured: 45 s of silence, 500 slow bodies for over
     60 s), and 300 bodies of 1 MiB to the upload path without signing in took the process
     from 111 to 464 MiB, which it kept after they closed. Now the whole body must arrive
-    within 15 s (408), at most 64 bodies are read at a time (503 with `Retry-After`, no
-    queue), and the upload path's bigger limit applies only with a validly signed session
-    cookie (signature and age, no database look-up); without one it is 64 KiB like every
-    other form. Measured on uvicorn after the change: silent body → 408 after 15.0 s and
-    the connection is closed; 300 × 1 MiB without a session → 413 each, memory unchanged;
-    80 slow bodies → 64 × 408, 16 × 503, `/login` answers meanwhile.
+    within 15 s (408), and the upload path's bigger limit applies only with a validly
+    signed session cookie (signature and age, no database look-up); without one it is
+    64 KiB like every other form. Without a signed session, a body still incomplete after
+    1 s needs one of 64 places to go on (503 with `Retry-After`, no queue). A browser's
+    form arrives with its headers and never needs a place, nor does a request with a
+    signed session. (A first version counted every body: 64 idle connections then blocked
+    every POST, sign-in included – found by the second review round.) Measured on uvicorn:
+    silent body → 408 after 15.0 s and the connection is closed; 300 × 1 MiB without a
+    session → 413 each, memory unchanged; 100 connections that keep reopening idle bodies
+    → 10 of 10 sign-ins with the right password go through (303).
   - Security headers come from a pure ASGI wrapper around Starlette's whole middleware
     stack (`build_middleware_stack`), so the 500 of `ServerErrorMiddleware` and the 400 of
     `TrustedHostMiddleware` carry them too (both had none, measured).
   - Not covered, measured: uvicorn's own answer to a broken request (`400 Invalid HTTP
     request received.`) comes before the app and has no headers; and uvicorn keeps a
     connection whose request *headers* trickle in (40 s measured) – that happens before
-    the app as well and costs a few KiB per connection. A memory limit in `compose.yaml`
-    keeps either from taking the host down.
+    the app as well and costs a few KiB per connection.
   - Signing out without a session (SameSite keeps the cookie away from a foreign page)
     still needs a matching origin; before, a foreign page could delete the cookie.
   - Deleting needs no switch lock: switch and undo refuse an expired target (`expired`
