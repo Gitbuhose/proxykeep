@@ -674,10 +674,11 @@ real setup.
     answer is a protocol error, since it would be unpacked before counting), at most
     16 MiB, deeply nested JSON is a protocol error (whether `json` raises depends on the
     stack: it did locally, not on the CI runner – the client's type check catches both).
-    Since the second review (2026-12-08): at most 200,000 JSON values per answer, counted
+    Since the second review (2026-12-08): at most 500,000 JSON values per answer, counted
     as commas and opening brackets **before** parsing (16 MiB of `[{},{},…]` took 34 s and
-    1.8 GB, now refused in 0.03 s; 5,000 realistic hosts pass in 0.04 s with 4 MiB), at
-    most 5,000 proxy hosts or certificates per list, and a **deadline per call** (twice the
+    1.8 GB, now refused in 0.03 s; the most that passes, 249,000 empty objects, takes
+    15 MiB; a heavy proxy host counts 65–83, so 5,000 of them fit), at most 5,000 proxy
+    hosts or certificates per list, and a **deadline per call** (twice the
     read timeout, at most 10 s more: pages 8 s, writes 40 s), because httpx's timeouts
     count per read and a server sending one byte at a time held a call for as long as it
     liked, head included. A watchdog thread shuts the call's socket down at the deadline;
@@ -685,7 +686,9 @@ real setup.
     (TLS detaches the original socket object, measured: without the duplicate the
     watchdog missed TLS). For that, AdGuard calls now also use one connection per
     request. Measured: a drip of head or body with 0.5 s read timeout ends after 1.0 s,
-    over TLS too. `compose.yaml` limits the container to 512 MiB and 256 processes.
+    over TLS too; an answer without a length that the watchdog cuts off is a timeout, not
+    a complete answer. `compose.yaml` limits the container to 512 MiB (no swap on top) and
+    256 processes.
   - Two `Content-Type` headers in a request are refused (Starlette reads the first, the
     body check the last).
   - An `ADMIN_USER` or `set-password` name that MySQL's unique index treats as an existing

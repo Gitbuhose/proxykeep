@@ -137,10 +137,10 @@ def test_too_many_list_items_from_npm(monkeypatch):
 class _Drip:
     """A real server that sends its answer one byte at a time (head or body)."""
 
-    def __init__(self, head_slow: bool, pause: float = 0.1, tls=None):
+    def __init__(self, head_slow: bool, pause: float = 0.1, tls=None, length: bool = True):
         import socket
         import threading
-        self.tls = tls
+        self.tls, self.length = tls, length
         self.sock = socket.socket()
         self.sock.bind(("127.0.0.1", 0))
         self.sock.listen(4)
@@ -160,7 +160,8 @@ class _Drip:
                     conn = self.tls.wrap_socket(conn, server_side=True)
                 conn.recv(65536)
                 body = b"[" + b"1," * 30 + b"1]"
-                head = b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: %d\r\n\r\n" % len(body)
+                head = b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n"
+                head += (b"content-length: %d\r\n\r\n" % len(body)) if self.length else b"\r\n"   # else: until close
                 slow, fast = (head, body) if self.head_slow else (body, head)
                 if not self.head_slow:
                     conn.sendall(fast)
@@ -200,14 +201,15 @@ def _tls_context(tmp_path):
     return ctx
 
 
-@pytest.mark.parametrize("head_slow,tls", [(False, False), (True, False), (True, True)],
-                         ids=["body", "head", "tls-head"])
-def test_whole_answer_has_a_deadline(head_slow, tls, tmp_path):
+@pytest.mark.parametrize("head_slow,tls,length", [(False, False, True), (True, False, True), (True, True, True),
+                                                (False, False, False)],
+                         ids=["body", "head", "tls-head", "body-until-close"])
+def test_whole_answer_has_a_deadline(head_slow, tls, length, tmp_path):
     """httpx's read timeout counts per read: one byte every 0.1 s never trips 0.5 s. The whole
     call has 2 × 0.5 s; the drip would take over 6 s. Over TLS the watchdog must reach the
     socket that the TLS layer took over."""
     import time
-    srv = _Drip(head_slow, tls=_tls_context(tmp_path) if tls else None)
+    srv = _Drip(head_slow, tls=_tls_context(tmp_path) if tls else None, length=length)
     try:
         scheme = "https" if tls else "http"
         c = make_client(f"{scheme}://127.0.0.1:{srv.port}", verify=False, timeout=0.5, transport=None)
@@ -227,3 +229,22 @@ def test_call_deadline_fits_the_lock_and_the_upload_log():
     assert call_deadline(READ_TIMEOUT.read) == 8 and call_deadline(WRITE_TIMEOUT.read) == 40
     assert 2 * call_deadline(WRITE_TIMEOUT.read) < runs.LOCK_STALE.total_seconds()          # two calls per heartbeat
     assert 7 * call_deadline(WRITE_TIMEOUT.read) < certactions.STALE.total_seconds()        # an upload's calls
+
+
+def test_deadline_without_a_socket():
+    """A transport without a socket (the watchdog cannot shut anything down): the clock check
+    in the body loop ends the call."""
+    import time
+
+    class Slow(httpx.SyncByteStream):
+        def __iter__(self):
+            for _ in range(40):
+                time.sleep(0.05)
+                yield b" "
+
+    c = make_client("http://npm.example.org", verify=False, timeout=0.5,
+                    transport=httpx.MockTransport(lambda r: httpx.Response(200, stream=Slow())))
+    start = time.monotonic()
+    with pytest.raises(ProviderError) as e:
+        request_json(c, "npm", "GET", "/api/x")
+    assert e.value.kind == "timeout" and time.monotonic() - start < 1.8

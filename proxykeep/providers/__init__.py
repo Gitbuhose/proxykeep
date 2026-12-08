@@ -68,8 +68,10 @@ def make_client(base_url: str, *, verify: bool | ssl.SSLContext, timeout: float,
 MAX_ANSWER = 16 * 1024 * 1024    # bytes of one answer from NPM or AdGuard; a larger one is refused
 # JSON values in one answer, counted before parsing as commas plus opening brackets (an upper
 # bound). Parsing makes an object of each: 16 MiB of "[{},{},…]" are 5.6 million dicts and
-# took 1.8 GB (measured). A real answer has a few hundred values per proxy host.
-MAX_JSON_VALUES = 200_000
+# took 1.8 GB (measured); the most that passes now, 249,000 of them, took 15 MiB. A heavy
+# proxy host (5 domains, 5 locations, advanced config) counts 65–83, so 5,000 of them fit
+# and npm.MAX_ITEMS is the limit that bites.
+MAX_JSON_VALUES = 500_000
 
 
 def call_deadline(read_timeout: float) -> float:
@@ -169,6 +171,10 @@ def _read_limited(client: httpx.Client, system: str, method: str, path: str, wat
             if watchdog.expired():
                 raise ProviderError(system, TIMEOUT)
             body.append(chunk)
+        # an answer without a length ends when the connection closes – the watchdog's
+        # shutdown looks the same (fourth review round)
+        if watchdog.expired():
+            raise ProviderError(system, TIMEOUT)
     finally:
         resp.close()
     headers = [(k, v) for k, v in resp.headers.multi_items() if k.lower() not in ("content-encoding", "content-length")]

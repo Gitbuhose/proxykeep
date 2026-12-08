@@ -40,6 +40,7 @@ services:
     # upper bounds, so a flood of requests or a broken answer from NPM cannot take the
     # host's memory (ProxyKeep needs about 110 MiB)
     mem_limit: 512m
+    memswap_limit: 512m     # no swap on top: a flood ends in a clean restart, not in swapping
     pids_limit: 256
 
 volumes:
