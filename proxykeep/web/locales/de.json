@@ -283,6 +283,8 @@
   "switch.no_hosts": "Kein Proxy Host nutzt dieses Zertifikat.",
   "switch.start": "Wechsel starten",
   "switch.start_help": "In der gezeigten Reihenfolge, der Probe-Host zuerst.",
+  "switch.check_all": "Alle auswählen",
+  "switch.check_none": "Keine auswählen",
   "switch.err.none": "Mindestens einen Proxy Host wählen.",
   "switch.err.busy": "Ein anderer Wechsel läuft. Bitte warten, bis er fertig ist.",
   "switch.err.npm": "Der NPM ist gerade nicht lesbar; nichts wurde geändert.",

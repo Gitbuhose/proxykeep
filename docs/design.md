@@ -277,7 +277,7 @@ and builds the findings.
 
 | Page | Does |
 |---|---|
-| `/switch` | Preview: "from" (default: the main certificate) and "to" (default: the certificate that passes every check and lives longest), the checks, every host on "from" in run order with a check box and marks; start |
+| `/switch` | Preview: "from" (default: the main certificate) and "to" (default: the certificate that passes every check and lives longest), the checks, every host on "from" in run order with a check box and marks ("select all" / "select none" from `proxykeep.js`, hidden without JavaScript; boxes of uncovered hosts stay off); start |
 | `/runs` | History of all runs |
 | `/runs/{id}` | One run with every host (status, nginx, time, message); refreshes itself while it runs; undo with a preview from the live state |
 

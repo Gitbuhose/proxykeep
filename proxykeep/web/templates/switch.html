@@ -77,10 +77,16 @@
 {% endif %}
 
 {% if plan.source %}
-<form method="post" action="/switch">
+<form method="post" action="/switch" data-pk-checks>
   <input type="hidden" name="csrf_token" value="{{ csrf_for('/switch') }}">
   <input type="hidden" name="cert_from" value="{{ plan.source.npm.id }}">
   <input type="hidden" name="cert_to" value="{{ plan.target.npm.id if plan.target else '' }}">
+  {% if plan.selectable | length > 1 %}
+  <div class="mb-2" id="sw-check-all" data-pk-checks-bar hidden>
+    <button type="button" class="btn btn-sm btn-outline-secondary" data-pk-check="all">{{ t('switch.check_all') }}</button>
+    <button type="button" class="btn btn-sm btn-outline-secondary" data-pk-check="none">{{ t('switch.check_none') }}</button>
+  </div>
+  {% endif %}
   <div class="table-responsive">
   <table class="table table-sm align-middle">
     <thead><tr><th>#</th><th></th><th>{{ t('hosts.domains') }}</th><th>{{ t('hosts.state') }}</th><th>{{ t('switch.notes') }}</th></tr></thead>

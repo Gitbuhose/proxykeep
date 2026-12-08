@@ -142,3 +142,31 @@
     start();
   }
 })();
+
+// Switch form: "select all" / "select none" for the host check boxes. The bar is hidden
+// in the markup and only shown here, so without JavaScript nothing points to buttons
+// that do nothing. Disabled boxes (hosts the new certificate does not cover) stay as
+// they are; they are not sent anyway.
+(function () {
+  "use strict";
+  function setup(form) {
+    var bar = form.querySelector("[data-pk-checks-bar]");
+    if (!bar) { return; }
+    bar.querySelectorAll("[data-pk-check]").forEach(function (b) {
+      b.addEventListener("click", function () {
+        var on = b.getAttribute("data-pk-check") === "all";
+        form.querySelectorAll('input[type="checkbox"][name="host"]').forEach(function (box) {
+          if (!box.disabled) { box.checked = on; }
+        });
+      });
+    });
+    bar.hidden = false;
+  }
+
+  function start() { document.querySelectorAll("form[data-pk-checks]").forEach(setup); }
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", start);
+  } else {
+    start();
+  }
+})();
