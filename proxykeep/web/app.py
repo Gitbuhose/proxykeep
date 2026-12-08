@@ -33,6 +33,7 @@ from sqlalchemy import Engine
 from sqlalchemy.exc import IntegrityError
 from starlette.concurrency import run_in_threadpool
 from starlette.middleware.trustedhost import TrustedHostMiddleware
+from starlette.requests import HTTPConnection
 
 from proxykeep import (
     __version__,
@@ -69,6 +70,8 @@ REFRESH_AFTER = 300          # re-issue the session cookie at most every 5 minut
 # three). Anything bigger is refused before it is read.
 UPLOAD_MAX_BODY = 512 * 1024
 FORM_MAX_BODY = 64 * 1024        # every other form: a few short fields
+BODY_TIMEOUT = 15.0              # seconds for a whole request body (an upload in the LAN takes milliseconds)
+BODY_SLOTS = 64                  # bodies still incomplete after 1 s, read at the same time (no signed session)
 UPLOAD_FIELDS = ("csrf_token", "name", "certificate", "chain", "key")
 DATE_PARAMS = {"date", "current", "until"}
 ISO_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}([+-]\d{2}:\d{2})?$")
@@ -136,6 +139,14 @@ def throttle_address(ip: str) -> str:
     return str(ipaddress.ip_network(f"{addr}/64", strict=False))
 
 
+
+class _App(FastAPI):
+    """FastAPI with SecurityHeaders around Starlette's complete middleware stack, so that
+    the 500 of ServerErrorMiddleware (outside every added middleware) gets the headers too."""
+
+    def build_middleware_stack(self):
+        return SecurityHeaders(super().build_middleware_stack())
+
 def create_app(settings: Settings, engine: Engine | None = None, *,
                npm_transport: httpx.BaseTransport | None = None,
                dns_transport: httpx.BaseTransport | None = None, resolver: Resolver | None = None,
@@ -163,13 +174,21 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
         yield
         engine.dispose()
 
-    app = FastAPI(title="ProxyKeep", version=__version__, docs_url=None, redoc_url=None, openapi_url=None,
-                  lifespan=lifespan)
+    app = _App(title="ProxyKeep", version=__version__, docs_url=None, redoc_url=None, openapi_url=None,
+               lifespan=lifespan)
     app.state.pk = state
-    app.add_middleware(SecurityHeaders)
-    # outermost: before any route or form parsing (the upload route reads its body itself and
-    # gives its own message up to UPLOAD_MAX_BODY; twice that is refused here)
-    app.add_middleware(BodyLimit, default=FORM_MAX_BODY, per_path={"/certificates/upload": 2 * UPLOAD_MAX_BODY})
+
+    def signed_session(scope) -> bool:
+        """A validly signed, unexpired session cookie (no database look-up): only then may a
+        body be bigger than a plain form, and only then does a slow body need no place."""
+        return state.signer.load(HTTPConnection(scope).cookies.get(SESSION_COOKIE)) is not None
+
+    # before any route or form parsing (the upload route reads its body itself and gives its
+    # own message up to UPLOAD_MAX_BODY; twice that is refused here, and without a signed
+    # session everything above FORM_MAX_BODY). Only TrustedHostMiddleware, Starlette's
+    # ServerErrorMiddleware and SecurityHeaders (see _App) sit outside it.
+    app.add_middleware(BodyLimit, default=FORM_MAX_BODY, per_path={"/certificates/upload": 2 * UPLOAD_MAX_BODY},
+                       timeout=BODY_TIMEOUT, slots=BODY_SLOTS, signed=signed_session)
     if settings.allowed_hosts:
         # against DNS rebinding: a foreign name pointed at ProxyKeep's address gets 400. Loopback and
         # LISTEN_HOST stay allowed for the health check.
@@ -841,9 +860,10 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
         """Sign-out ends every session of the account (generation + 1), so a copied
         cookie is worthless afterwards."""
         sess = current(request)
+        if not same_origin(request):                  # also without a session: a foreign page
+            return forbidden(request)                 # must not delete the cookie either
         if sess is not None:
-            if not same_origin(request) or not state.csrf.check(auth.session_binding(sess[0]), "/logout",
-                                                                csrf_token):
+            if not state.csrf.check(auth.session_binding(sess[0]), "/logout", csrf_token):
                 return forbidden(request)
             with engine.begin() as conn:
                 auth.end_sessions(conn, sess[1].name)

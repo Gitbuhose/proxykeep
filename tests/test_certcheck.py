@@ -245,6 +245,8 @@ def test_target_rules():
     assert keys(cv[3]) == ["expired", "shorter"]
     assert keys(cv[4]) == ["shorter"]
     assert keys(cv[4], undo=True) == []                  # undo goes back to the earlier one
+    # never to an expired one: deleting (only expired certificates) needs no switch lock
+    assert keys(cv[3], undo=True) == ["expired"]
     assert keys(cv[5]) == ["chain_missing"]
     assert keys(cv[6]) == ["unreadable"]
     assert keys(cv[2], None) == []                       # no current certificate: nothing to compare
