@@ -209,7 +209,7 @@ def test_images_in_ci_pinned_by_digest():
     jobs = _workflow()["jobs"]
     services = {name: svc["image"] for job in jobs.values() for name, svc in job.get("services", {}).items()}
     assert set(services) == {"mysql", "npm"}
-    assert re.fullmatch(r"mysql:8\.0" + DIGEST, services["mysql"])
+    assert re.fullmatch(r"mysql:8\.4" + DIGEST, services["mysql"])
     assert re.fullmatch(r"jc21/nginx-proxy-manager:2\.17\.1" + DIGEST, services["npm"])
     steps = {s["uses"].split("@")[0]: s.get("with", {}) for s in jobs["image"]["steps"]
              if s.get("uses", "").startswith("docker/setup-")}

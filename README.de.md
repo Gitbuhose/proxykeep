@@ -45,7 +45,9 @@ Die ausführliche Anleitung steht in der [englischen README](README.md). Das Wic
   `docker compose -f compose.yaml -f compose.npm.yaml up -d` (oder
   `COMPOSE_FILE=compose.yaml:compose.npm.yaml` in `.env`). Mit der Host-Adresse geht
   es auch, ProxyKeep warnt dann aber vor Klartext, weil es die eigene Host-Adresse nicht
-  erkennt.
+  erkennt. Andere Container im NPM-Netz teilen sich das Netz mit dem Klartext; laufen dort
+  weitere Dienste, NPM und ProxyKeep besser in ein eigenes Netz legen
+  (`docker network connect`, siehe README „Where NPM runs“).
 - **NPM auf einem anderen Host:** Die Klartext-Warnung ist berechtigt. Den Admin-Port per
   HTTPS-Proxy-Host im NPM erreichbar machen (`NPM_URL=https://…`; diesen Proxy Host erst
   in einem eigenen Lauf umstellen, wenn die anderen geklappt haben) oder ein Netz nur für

@@ -37,6 +37,10 @@ services:
       - ALL
     security_opt:
       - no-new-privileges:true
+    # upper bounds, so a flood of requests or a broken answer from NPM cannot take the
+    # host's memory (ProxyKeep needs about 110 MiB)
+    mem_limit: 512m
+    pids_limit: 256
 
 volumes:
   proxykeep-data:

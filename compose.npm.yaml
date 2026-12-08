@@ -1,5 +1,7 @@
 # Joins ProxyKeep to the Docker network of an NPM container on the same host, so ProxyKeep
-# reaches NPM's admin port by container name and nothing crosses the network in clear text:
+# reaches NPM's admin port by container name and the clear-text traffic stays on the host.
+# Every container in that network shares it: with other services in NPM's network, better
+# give NPM and ProxyKeep a network of their own (README "Where NPM runs").
 #   docker compose -f compose.yaml -f compose.npm.yaml up -d
 #
 # In .env:
