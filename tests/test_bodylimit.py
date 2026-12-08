@@ -147,25 +147,29 @@ def test_headers_also_when_the_app_sends_none():
 
 def test_bodies_in_the_grace_are_capped_too():
     """Third review round: inside the grace, bodies needed no place and their number had no
-    limit (1000 connections × 60 KB took 125 MiB for that second, measured)."""
+    limit (1000 connections × 60 KB took 125 MiB for that second, measured). Fourth round:
+    the cap must not refuse a form that is already complete, or 512 started bodies a
+    second would block sign-in again."""
     async def run():
         inner = Inner()
         signed = {"yes": False}
         limit = BodyLimit(inner, default=1024, timeout=5, grace=1, in_grace=1, signed=lambda sc: signed["yes"])
         waiting = asyncio.create_task(call(limit, scope(), chunks(b"a", b"...")))
         await asyncio.sleep(0.05)                                # inside its grace
-        second = await asyncio.wait_for(call(limit, scope(), chunks(b"b=2")), 2)
+        complete = await asyncio.wait_for(call(limit, scope(), chunks(b"b=2")), 2)
+        started = await asyncio.wait_for(call(limit, scope(), chunks(b"x", b"...")), 2)
         signed["yes"] = True
-        third = await asyncio.wait_for(call(limit, scope(), chunks(b"c=3")), 2)
+        third = await asyncio.wait_for(call(limit, scope(), delayed(b"c=", b"3", 0.05)), 2)
         signed["yes"] = False
         waiting.cancel()
         await asyncio.gather(waiting, return_exceptions=True)
-        fourth = await asyncio.wait_for(call(limit, scope(), chunks(b"d=4")), 2)   # counter back to 0
-        return second, third, fourth, inner.bodies
+        fourth = await asyncio.wait_for(call(limit, scope(), delayed(b"d=", b"4", 0.05)), 2)   # counter back to 0
+        return complete, started, third, fourth, inner.bodies
 
-    (status, headers), third, fourth, bodies = asyncio.run(run())
+    complete, (status, headers), third, fourth, bodies = asyncio.run(run())
+    assert complete[0] == 200
     assert status == 503 and headers["retry-after"] == "5"
-    assert third[0] == 200 and fourth[0] == 200 and bodies == [b"c=3", b"d=4"]
+    assert third[0] == 200 and fourth[0] == 200 and bodies == [b"b=2", b"c=3", b"d=4"]
 
 
 def test_without_signed_nothing_counts_as_signed():

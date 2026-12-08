@@ -693,7 +693,10 @@ real setup.
     form arrives with its headers and never needs a place, nor does a request with a
     signed session. (A first version counted every body: 64 idle connections then blocked
     every POST, sign-in included – found by the second review round.) At most 512 bodies
-    without a signed session are inside their grace at a time (503 beyond; third round).
+    without a signed session are inside their grace at a time (503 beyond; third round);
+    what has already arrived with the headers is read first and counts against no limit,
+    so a complete form is never refused by that cap (fourth round; measured: 700
+    connections that keep reopening started bodies, 10 of 10 sign-ins go through).
     uvicorn itself still reads up to about 64 KiB per connection before the app sees the
     request: 1000 connections with 60 KB each took the process from 109 to 178 MiB
     (936 × 503, 62 × 408), the same in three waves. uvicorn's own `limit_concurrency` would
