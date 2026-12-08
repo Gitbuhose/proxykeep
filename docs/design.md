@@ -502,7 +502,7 @@ v1.0.2 and are not measured yet; the live tests of this stage measure them._
 AdGuard provider gets `add()`, `delete()` and `update()`, which `DnsProvider` already names.
 
 **The form.** One to 100 names (NPM's limit), one per line, stored in lower case: ASCII
-host names, no wildcards in this stage (a wildcard host would want a wildcard rewrite,
+host names, no wildcards in this stage (decided 2026-12-08; a wildcard host would want a wildcard rewrite,
 which ProxyKeep never writes), no duplicates, none already used by a proxy host ProxyKeep
 can see. NPM checks every host type itself, also those the user cannot see (source:
 `isHostnameTaken`), and refuses with 400 "… is already in use", shown as "name already in
@@ -511,10 +511,12 @@ an error. Forward host: a host name or an IP address, no path (NPM would accept 
 locations are out of scope); port 1–65535; scheme `http` or `https`. Certificate: only
 certificates that cover every name and are valid now (Let's Encrypt certificates, whose
 PEM NPM does not hand out, by NPM's domain list and expiry, marked "NPM"); default the
-main certificate if it covers all names, else none with a hint. Options with defaults:
-force SSL, HTTP/2, block common exploits and websockets on when a certificate is chosen
-(websockets and exploits also without); HSTS and caching off. Access list only if the
-user may read access lists (`GET /api/nginx/access-lists`), default none.
+main certificate if it covers all names, else none with a hint. Options with defaults
+(decided 2026-12-08): force SSL, HTTP/2 and HSTS on when a certificate is chosen (NPM
+clears them without one), block common exploits and websockets always on; HSTS for
+subdomains and caching off. HSTS stays a box to untick: it holds for every port of the
+name, so a name that also serves plain HTTP on another port must not have it. Access list
+only if the user may read access lists (`GET /api/nginx/access-lists`), default none.
 **Never sent:** `advanced_config` and `locations` – NPM refuses a non-empty advanced
 config from non-admins on create (source: `assertAdvancedConfigAllowed`).
 
@@ -546,7 +548,7 @@ rewrite target's **host name**, never an IP, and only for exact names.
 | Finding | Button | Change |
 |---|---|---|
 | `missing`, `no_rewrite` | create rewrite | add `name → REWRITE_TARGET` |
-| `public` | create internal rewrite (secondary) | add `name → REWRITE_TARGET` |
+| `public` | create internal rewrite (secondary; the page shows the public answer it replaces inside) | add `name → REWRITE_TARGET` |
 | `ip_direct` | point at the rewrite target | update the answer to `REWRITE_TARGET` |
 | `disabled` | switch on | update `enabled` to true |
 | `orphan` (rewrite without host, chain ends at NPM) | delete rewrite; link "create proxy host" | delete the entry |
@@ -572,8 +574,9 @@ One entry per click, no bulk changes in this stage.
 id; status; message; times from the database clock on MySQL). A rewrite change can be
 undone from its log row (add → delete, delete → add, update → back), each again with a
 confirmation page and the live state checked. A created host can be deleted from its log
-row only while it still carries exactly the names, forward and certificate ProxyKeep gave
-it (NPM soft-deletes the row and removes its nginx config, source).
+row (decided 2026-12-08) only while it still carries exactly the names, forward and
+certificate ProxyKeep gave it, with a confirmation page (NPM soft-deletes the row and
+removes its nginx config, source). Its rewrites are offered for deletion on the same page.
 
 **Live tests:** `npm-live` creates a host as the non-admin user (with certificate,
 `nginx_online`), measures the "already in use" refusal for a name of a redirection host
