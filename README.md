@@ -8,10 +8,10 @@
 # ProxyKeep
 
 > [!WARNING]
-> **Alpha – ProxyKeep is in its test phase.** It works against the automated tests and a
-> test instance of NPM 2.17.1, and first tries in a real setup went well (a switch with
-> undo, an upload, a clean-up); wider testing is still missing. It changes
-> certificates on live proxy hosts: try it on hosts you can afford to lose for a moment,
+> **Early version (v0.1).** ProxyKeep is tested against the automated tests and a test
+> instance of NPM 2.17.1, has had two security reviews and runs in a real setup (switches
+> with undo, an upload, a clean-up); wider use is still missing. It changes certificates
+> on live proxy hosts: try a switch on hosts you can afford to lose for a moment first,
 > keep a backup of NPM's `/data`, and please report what you find in the issues.
 
 A small companion container for **Nginx Proxy Manager** (NPM) and **AdGuard Home** that
@@ -28,10 +28,10 @@ does what neither interface can:
 
 [Deutsche Kurzfassung](README.de.md)
 
-> **Status:** alpha, in its test phase (stage 2 of the [design](docs/design.md) built).
+> **Status:** v0.1, an early version (stage 2 of the [design](docs/design.md) built).
 > ProxyKeep shows the overview, proxy hosts, certificates and the DNS comparison,
 > uploads an own certificate with key check, switches proxy hosts to it and cleans up
-> expired certificates. First tries in a real setup went well; wider testing is still missing.
+> expired certificates. It runs in a real setup; wider use is still missing.
 
 ## What it shows
 
@@ -100,8 +100,8 @@ server and their own domain.
 
 ```sh
 mkdir proxykeep && cd proxykeep
-curl -fsSLO https://raw.githubusercontent.com/gitbuhose/proxykeep/main/compose.yaml
-curl -fsSL https://raw.githubusercontent.com/gitbuhose/proxykeep/main/.env.example -o .env
+curl -fsSLO https://raw.githubusercontent.com/gitbuhose/proxykeep/v0.1.0/compose.yaml
+curl -fsSL https://raw.githubusercontent.com/gitbuhose/proxykeep/v0.1.0/.env.example -o .env
 mkdir -m 700 secrets
 printf '%s' 'the NPM password'     > secrets/npm_password
 printf '%s' 'the AdGuard password' > secrets/adguard_password
@@ -137,7 +137,7 @@ Find the network and fetch `compose.npm.yaml`:
 
 ```sh
 docker inspect <npm container> --format '{{range $name, $_ := .NetworkSettings.Networks}}{{$name}} {{end}}'
-curl -fsSLO https://raw.githubusercontent.com/gitbuhose/proxykeep/main/compose.npm.yaml
+curl -fsSLO https://raw.githubusercontent.com/gitbuhose/proxykeep/v0.1.0/compose.npm.yaml
 ```
 
 Set `NPM_NETWORK=<that network>` and `NPM_URL=http://<npm container name>:81` in `.env`

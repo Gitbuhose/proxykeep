@@ -9,7 +9,7 @@
 
 services:
   proxykeep:
-    image: ghcr.io/gitbuhose/proxykeep:${PROXYKEEP_VERSION:-edge}
+    image: ghcr.io/gitbuhose/proxykeep:${PROXYKEEP_VERSION:-0.1.0}
     container_name: proxykeep
     restart: unless-stopped
     ports:
