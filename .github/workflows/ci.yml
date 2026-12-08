@@ -91,6 +91,7 @@ jobs:
   npm-live:
     # Against a real NPM, the version the known traps were measured on: read test (stage 1),
     # switch one host and undo it through the web interface with the TLS probe (stage 2).
+    # Against a real AdGuard Home: writing rewrites (stage 3).
     runs-on: ubuntu-latest
     services:
       npm:
@@ -107,6 +108,11 @@ jobs:
         volumes:                     # NPM refuses to start unless both are mounts (measured)
           - npm-data:/data
           - npm-letsencrypt:/etc/letsencrypt
+      adguard:
+        # the AdGuard Home version the write endpoints were measured on, pinned by digest
+        # (measured 2026-12-08); starts with its set-up wizard, setup_adguard.py finishes it
+        image: adguard/adguardhome:v1.0.2@sha256:bf07bd1fcdc47c4b5878897442d77ff8ed103de9cbe65c6b1d868829bf86d152
+        ports: ["3000:3000"]
     env:
       PROXYKEEP_LIVE_NPM_URL: http://127.0.0.1:8181
       PROXYKEEP_LIVE_NPM_TLS: 127.0.0.1:8443
@@ -115,13 +121,10 @@ jobs:
       PROXYKEEP_LIVE_NPM_USER: proxykeep@example.org
       PROXYKEEP_LIVE_NPM_PASSWORD: ci-npm-user-password
       PROXYKEEP_LIVE_EXPECT: npm-expect.json         # in the workspace, holds no secrets
+      PROXYKEEP_LIVE_ADGUARD_URL: http://127.0.0.1:3000
+      PROXYKEEP_LIVE_ADGUARD_USER: admin
+      PROXYKEEP_LIVE_ADGUARD_PASSWORD: ci-adguard-password
     steps:
-      - name: TEMPORARY measure the AdGuard Home image digest - remove before merge
-        if: always()
-        run: |
-          docker pull -q adguard/adguardhome:v1.0.2
-          docker image inspect adguard/adguardhome:v1.0.2 --format '{{json .RepoDigests}}'
-          docker buildx imagetools inspect adguard/adguardhome:v1.0.2 | head -5
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
@@ -134,7 +137,9 @@ jobs:
           pip install --no-deps --no-build-isolation -e .
       - name: Prepare NPM (user, certificates, proxy hosts)
         run: python tests_live/setup_npm.py
-      - name: Read and switch tests against the real NPM (no test may be skipped)
+      - name: Prepare AdGuard Home (finish the set-up wizard)
+        run: python tests_live/setup_adguard.py
+      - name: Tests against the real NPM and AdGuard Home (no test may be skipped)
         shell: bash
         run: |
           pytest -q -rs -s tests_live | tee live.log      # -s: the tests print what they measured

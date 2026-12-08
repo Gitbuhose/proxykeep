@@ -55,14 +55,14 @@ def test_delete_without_stored_spelling_misses_quietly():
 
 
 def test_update_targets_the_stored_spelling_and_sends_enabled():
-    fake = FakeAdGuard(rewrites=[{"domain": "app.example.org", "answer": "192.0.2.10", "enabled": False}])
+    fake = FakeAdGuard(rewrites=[{"domain": "app.example.org", "answer": "Device.example.org", "enabled": False}])
     with _client(fake) as ag:
         (old,) = ag.list()
         ag.update(old, Rewrite("app.example.org", "npm.example.org", True))
         assert ag.list() == [Rewrite("app.example.org", "npm.example.org", True)]
     path, body = fake.writes[-1]
     assert path == "/control/rewrite/update"
-    assert body == {"target": {"domain": "app.example.org", "answer": "192.0.2.10"},
+    assert body == {"target": {"domain": "app.example.org", "answer": "Device.example.org"},
                     "update": {"domain": "app.example.org", "answer": "npm.example.org", "enabled": True}}
 
 
