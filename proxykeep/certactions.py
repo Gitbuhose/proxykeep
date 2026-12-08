@@ -23,8 +23,8 @@ from proxykeep.runs import _dump, _params, db_now
 UPLOAD, DELETE = "upload", "delete"
 RUNNING, OK, ERROR = "running", "ok", "error"
 # Longest an action can take in one request: sign-in, create, upload, read back and
-# delete again (plus one more sign-in and retry), each at most 30 s. A row still `running`
-# after this is from a process that ended.
+# delete again (plus one more sign-in and retry), each at most 40 s
+# (providers.call_deadline). A row still `running` after this is from a process that ended.
 STALE = timedelta(minutes=5)
 
 

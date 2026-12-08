@@ -147,7 +147,11 @@ and start with `docker compose -f compose.yaml -f compose.npm.yaml up -d`; with
 goes to `<npm container name>:443` by itself. For a container name without a dot
 ProxyKeep raises no clear-text warning, only notes the assumption that it is a container
 in the same Docker network. Every other container in NPM's network can reach ProxyKeep at
-`proxykeep:8080` as well (behind its sign-in). `NPM_URL=http://<host address>:81` works
+`proxykeep:8080` as well (behind its sign-in), and it shares the network with the
+clear-text traffic between ProxyKeep and NPM: a container with Docker's default
+`NET_RAW` capability could redirect it to itself. If other services sit in NPM's network,
+give NPM and ProxyKeep a network of their own – `docker network create npm-admin`,
+`docker network connect npm-admin <npm container>`, then `NPM_NETWORK=npm-admin`. `NPM_URL=http://<host address>:81` works
 too and does not leave the host either, but ProxyKeep cannot tell an address of its own
 host from any other and warns about clear text.
 
@@ -263,7 +267,9 @@ docker compose run --rm \
   proxykeep proxykeep migrate
 ```
 
-MySQL 8.0 and newer are tested. MariaDB is not promised; fixes for it are welcome.
+MySQL 8.0 and newer work; the CI tests 8.4 (LTS) and `compose.mysql.yaml` uses it. MySQL 8.0
+reached its end of life in April 2026 and gets no more fixes. MariaDB is not promised;
+fixes for it are welcome.
 
 ### Command line
 

@@ -114,7 +114,7 @@ The tools above are a list of known problems only; nothing is copied from them.
 | File | Content |
 |---|---|
 | `compose.yaml` | ProxyKeep with SQLite in a named volume, port 8080, `restart: unless-stopped`, read-only root file system, all capabilities dropped |
-| `compose.mysql.yaml` | adds a MySQL 8.0 container with volume and health check; ProxyKeep waits for `service_healthy` |
+| `compose.mysql.yaml` | adds a MySQL 8.4 (LTS) container with volume and health check; ProxyKeep waits for `service_healthy` |
 | `.env.example` | every variable with a comment |
 | `secrets/README.md` | how passwords are stored as files; the folder is git-ignored |
 
@@ -183,7 +183,8 @@ hosts, certificates and rewrites are **never mirrored**; they are always read li
 | MySQL | `mysql+pymysql://proxykeep@db.example.org:3306/proxykeep?charset=utf8mb4` | a separate database on a database host, backed up there |
 
 - Password **not in the URL** but in `DATABASE_PASSWORD` / `DATABASE_PASSWORD_FILE`.
-- **Supported:** MySQL 8.0 and newer (tested in CI). MariaDB is not promised.
+- **Supported:** MySQL 8.0 and newer; CI and `compose.mysql.yaml` use 8.4 LTS (8.0 reached its
+  end of life in April 2026; the maintainer's local test runs still use 8.0). MariaDB is not promised.
 - Same queries for both through SQLAlchemy Core; `pool_pre_ping` so a MySQL restart or
   timeout does not surface as an error. MySQL sessions run with `time_zone = '+00:00'`.
 - **Times in the database are always UTC**, displayed in the zone from `TZ`.
@@ -323,7 +324,7 @@ host is picked among the chosen hosts.
 
 **Run** (`switch.Runner`): the POST takes the lock, reads NPM again, checks again, and
 refuses if a chosen host is no longer on "from" or not covered ("reload the preview").
-The run then goes on in a background thread with its own NPM client (30 s per call).
+The run then goes on in a background thread with its own NPM client (30 s per read, 40 s per call).
 Per host: heartbeat on the lock → row `pending` → read the host; if it is no longer on
 "from" (changed since the preview) or no longer there, it is `skipped` and left alone, the
 run goes on → heartbeat; a lost lock stops here, before anything is sent → PUT
@@ -355,7 +356,7 @@ The rows of the switch run become `reverted`.
 **Lock and unfinished runs:** one row `run_lock`, taken by a conditional UPDATE (works
 across containers on one MySQL), renewed before every host and between its steps (after
 reading it, after the PUT, before the probe, before putting it back – at most two NPM
-calls of 30 s per read in between); free again after 180 s without a heartbeat. Lock
+calls of 40 s each in between); free again after 180 s without a heartbeat. Lock
 times come from the database clock on MySQL (`UTC_TIMESTAMP()`), so containers with
 different clocks agree. A run whose lock was taken over finishes the host in progress
 and stops; `finish` only ends a run that is still `running`, so the `aborted` the other
@@ -454,7 +455,7 @@ that is new since the page was read, carries our name and is still empty is dele
 If writing the log fails at the end, the browser still gets the result (the row stays
 `running` and names the entry). Log times come from the database clock on MySQL. A row
 left in `running` longer than five minutes (sign-in, create, upload, read-back, delete,
-each at most 30 s) is "not finished" on `/runs` and the overview, with the NPM id to look
+each at most 40 s, seven calls with a second sign-in) is "not finished" on `/runs` and the overview, with the NPM id to look
 at. The preview shows the upload message only for a successful upload. Uploads run one
 at a time per process (a double click must not let the clean-up of a lost entry take the
 other upload's entry of the same name); they do not take the switch lock – an upload
@@ -667,11 +668,28 @@ real setup.
   - `ALLOWED_HOSTS` (optional) refuses foreign `Host` names (DNS rebinding); loopback and
     `LISTEN_HOST` stay allowed for the health check.
   - `EXTRA_CA_FILE` also counts for HTTPS to NPM and AdGuard (system CAs plus the file;
-    unreadable file → system CAs only, the check stays on).
+    unreadable file → system CAs only, the check stays on). Since v0.1.0 also without the
+    file the system store, not httpx's own bundle (certifi), which the chain check does
+    not use (2026-12-08).
   - Answers from NPM/AdGuard: asked uncompressed (`Accept-Encoding: identity`; a packed
     answer is a protocol error, since it would be unpacked before counting), at most
     16 MiB, deeply nested JSON is a protocol error (whether `json` raises depends on the
     stack: it did locally, not on the CI runner – the client's type check catches both).
+    Since the second review (2026-12-08): at most 500,000 JSON values per answer, counted
+    as commas and opening brackets **before** parsing (16 MiB of `[{},{},…]` took 34 s and
+    1.8 GB, now refused in 0.03 s; the most that passes, 249,000 empty objects, takes
+    15 MiB; a heavy proxy host counts 65–83, so 5,000 of them fit), at most 5,000 proxy
+    hosts or certificates per list, and a **deadline per call** (twice the
+    read timeout, at most 10 s more: pages 8 s, writes 40 s), because httpx's timeouts
+    count per read and a server sending one byte at a time held a call for as long as it
+    liked, head included. A watchdog thread shuts the call's socket down at the deadline;
+    it takes the socket from httpcore's `connect_tcp` trace event and keeps a duplicate
+    (TLS detaches the original socket object, measured: without the duplicate the
+    watchdog missed TLS). For that, AdGuard calls now also use one connection per
+    request. Measured: a drip of head or body with 0.5 s read timeout ends after 1.0 s,
+    over TLS too; an answer without a length that the watchdog cuts off is a timeout, not
+    a complete answer. `compose.yaml` limits the container to 512 MiB (no swap on top) and
+    256 processes.
   - Two `Content-Type` headers in a request are refused (Starlette reads the first, the
     body check the last).
   - An `ADMIN_USER` or `set-password` name that MySQL's unique index treats as an existing

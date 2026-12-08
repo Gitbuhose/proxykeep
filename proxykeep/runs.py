@@ -30,7 +30,7 @@ from proxykeep.db.engine import utcnow
 from proxykeep.db.tables import run, run_host, run_lock
 
 LOCK_NAME = "switch"
-LOCK_STALE = timedelta(seconds=180)     # renewed between the steps of a host; one NPM call has 30 s per read
+LOCK_STALE = timedelta(seconds=180)     # renewed between the steps of a host; one NPM call has at most 40 s
 
 RUNNING, OK, ERROR, ABORTED = "running", "ok", "error", "aborted"
 PENDING, REVERTED, SKIPPED = "pending", "reverted", "skipped"

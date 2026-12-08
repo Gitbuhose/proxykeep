@@ -178,17 +178,19 @@ class Settings:
 
 
 @functools.lru_cache(maxsize=4)
-def verify_context(extra_ca_file: str | None) -> bool | ssl.SSLContext:
-    """True (httpx's default store) without EXTRA_CA_FILE; else a context trusting the system
-    CAs and the file's certificates. An unreadable file leaves the system CAs only: a server
-    with an own CA then fails the check, which is the safe side (the chain check logs why)."""
-    if not extra_ca_file:
-        return True
-    context = ssl.create_default_context()       # system CAs, as the chain check uses them
-    try:
-        context.load_verify_locations(cafile=extra_ca_file)
-    except (OSError, ssl.SSLError):
-        pass
+def verify_context(extra_ca_file: str | None) -> ssl.SSLContext:
+    """A context trusting the system CAs – the same store the chain check uses – plus the
+    certificates of EXTRA_CA_FILE. Always an own context: httpx's default (`verify=True`)
+    would be certifi's bundle, so an own CA in the system store would pass the chain check
+    but fail HTTPS to NPM (measured). An unreadable file leaves the system CAs only: a
+    server with an own CA then fails the check, which is the safe side (the chain check
+    logs why)."""
+    context = ssl.create_default_context()
+    if extra_ca_file:
+        try:
+            context.load_verify_locations(cafile=extra_ca_file)
+        except (OSError, ssl.SSLError):
+            pass
     return context
 
 

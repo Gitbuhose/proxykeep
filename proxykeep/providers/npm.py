@@ -76,6 +76,7 @@ from proxykeep.secret import Secret
 SYSTEM = "npm"
 PEM_TYPE = "application/x-pem-file"
 NEEDED = {"visibility": "all", "proxy_hosts": "manage", "certificates": "manage"}
+MAX_ITEMS = 5_000          # proxy hosts or certificates in one list; more is taken for a broken answer
 TOKEN_MAX_AGE = 3600         # use a cached token at most this long ...
 TOKEN_MARGIN = 300           # ... and never closer than this to its expiry
 
@@ -237,7 +238,7 @@ class NpmClient:
         # reading a request already on its way ("server disconnected"; seen once on NPM,
         # reproduced with plain nginx). A connection it has just accepted is served to the
         # end (nginx source). See docs/design.md.
-        self._http = make_client(base_url, verify=verify, timeout=timeout, transport=transport, keepalive=False)
+        self._http = make_client(base_url, verify=verify, timeout=timeout, transport=transport)
 
     def __enter__(self) -> NpmClient:
         return self
@@ -304,7 +305,7 @@ class NpmClient:
 
     def _list(self, path: str) -> list[dict]:
         data = self._get(path)
-        if not isinstance(data, list) or not all(isinstance(i, dict) for i in data):
+        if not isinstance(data, list) or len(data) > MAX_ITEMS or not all(isinstance(i, dict) for i in data):
             raise ProviderError(SYSTEM, PROTOCOL)
         return data
 
@@ -401,7 +402,7 @@ def check(base_url: str, user: str, password: str, *, verify: bool | ssl.SSLCont
         if is_admin:
             out.append(Check("npm", "permissions", "ok", "detail.npm.perm_admin"))
         elif isinstance(perm, dict):
-            missing = [f"{k}={perm.get(k, '?')}" for k, want in NEEDED.items() if perm.get(k) != want]
+            missing = [f"{k}={str(perm.get(k, '?'))[:20]}" for k, want in NEEDED.items() if perm.get(k) != want]
             if missing:
                 out.append(Check("npm", "permissions", "warn", "detail.npm.perm_missing",
                                  {"missing": ", ".join(missing)}))

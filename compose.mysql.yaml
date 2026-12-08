@@ -1,11 +1,11 @@
-# Adds a MySQL 8.0 container to compose.yaml:
+# Adds a MySQL 8.4 (LTS) container to compose.yaml:
 #   docker compose -f compose.yaml -f compose.mysql.yaml up -d
 # Needs secrets/db_password and secrets/db_root_password (see secrets/README.md).
 # Using a MySQL server you already have? Leave this file out and set DATABASE_URL in .env.
 
 services:
   db:
-    image: mysql:8.0
+    image: mysql:8.4           # LTS; 8.0 reached its end of life in April 2026
     container_name: proxykeep-db
     restart: unless-stopped
     environment:

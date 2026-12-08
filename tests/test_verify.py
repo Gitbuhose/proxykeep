@@ -75,7 +75,9 @@ def _handshake(port, context) -> None:
 
 def test_verify_options():
     config.verify_context.cache_clear()
-    assert config.load({}).npm_verify is True and config.load({}).adguard_verify is True
+    context = config.load({}).npm_verify
+    assert isinstance(context, ssl.SSLContext) and context.verify_mode == ssl.CERT_REQUIRED
+    assert config.load({}).adguard_verify is context
     assert config.load({"NPM_TLS_VERIFY": "false", "ADGUARD_TLS_VERIFY": "false"}).npm_verify is False
     assert config.load({"ADGUARD_TLS_VERIFY": "false"}).adguard_verify is False
 
@@ -122,6 +124,22 @@ def test_system_cas_stay_trusted_with_extra_ca(tmp_path, monkeypatch):
     srv = _tls_server(system_dir)
     try:
         context = config.load({"EXTRA_CA_FILE": str(own_root)}).npm_verify
+        _handshake(srv.getsockname()[1], context)
+    finally:
+        srv.close()
+        config.verify_context.cache_clear()
+
+
+def test_system_cas_without_extra_ca(tmp_path, monkeypatch):
+    """Without EXTRA_CA_FILE, HTTPS to NPM trusts the system store too – the store the chain
+    check uses – and not httpx's own bundle (certifi), where an own CA would be missing."""
+    config.verify_context.cache_clear()
+    root = _pki(tmp_path)
+    monkeypatch.setenv("SSL_CERT_FILE", str(root))
+    srv = _tls_server(tmp_path)
+    try:
+        context = config.load({}).npm_verify
+        assert isinstance(context, ssl.SSLContext)
         _handshake(srv.getsockname()[1], context)
     finally:
         srv.close()
