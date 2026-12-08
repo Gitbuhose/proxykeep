@@ -7,6 +7,7 @@ uses the real background thread."""
 import logging
 import re
 import time
+from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
@@ -283,3 +284,31 @@ def test_failing_start_frees_lock_and_ends_the_run(settings_factory):
         r = runs.get(conn, 1)
         assert (r.status, r.message) == (runs.ERROR, "run.msg.internal") and runs.lock_busy(conn) is None
     assert npm.puts == []
+
+
+def check_bar(html: str) -> str | None:
+    """The "select all / none" bar inside the switch form, or None."""
+    form = re.search(r'<form method="post" action="/switch" data-pk-checks>(.*?)</form>', html, re.S)
+    if not form:
+        return None
+    bar = re.search(r'<div [^>]*data-pk-checks-bar[^>]*>.*?</div>', form.group(1), re.S)
+    return bar.group(0) if bar else None
+
+
+def test_select_all_and_none_buttons(site):
+    c, npm, _ = site
+    bar = check_bar(c.get("/switch?from=26&to=30").text)
+    assert bar is not None
+    assert " hidden>" in bar.split("\n")[0]                  # shown by proxykeep.js only
+    buttons = re.findall(r'<button ([^>]*)>([^<]*)</button>', bar)
+    assert [(re.search(r'data-pk-check="(\w+)"', a).group(1), label) for a, label in buttons] == \
+        [("all", "Select all"), ("none", "Select none")]
+    assert all('type="button"' in a for a, _ in buttons)     # never submits the form
+    assert check_bar(c.get("/switch?from=27&to=30").text) is None     # one host: no bar
+    assert npm.puts == []
+
+
+def test_select_buttons_script():
+    js = (Path(__file__).parent.parent / "proxykeep/web/static/proxykeep.js").read_text()
+    assert "form[data-pk-checks]" in js and "[data-pk-checks-bar]" in js and "[data-pk-check]" in js
+    assert "if (!box.disabled) { box.checked = on; }" in js

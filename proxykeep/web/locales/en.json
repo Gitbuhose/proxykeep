@@ -283,6 +283,8 @@
   "switch.no_hosts": "No proxy host uses this certificate.",
   "switch.start": "Start switch",
   "switch.start_help": "In the order shown; the probe host first.",
+  "switch.check_all": "Select all",
+  "switch.check_none": "Select none",
   "switch.err.none": "Choose at least one proxy host.",
   "switch.err.busy": "Another switch is running. Wait until it has finished.",
   "switch.err.npm": "NPM cannot be read right now; nothing was changed.",
