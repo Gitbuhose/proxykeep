@@ -143,3 +143,32 @@ def test_headers_also_when_the_app_sends_none():
     asyncio.run(SecurityHeaders(bare)({"type": "http", "method": "GET", "path": "/x", "headers": []}, receive, send))
     names = {k.decode() for k, _ in out[0]["headers"]}
     assert {"content-security-policy", "x-frame-options", "cache-control"} <= names
+
+
+def test_bodies_in_the_grace_are_capped_too():
+    """Third review round: inside the grace, bodies needed no place and their number had no
+    limit (1000 connections × 60 KB took 125 MiB for that second, measured)."""
+    async def run():
+        inner = Inner()
+        signed = {"yes": False}
+        limit = BodyLimit(inner, default=1024, timeout=5, grace=1, in_grace=1, signed=lambda sc: signed["yes"])
+        waiting = asyncio.create_task(call(limit, scope(), chunks(b"a", b"...")))
+        await asyncio.sleep(0.05)                                # inside its grace
+        second = await asyncio.wait_for(call(limit, scope(), chunks(b"b=2")), 2)
+        signed["yes"] = True
+        third = await asyncio.wait_for(call(limit, scope(), chunks(b"c=3")), 2)
+        signed["yes"] = False
+        waiting.cancel()
+        await asyncio.gather(waiting, return_exceptions=True)
+        fourth = await asyncio.wait_for(call(limit, scope(), chunks(b"d=4")), 2)   # counter back to 0
+        return second, third, fourth, inner.bodies
+
+    (status, headers), third, fourth, bodies = asyncio.run(run())
+    assert status == 503 and headers["retry-after"] == "5"
+    assert third[0] == 200 and fourth[0] == 200 and bodies == [b"c=3", b"d=4"]
+
+
+def test_without_signed_nothing_counts_as_signed():
+    inner = Inner()
+    limit = BodyLimit(inner, default=10, per_path={"/certificates/upload": 100})
+    assert asyncio.run(call(limit, scope("/certificates/upload"), chunks(b"a=" + b"x" * 50)))[0] == 413

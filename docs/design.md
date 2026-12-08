@@ -692,7 +692,13 @@ real setup.
     1 s needs one of 64 places to go on (503 with `Retry-After`, no queue). A browser's
     form arrives with its headers and never needs a place, nor does a request with a
     signed session. (A first version counted every body: 64 idle connections then blocked
-    every POST, sign-in included – found by the second review round.) Measured on uvicorn:
+    every POST, sign-in included – found by the second review round.) At most 512 bodies
+    without a signed session are inside their grace at a time (503 beyond; third round).
+    uvicorn itself still reads up to about 64 KiB per connection before the app sees the
+    request: 1000 connections with 60 KB each took the process from 109 to 178 MiB
+    (936 × 503, 62 × 408), the same in three waves. uvicorn's own `limit_concurrency` would
+    cap that but let idle connections block every page, so it stays off; the memory limit
+    in the compose file catches a flood. Measured on uvicorn:
     silent body → 408 after 15.0 s and the connection is closed; 300 × 1 MiB without a
     session → 413 each, memory unchanged; 100 connections that keep reopening idle bodies
     → 10 of 10 sign-ins with the right password go through (303).

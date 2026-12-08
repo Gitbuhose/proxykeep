@@ -74,13 +74,18 @@ class BodyLimit:
     headers, so sign-in never competes for a place; only bodies that are really slow do.
     (A plain cap on all bodies let 64 idle connections block every POST, sign-in included
     – found in the second review.) Signed requests need no place: only the administrator's
-    browser has such a cookie."""
+    browser has such a cookie. Bodies inside the grace are capped too (`in_grace`, 503 when
+    full): 1000 connections with 60 KB each took 125 MiB for that second (measured in the
+    third review); 512 × 64 KiB is at most 32 MiB, and blocking sign-in that way would
+    take 512 new connections every second. Without `signed`, no request counts as signed."""
 
     def __init__(self, app, default: int, per_path: dict[str, int] | None = None, *, timeout: float = 15.0,
-                 grace: float = 1.0, slots: int = 64, signed: Callable[[dict], bool] | None = None):
+                 grace: float = 1.0, slots: int = 64, in_grace: int = 512,
+                 signed: Callable[[dict], bool] | None = None):
         self.app, self.default, self.per_path = app, default, per_path or {}
-        self.timeout, self.grace, self.signed = timeout, grace, signed or (lambda scope: True)
+        self.timeout, self.grace, self.signed = timeout, grace, signed or (lambda scope: False)
         self.slots = asyncio.Semaphore(slots)
+        self.in_grace, self.reading = in_grace, 0
 
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http" or scope["method"] in ("GET", "HEAD", "OPTIONS"):
@@ -107,9 +112,16 @@ class BodyLimit:
             return
         body = bytearray()
         loop = asyncio.get_running_loop()
+        if not signed and self.reading >= self.in_grace:
+            await _plain(send, 503, "Service Unavailable", retry_after=True)
+            return
+        self.reading += 0 if signed else 1
         try:
             async with asyncio.timeout(self.timeout):
-                state = await _read(receive, body, limit, None if signed else loop.time() + self.grace)
+                try:
+                    state = await _read(receive, body, limit, None if signed else loop.time() + self.grace)
+                finally:
+                    self.reading -= 0 if signed else 1
                 if state == SLOW:
                     if self.slots.locked():                         # all places taken: no queue
                         await _plain(send, 503, "Service Unavailable", retry_after=True)
