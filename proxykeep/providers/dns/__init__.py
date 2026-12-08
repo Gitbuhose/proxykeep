@@ -2,20 +2,25 @@
 """DNS providers as building blocks. AdGuard Home comes first; Pi-hole and Technitium can
 follow without touching the core.
 
-Stages 0 and 1 only read. Writing (add, delete, update) arrives with stage 3."""
+Stages 0 to 2 only read; stage 3 writes (add, delete, update)."""
 
 from __future__ import annotations
 
 import ipaddress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Protocol
 
 
 @dataclass(frozen=True)
 class Rewrite:
+    """One rewrite. `domain` and `answer` are compared in lower case; `raw_answer` keeps
+    the answer as the DNS server stores it, because AdGuard finds the entry to delete or
+    update by exactly that spelling (measured on v1.0.2: `NPM.example.org` is not found as
+    `npm.example.org`). It takes no part in comparisons."""
     domain: str
     answer: str
     enabled: bool = True
+    raw_answer: str | None = field(default=None, compare=False, repr=False)
 
 
 class DnsProvider(Protocol):

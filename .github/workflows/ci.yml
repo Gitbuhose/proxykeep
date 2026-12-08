@@ -116,6 +116,12 @@ jobs:
       PROXYKEEP_LIVE_NPM_PASSWORD: ci-npm-user-password
       PROXYKEEP_LIVE_EXPECT: npm-expect.json         # in the workspace, holds no secrets
     steps:
+      - name: TEMPORARY measure the AdGuard Home image digest - remove before merge
+        if: always()
+        run: |
+          docker pull -q adguard/adguardhome:v1.0.2
+          docker image inspect adguard/adguardhome:v1.0.2 --format '{{json .RepoDigests}}'
+          docker buildx imagetools inspect adguard/adguardhome:v1.0.2 | head -5
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
