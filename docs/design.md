@@ -483,6 +483,140 @@ switch of an enabled and a disabled host → TLS probe → undo; then deletes th
 certificates `setup_npm.py` gave two minutes of validity once they expired – one goes,
 NPM refuses the other because a redirection host the user cannot see uses it.
 
+## Stage 3: create a proxy host with its DNS rewrite (draft 2026-12-08)
+
+_Draft, not built. Facts marked "source" come from reading NPM 2.17.1 and AdGuard Home
+v1.0.2 and are not measured yet; the live tests of this stage measure them._
+
+| Where | Does |
+|---|---|
+| `/hosts/new` | Form: names, forward scheme/host/port, certificate, options, access list, "also create the DNS rewrite" per name; `?name=` fills in a name (link from an orphan rewrite) |
+| `POST /hosts/new` | Check, create the host, read it back, then the rewrites, log; 303 to the result |
+| `/dns` | One button per row where the finding has a clear repair (table below); each leads to a confirmation page |
+| `/dns/rewrite` (GET/POST) | Confirmation page: the rewrite before → after and the finding it will have; the POST reads AdGuard again and refuses if the entry changed meanwhile |
+| `/runs` | Below runs and certificate actions: every host and rewrite change (`change_action`) |
+
+**Modules (planned):** `hostcreate.py` (checks, create, read back, roll back),
+`dnsedit.py` (rewrite changes with checks before and after), `changes.py` (log).
+`NpmClient` gets `create_proxy_host()`, `delete_proxy_host()` and `access_lists()`; the
+AdGuard provider gets `add()`, `delete()` and `update()`, which `DnsProvider` already names.
+
+**The form.** One to 100 names (NPM's limit), one per line, stored in lower case: ASCII
+host names, no wildcards in this stage (a wildcard host would want a wildcard rewrite,
+which ProxyKeep never writes), no duplicates, none already used by a proxy host ProxyKeep
+can see. NPM checks every host type itself, also those the user cannot see (source:
+`isHostnameTaken`), and refuses with 400 "… is already in use", shown as "name already in
+use, maybe by a host you cannot see". A name outside `DOMAINS` (when set) is a hint, not
+an error. Forward host: a host name or an IP address, no path (NPM would accept one;
+locations are out of scope); port 1–65535; scheme `http` or `https`. Certificate: only
+certificates that cover every name and are valid now (Let's Encrypt certificates, whose
+PEM NPM does not hand out, by NPM's domain list and expiry, marked "NPM"); default the
+main certificate if it covers all names, else none with a hint. Options with defaults:
+force SSL, HTTP/2, block common exploits and websockets on when a certificate is chosen
+(websockets and exploits also without); HSTS and caching off. Access list only if the
+user may read access lists (`GET /api/nginx/access-lists`), default none.
+**Never sent:** `advanced_config` and `locations` – NPM refuses a non-empty advanced
+config from non-admins on create (source: `assertAdvancedConfigAllowed`).
+
+**Create** (`hostcreate.run`): log row `running` → `POST /api/nginx/proxy-hosts` with an
+explicit field list → NPM saves the row first and then tests nginx; a failed test leaves
+the host saved with `nginx_online` false (source: `internalNginx.configure`). So the
+answer is read back (`GET …/{id}`): our names, forward, certificate, options; an enabled
+host needs `nginx_online` true. Otherwise the host is deleted again (message names it if
+that fails: "delete #N in NPM by hand"). If the answer to the POST was lost (timeout, not
+JSON), the hosts are listed once and a host with exactly our names that was not there
+when the form was read is taken as ours and checked as above; the POST is never sent a
+second time. Creating a host takes no switch lock: a switch reads its hosts under the
+lock and does not see later ones, which is harmless. Two creates in one process run one
+at a time (double click).
+
+**Rewrites after the host.** Only after the host stands, for each ticked name, under
+the DNS write lock (one per process): read the rewrites; an enabled exact entry
+`name → REWRITE_TARGET` already there → "already there"; an exact entry with another
+answer → left alone, hint (the comparison offers the repair); else add
+`name → REWRITE_TARGET` and read the list again, which must hold exactly one such entry.
+A failed rewrite does not roll the host back – the host is fine, the comparison shows the
+name as missing, with its button. The box is ticked by default when the name would not be
+`ok` without it (no entry, or no wildcard entry that already reaches NPM), and only when
+a DNS provider and `REWRITE_TARGET` are configured. Rewrites always answer with the
+rewrite target's **host name**, never an IP, and only for exact names.
+
+**Buttons in the comparison:**
+
+| Finding | Button | Change |
+|---|---|---|
+| `missing`, `no_rewrite` | create rewrite | add `name → REWRITE_TARGET` |
+| `public` | create internal rewrite (secondary) | add `name → REWRITE_TARGET` |
+| `ip_direct` | point at the rewrite target | update the answer to `REWRITE_TARGET` |
+| `disabled` | switch on | update `enabled` to true |
+| `orphan` (rewrite without host, chain ends at NPM) | delete rewrite; link "create proxy host" | delete the entry |
+| `bypass`, `own`, `external`, `upstream`, `loop`, `wildcard`, `target`, `unknown_npm` | none | intentional or needs a person |
+
+One entry per click, no bulk changes in this stage.
+
+**AdGuard's rewrite API** (source, v1.0.2; to be measured):
+- `POST /control/rewrite/add` `{domain, answer, enabled}` appends **without checking for
+  duplicates** → ProxyKeep checks first, serialises its writes and reads back.
+- `POST /control/rewrite/delete` `{domain, answer}` removes **every** entry with that
+  domain and answer, compared with the stored spelling (the request is not normalised),
+  and answers 200 also when nothing matched → the provider keeps the raw `domain` and
+  `answer` from the list for writes (today `list()` lowers them), the confirmation page
+  says when duplicates go together, and the list is read again.
+- `PUT /control/rewrite/update` `{target, update}` finds the target the same way, 400
+  "target rule not found" otherwise.
+- Entries have no id and no version, so a change by someone else between our read and our
+  write cannot be excluded; the reads before and after narrow it and show it.
+
+**Undo and log.** Migration 0004: table `change_action` (kind `host_create`,
+`rewrite_add`, `rewrite_update`, `rewrite_delete`; subject; before and after as JSON; NPM
+id; status; message; times from the database clock on MySQL). A rewrite change can be
+undone from its log row (add → delete, delete → add, update → back), each again with a
+confirmation page and the live state checked. A created host can be deleted from its log
+row only while it still carries exactly the names, forward and certificate ProxyKeep gave
+it (NPM soft-deletes the row and removes its nginx config, source).
+
+**Live tests:** `npm-live` creates a host as the non-admin user (with certificate,
+`nginx_online`), measures the "already in use" refusal for a name of a redirection host
+the user cannot see, and the roll-back after a failed nginx test (if it can be provoked
+without advanced config – open). AdGuard Home joins the CI as a second service container
+(by digest, configuration file written by the job) to measure add, duplicate add, delete
+with duplicates and stored spelling, update and the 400 of update.
+
+## Stage 3b: more targets over SSH (draft 2026-12-08)
+
+_Draft, not built._ Some services outside NPM need the same certificate (for example a
+service that must stay reachable while NPM restarts). After an upload ProxyKeep can push
+the chain and the key to targets registered for this, over SSH.
+
+- **When:** only at upload time – ProxyKeep holds the private key in memory only during
+  the upload request; a switch runs without it. The upload form lists the targets with a
+  box each; after NPM accepted the upload, ProxyKeep pushes to each ticked target and
+  records the result per target with the upload's log row. A failed target does not undo
+  the NPM upload; pushing again later needs the files again. With stage 4 the push follows
+  the issuance directly. Reading keys back from NPM: not wanted.
+- **Target:** name, address, port, user, pinned host key. The host key is pinned when the
+  target is added: ProxyKeep connects once, shows the fingerprint (SHA-256) and stores it
+  only after it is confirmed (or it is pasted in). Later a different host key is an error,
+  never a prompt. Targets live in the database (no secrets in them).
+- **Client key:** one key for all targets, Ed25519 without passphrase, from `SSH_KEY_FILE`
+  (readable for UID 10001); the public key is shown on the connection page for the
+  receiver's `authorized_keys`.
+- **Contract with the receiver** (general, so that other receivers can implement it): the
+  receiver runs a forced command (`restrict`, `from=` the ProxyKeep address). ProxyKeep
+  writes to stdin: PEM, first the chain with the leaf first, then exactly one private key,
+  at most 64 KiB, then EOF. The receiver checks (key fits, chain consistent, valid, names
+  fit, not older than installed), writes atomically and reloads. Answer: one line; exit 0
+  `ok <not-after> <sha256>` or `unchanged <not-after> <sha256>`, 1 `refused: <reason>`,
+  2 configuration error. ProxyKeep shows the line (cut to 200 characters, control
+  characters removed), never stores the key.
+- **Library:** asyncssh (pure Python; needs only `cryptography` and `typing_extensions`,
+  both already in the image). Only public-key authentication, no agent, no
+  `known_hosts` file, no forwarding; host key checked against the pinned key only.
+  Deadline per target like NPM calls (connect 5 s, whole push 30 s), targets one after
+  another.
+- **Tests:** an asyncssh server in the test suite as receiver (refusal, wrong host key,
+  deadline, oversized answer); the key must not appear in any log, row or answer.
+
 ## Stages (each one is usable on its own)
 
 0. **Skeleton:** repository, licence, Dockerfile, Compose, sign-in, connection test
@@ -496,7 +630,10 @@ NPM refuses the other because a redirection host the user cannot see uses it.
    Done: public since 2026-12-05; rc.1 (2026-12-06) and rc.2 (2026-12-07) ran on the
    maintainer's setup; a second security review led to rc.3 (2026-12-08), which passed
    the acceptance there (four hosts switched and back); **v0.1.0** follows from it.
-3. **Create host with DNS rewrite**, buttons in the comparison (create, switch, delete).
+3. **Create host with DNS rewrite**, buttons in the comparison (create, switch, delete);
+   drafted above.
+   3b. **More targets over SSH:** push chain and key to registered hosts at upload time
+   (drafted above).
 4. **ACME with EAB:** certificate via DNS-01 (`acme` library, DNS providers as building
    blocks, one commercial CA first), rolled out automatically on a timer. Long completion
    times (measured at a commercial CA: ~25 min) must work.
