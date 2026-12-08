@@ -215,6 +215,24 @@ def test_body_rules(site):
     assert npm.calls.count("POST /api/nginx/certificates") == 0
 
 
+def test_big_body_only_with_signed_session(site):
+    """Without a signed session cookie the upload path gets the limit of a plain form, so
+    nobody can make ProxyKeep buffer 1 MiB per connection before signing in."""
+    c, npm = site
+    data = form(c)
+    big = {**data, "chain": "A" * (100 * 1024)}
+    session = c.cookies.get("pk_session")
+    c.cookies.delete("pk_session")
+    r = post(c, big)
+    assert r.status_code == 413 and r.text == "Content Too Large"     # BodyLimit's answer, before the route
+    c.cookies.set("pk_session", session[:-2] + ("AA" if not session.endswith("AA") else "BB"))
+    assert post(c, big).status_code == 413                             # a forged signature does not count
+    c.cookies.set("pk_session", session)
+    r = post(c, big)
+    assert r.status_code == 400 and "Content Too Large" not in r.text  # reaches the route (chain is no PEM)
+    assert npm.calls.count("POST /api/nginx/certificates") == 0
+
+
 def test_npm_away(site):
     c, npm = site
     data = form(c)

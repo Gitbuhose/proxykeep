@@ -23,9 +23,16 @@ Until version 1.0, only the newest release and `main` receive fixes.
 - Credentials come only from environment variables or `*_FILE` secret files.
 - Every request that changes data needs a signed-in session (or, for sign-in and setup, a
   pre-sign-in cookie), a per-form token and a matching `Origin` (or `Referer`) header. The
-  only exceptions are the language switch, which sets a cookie and nothing else, and
-  `?fresh=1` on the DNS page, which only empties the resolver cache.
-- Request bodies must be URL-encoded forms and small; this is checked before any route.
+  only exceptions are the language switch, which sets a cookie and nothing else,
+  `?fresh=1` on the DNS page, which only empties the resolver cache, and signing out
+  without a session, which needs the matching origin but no token and only deletes the
+  cookie.
+- Request bodies must be URL-encoded forms, small (64 KiB; the certificate upload more,
+  but only with a signed session) and complete within 15 seconds, and only so many are
+  read at a time; this is checked before any route.
+- Every answer of the app carries the security headers (Content-Security-Policy without
+  inline scripts, `X-Frame-Options: DENY`, `nosniff`), error answers included. uvicorn's
+  own answer to a malformed request comes before the app and is the one exception.
 - Failed sign-ins are slowed down per address and per user name; signing out ends all
   sessions of the account.
 - The container runs as an unprivileged user and writes only to `/data`.

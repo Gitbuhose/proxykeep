@@ -1,11 +1,14 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Security headers for every response and the origin check for state-changing requests."""
+"""Security headers for every response, limits for request bodies and the origin check
+for state-changing requests."""
 
 from __future__ import annotations
 
+import asyncio
+from collections.abc import Callable
 from urllib.parse import urlsplit
 
-from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.datastructures import MutableHeaders
 from starlette.requests import Request
 
 CSP = ("default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; "
@@ -22,14 +25,32 @@ HEADERS = {
 }
 
 
-class SecurityHeaders(BaseHTTPMiddleware):
-    async def dispatch(self, request: Request, call_next):
-        response = await call_next(request)
-        for k, v in HEADERS.items():
-            response.headers.setdefault(k, v)
-        if not request.url.path.startswith("/static/"):
-            response.headers.setdefault("Cache-Control", "no-store")
-        return response
+class SecurityHeaders:
+    """Pure ASGI wrapper that adds HEADERS (and `Cache-Control: no-store` outside /static/)
+    to every response passing through it. The app installs it around Starlette's whole
+    middleware stack (see `web.app`), so it also covers the 500 of ServerErrorMiddleware,
+    the 400 of TrustedHostMiddleware and the answers of BodyLimit. Headers a response
+    sets itself win."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        static = scope["path"].startswith("/static/")
+
+        async def send_with_headers(message):
+            if message["type"] == "http.response.start":
+                headers = MutableHeaders(scope=message)
+                for k, v in HEADERS.items():
+                    headers.setdefault(k, v)
+                if not static:
+                    headers.setdefault("Cache-Control", "no-store")
+            await send(message)
+
+        await self.app(scope, receive, send_with_headers)
 
 
 class BodyLimit:
@@ -37,10 +58,22 @@ class BodyLimit:
     a URL-encoded form and small. ProxyKeep's forms are all URL-encoded; refusing everything
     else keeps Starlette's multipart parser, which spools file parts to /tmp without a size
     limit (measured: 50 MiB to /login were accepted), from ever running. The body is read here,
-    in memory, and handed on unchanged."""
+    in memory, and handed on unchanged.
 
-    def __init__(self, app, default: int, per_path: dict[str, int] | None = None):
+    Reading is bounded in time and in number: uvicorn waits for a body as long as the client
+    likes (measured: a silent body held for 45 s, 500 slow bodies for over 60 s), and every
+    waiting body sits in memory (measured: 300 bodies of 1 MiB to the upload path took the
+    process from 111 to 464 MiB, and it did not shrink after they closed). So the whole body
+    must arrive within `timeout` seconds (else 408), at most `slots` bodies are read at a
+    time (else 503), and a bigger limit from `per_path` applies only if `allow_big(scope)`
+    says so – the app lets only requests with a validly signed session cookie send more
+    than `default` bytes."""
+
+    def __init__(self, app, default: int, per_path: dict[str, int] | None = None, *, timeout: float = 15.0,
+                 slots: int = 64, allow_big: Callable[[dict], bool] | None = None):
         self.app, self.default, self.per_path = app, default, per_path or {}
+        self.timeout, self.allow_big = timeout, allow_big or (lambda scope: True)
+        self.slots = asyncio.Semaphore(slots)
 
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http" or scope["method"] in ("GET", "HEAD", "OPTIONS"):
@@ -51,7 +84,9 @@ class BodyLimit:
             await _plain(send, 400, "Bad Request")                  # this check the last
             return
         headers = dict(raw)
-        limit = self.per_path.get(scope["path"], self.default)
+        limit = self.default
+        if scope["path"] in self.per_path and self.allow_big(scope):
+            limit = self.per_path[scope["path"]]
         length = headers.get("content-length", "").strip()
         if length and not length.isdigit():
             await _plain(send, 400, "Bad Request")
@@ -64,17 +99,21 @@ class BodyLimit:
         if length and int(length) > limit:
             await _plain(send, 413, "Content Too Large")
             return
-        body = bytearray()
-        while True:
-            message = await receive()
-            if message["type"] == "http.disconnect":
+        if self.slots.locked():                                     # all slots busy: no queue
+            await _plain(send, 503, "Service Unavailable", retry_after=True)
+            return
+        async with self.slots:
+            try:
+                async with asyncio.timeout(self.timeout):
+                    body = await _read(receive, limit)
+            except TimeoutError:
+                await _plain(send, 408, "Request Timeout")
                 return
-            body += message.get("body", b"")
-            if len(body) > limit:
-                await _plain(send, 413, "Content Too Large")
-                return
-            if not message.get("more_body", False):
-                break
+        if body is None:                                            # client went away
+            return
+        if len(body) > limit:
+            await _plain(send, 413, "Content Too Large")
+            return
         handed = False
 
         async def replay():
@@ -87,9 +126,25 @@ class BodyLimit:
         await self.app(scope, replay, send)
 
 
-async def _plain(send, status: int, text: str) -> None:
-    headers = [(b"content-type", b"text/plain; charset=utf-8"), (b"cache-control", b"no-store")]
-    headers += [(k.lower().encode(), v.encode()) for k, v in HEADERS.items()]
+async def _read(receive, limit: int) -> bytearray | None:
+    """The whole body, or as soon as it is longer than `limit`, the part read so far; None
+    if the client disconnected."""
+    body = bytearray()
+    while True:
+        message = await receive()
+        if message["type"] == "http.disconnect":
+            return None
+        body += message.get("body", b"")
+        if len(body) > limit or not message.get("more_body", False):
+            return body
+
+
+async def _plain(send, status: int, text: str, retry_after: bool = False) -> None:
+    """A short text answer; the security headers come from SecurityHeaders around the app.
+    `Connection: close`, because the rest of the body was not read."""
+    headers = [(b"content-type", b"text/plain; charset=utf-8"), (b"connection", b"close")]
+    if retry_after:
+        headers.append((b"retry-after", b"5"))
     await send({"type": "http.response.start", "status": status, "headers": headers})
     await send({"type": "http.response.body", "body": text.encode()})
 

@@ -6,6 +6,7 @@ import logging
 
 from proxykeep.db import migrate
 from proxykeep.web import auth
+from proxykeep.web.app import create_app
 
 from fakes.adguard import FakeAdGuard
 from fakes.npm import SECRET_IN_BODY, TOKEN, FakeNpm
@@ -167,6 +168,45 @@ def test_security_headers_everywhere(settings_factory):
     assert c.get("/setup").headers["cache-control"] == "no-store"
     for path in ("/docs", "/openapi.json", "/redoc"):
         assert c.get(path).status_code == 404
+
+
+def _has_headers(r) -> bool:
+    return ("frame-ancestors 'none'" in r.headers.get("content-security-policy", "")
+            and r.headers.get("x-frame-options") == "DENY" and r.headers.get("x-content-type-options") == "nosniff")
+
+
+def test_security_headers_on_error_answers(settings_factory):
+    """Also the answers that come from outside the routes: TrustedHostMiddleware's 400,
+    Starlette's 500 for an unhandled exception, and every answer of BodyLimit."""
+    from fastapi.testclient import TestClient
+    app = create_app(settings_factory(ALLOWED_HOSTS="pk.example.org"))
+
+    @app.get("/boom")
+    def boom():
+        raise RuntimeError("boom")
+
+    c = TestClient(app, base_url="http://pk.example.org", raise_server_exceptions=False, follow_redirects=False)
+    r = c.get("/boom")
+    assert r.status_code == 500 and _has_headers(r) and r.headers["cache-control"] == "no-store"
+    r = c.get("/setup", headers={"Host": "evil.example.org"})
+    assert r.status_code == 400 and _has_headers(r) and r.headers["cache-control"] == "no-store"
+    form = {"Content-Type": "application/x-www-form-urlencoded"}
+    for r, status in ((c.post("/login", content=b"a" * (65 * 1024), headers=form), 413),
+                      (c.post("/login", content=b"a=1", headers={"Content-Type": "text/plain"}), 415),
+                      (c.post("/login", content=b"a=1", headers={**form, "Content-Length": "x"}), 400)):
+        assert r.status_code == status and _has_headers(r) and r.headers["cache-control"] == "no-store", status
+
+
+def test_logout_needs_own_origin_even_without_session(settings_factory):
+    """A foreign page must not be able to delete the session cookie: SameSite keeps the
+    cookie away, so the request arrives without a session."""
+    c = make_client(settings_factory())
+    setup_account(c)
+    c.cookies.clear()
+    r = c.post("/logout", headers={"Origin": "http://evil.example.org"})
+    assert r.status_code == 403 and "set-cookie" not in r.headers
+    r = c.post("/logout")                                    # own page, session already gone
+    assert r.status_code == 303 and r.headers["location"] == "/login" and "pk_session" in r.headers["set-cookie"]
 
 
 def test_static_files_and_logo(settings_factory):
