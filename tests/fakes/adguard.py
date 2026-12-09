@@ -23,6 +23,7 @@ class FakeAdGuard:
         ]
         self.writes: list[tuple[str, dict]] = []     # (path, body) of every write
         self.fail_write: int | None = None             # answer every write with this status
+        self.on_list = None                            # callable() before every list answer
 
     @staticmethod
     def _valid_answer(answer: str) -> bool:
@@ -81,7 +82,9 @@ class FakeAdGuard:
                 return httpx.Response(500, text="internal error")
             return httpx.Response(200, json={"enabled": self.switch})
         if path == "/control/rewrite/list":
-            return httpx.Response(200, json=self.rewrites)
+            if self.on_list:
+                self.on_list()
+            return httpx.Response(200, json=[dict(r) for r in self.rewrites])
         if request.method in ("POST", "PUT") and path in (
                 "/control/rewrite/add", "/control/rewrite/delete", "/control/rewrite/update"):
             return self._write(request)

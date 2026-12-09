@@ -174,7 +174,8 @@ and SBOM from the workflow; cosign signatures as an option. The image runs as us
 ## Data
 
 Tables: `schema_version`, `account`, `setting` (stage 0); `run`, `run_host`, `run_lock`
-(stage 2a, migration 0002); `cert_action` (stage 2b, migration 0003). Proxy
+(stage 2a, migration 0002); `cert_action` (stage 2b, migration 0003); `change_action`
+(stage 3, migration 0004). Proxy
 hosts, certificates and rewrites are **never mirrored**; they are always read live.
 
 | | Example | For |
@@ -483,32 +484,39 @@ switch of an enabled and a disabled host → TLS probe → undo; then deletes th
 certificates `setup_npm.py` gave two minutes of validity once they expired – one goes,
 NPM refuses the other because a redirection host the user cannot see uses it.
 
-## Stage 3: create a proxy host with its DNS rewrite (draft 2026-12-08)
+## Stage 3: create a proxy host with its DNS rewrite (drafted 2026-12-08, being built)
 
-_Draft, not built. Facts marked "source" come from reading NPM 2.17.1 and AdGuard Home
-v1.0.2 and are not measured yet; the live tests of this stage measure them._
+_Built: the AdGuard writes and creating a host with its rewrites (`/hosts/new`). Still a
+draft: the buttons in the comparison and undo. Facts marked "source" come from reading NPM
+2.17.1 and are not measured yet; "measured" ones ran against a real NPM 2.17.1 and AdGuard
+Home v1.0.2 in CI (`npm-live`)._
 
 | Where | Does |
 |---|---|
-| `/hosts/new` | Form: names, forward scheme/host/port, certificate, options, access list, "also create the DNS rewrite" per name; `?name=` fills in a name (link from an orphan rewrite) |
-| `POST /hosts/new` | Check, create the host, read it back, then the rewrites, log; 303 to the result |
+| `/hosts/new` | Form: names, forward scheme/host/port, certificate, options, access list, one box "also create the DNS rewrites"; `?name=` fills in a name (link from an orphan rewrite); link "New proxy host" on `/hosts` |
+| `POST /hosts/new` | Check, create the host, read it back, then the rewrites, log; 303 to `/hosts?change=<id>`, which shows the result per name |
 | `/dns` | One button per row where the finding has a clear repair (table below); each leads to a confirmation page |
 | `/dns/rewrite` (GET/POST) | Confirmation page: the rewrite before → after and the finding it will have; the POST reads AdGuard again and refuses if the entry changed meanwhile |
 | `/runs` | Below runs and certificate actions: every host and rewrite change (`change_action`) |
 
-**Modules (planned):** `hostcreate.py` (checks, create, read back, roll back),
-`dnsedit.py` (rewrite changes with checks before and after), `changes.py` (log).
+**Modules:** `hostcreate.py` (checks, create, read back, roll back),
+`dnsedit.py` (rewrite changes with checks before and after; so far the rewrite of a new
+host), `changes.py` (log, migration 0004).
 `NpmClient` gets `create_proxy_host()`, `delete_proxy_host()` and `access_lists()`; the
 AdGuard provider gets `add()`, `delete()` and `update()`, which `DnsProvider` already names.
 
 **The form.** One to 100 names (NPM's limit), one per line, stored in lower case: ASCII
-host names, no wildcards in this stage (decided 2026-12-08; a wildcard host would want a wildcard rewrite,
+host names whose last label is not a number (no `192.0.2.1` as a name), no wildcards in
+this stage (decided 2026-12-08; a wildcard host would want a wildcard rewrite,
 which ProxyKeep never writes), no duplicates, none already used by a proxy host ProxyKeep
 can see. NPM checks every host type itself, also those the user cannot see (source:
 `isHostnameTaken`), and refuses with 400 "… is already in use", shown as "name already in
 use, maybe by a host you cannot see". A name outside `DOMAINS` (when set) is a hint, not
-an error. Forward host: a host name or an IP address, no path (NPM would accept one;
-locations are out of scope); port 1–65535; scheme `http` or `https`. Certificate: only
+an error. Forward host: an IPv4 address or a host name (one label is fine – a container name –,
+underscores too; every label holds a letter or digit; nothing that only looks like an
+address, such as `192.0.2.256` or `1.2.3`; no brackets, no IPv6 in this stage), no path
+(NPM would accept one; locations are out of scope); port 1–65535 in ASCII digits; scheme
+`http` or `https`. Certificate: only
 certificates that cover every name and are valid now (Let's Encrypt certificates, whose
 PEM NPM does not hand out, by NPM's domain list and expiry, marked "NPM"); default the
 main certificate if it covers all names, else none with a hint. Options with defaults
@@ -520,27 +528,41 @@ only if the user may read access lists (`GET /api/nginx/access-lists`), default 
 **Never sent:** `advanced_config` and `locations` – NPM refuses a non-empty advanced
 config from non-admins on create (source: `assertAdvancedConfigAllowed`).
 
-**Create** (`hostcreate.run`): log row `running` → `POST /api/nginx/proxy-hosts` with an
-explicit field list → NPM saves the row first and then tests nginx; a failed test leaves
-the host saved with `nginx_online` false (source: `internalNginx.configure`). So the
-answer is read back (`GET …/{id}`): our names, forward, certificate, options; an enabled
-host needs `nginx_online` true. Otherwise the host is deleted again (message names it if
-that fails: "delete #N in NPM by hand"). If the answer to the POST was lost (timeout, not
-JSON), the hosts are listed once and a host with exactly our names that was not there
-when the form was read is taken as ours and checked as above; the POST is never sent a
-second time. Creating a host takes no switch lock: a switch reads its hosts under the
-lock and does not see later ones, which is harmless. Two creates in one process run one
-at a time (double click).
+**Create** (`hostcreate.run`, one at a time per process): log row `running` → list the
+hosts **under the lock, right before the POST** (a name that appeared since the form – a
+second click, NPM's own interface – stops here, nothing is sent; these ids are "known") →
+`POST /api/nginx/proxy-hosts` with an explicit field list → NPM saves the row first and
+then tests nginx; a failed test leaves the host saved with `nginx_online` false (source:
+`internalNginx.configure`). So the host is read back (`GET …/{id}`, one more try after a
+second): our names, forward, certificate, options; an enabled host needs `nginx_online`
+true. Otherwise the host is deleted again (message names it if that fails: "delete #N in
+NPM by hand").
 
-**Rewrites after the host.** Only after the host stands, for each ticked name, under
-the DNS write lock (one per process): read the rewrites; an enabled exact entry
+**No usable answer** – a timeout, not JSON, a dropped connection (httpx reports that as
+"unreachable", like a refused connection) or a 5xx (NPM's nginx test or audit log can fail
+with 500 after the row is saved; source): the hosts are listed once and the one host with
+exactly our names that is not "known" is taken as ours. The POST is never sent a second
+time. A host found this way may not be ours (someone may have created it in the very same
+moment) or may still be in NPM's nginx test (`nginx_online` not set yet; it is read again
+for up to 10 s): if it is not as sent or does not run, it is **reported, never deleted**
+(found 2026-12-09 by the review: deleting it could remove somebody else's host, or leave
+NPM writing the config of a host it has marked deleted). Without such a host the message
+says to look in NPM. A 4xx means NPM refused; a 400 says "maybe a name is used by a host
+you cannot see". Creating a host takes no switch lock: a switch reads its hosts under the
+lock and does not see later ones, which is harmless.
+
+**Rewrites after the host.** Only after the host stands, for each name when the box is
+ticked (one box for all names: the names are only known once the form is sent, and the
+decision per name below needs no person), under the DNS write lock (one per process):
+read the rewrites; an enabled exact entry
 `name → REWRITE_TARGET` already there → "already there"; an exact entry with another
 answer → left alone, hint (the comparison offers the repair); else add
 `name → REWRITE_TARGET` and read the list again, which must hold exactly one such entry.
-A failed rewrite does not roll the host back – the host is fine, the comparison shows the
-name as missing, with its button. The box is ticked by default when the name would not be
-`ok` without it (no entry, or no wildcard entry that already reaches NPM), and only when
-a DNS provider and `REWRITE_TARGET` are configured. Rewrites always answer with the
+No own entry, but the name already reaches NPM (a wildcard entry, decided by the same
+rules as the comparison) → "covered", nothing written. A failed rewrite does not roll the
+host back – the host is fine, the comparison shows the name as missing, with its button.
+The box is ticked by default and only shown when a DNS provider and `REWRITE_TARGET` are
+configured. Rewrites always answer with the
 rewrite target's **host name**, never an IP, and only for exact names.
 
 **Buttons in the comparison:**
@@ -578,12 +600,15 @@ row (decided 2026-12-08) only while it still carries exactly the names, forward 
 certificate ProxyKeep gave it, with a confirmation page (NPM soft-deletes the row and
 removes its nginx config, source). Its rewrites are offered for deletion on the same page.
 
-**Live tests:** `npm-live` creates a host as the non-admin user (with certificate,
-`nginx_online`), measures the "already in use" refusal for a name of a redirection host
-the user cannot see, and the roll-back after a failed nginx test (if it can be provoked
-without advanced config – open). AdGuard Home joins the CI as a second service container
-(by digest, configuration file written by the job) to measure add, duplicate add, delete
-with duplicates and stored spelling, update and the 400 of update.
+**Live tests** (`npm-live`, NPM 2.17.1 and AdGuard Home v1.0.2 as service containers;
+AdGuard's set-up wizard is finished through its API by `tests_live/setup_adguard.py`):
+`test_adguard_live.py` measures add, duplicate add, delete with duplicates and stored
+spelling, update and the 400 of update (see "Known traps"). `test_create_live.py` creates a
+host through the web interface as the non-admin user on the main certificate with every
+default option: NPM stores it as sent, `nginx_online` true, nginx serves the certificate
+for the new name, the rewrite is in AdGuard; a name of the redirection host the user cannot
+see is refused with 400. The roll-back after a failed nginx test cannot be provoked without
+advanced config and is covered by the unit tests only.
 
 ## Stage 3b: more targets over SSH (draft 2026-12-08)
 
@@ -634,7 +659,7 @@ the chain and the key to targets registered for this, over SSH.
    maintainer's setup; a second security review led to rc.3 (2026-12-08), which passed
    the acceptance there (four hosts switched and back); **v0.1.0** follows from it.
 3. **Create host with DNS rewrite**, buttons in the comparison (create, switch, delete);
-   drafted above.
+   drafted above; creating a host with its rewrites built.
    3b. **More targets over SSH:** push chain and key to registered hosts at upload time
    (drafted above).
 4. **ACME with EAB:** certificate via DNS-01 (`acme` library, DNS providers as building

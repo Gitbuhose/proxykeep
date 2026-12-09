@@ -40,7 +40,9 @@ from proxykeep import (
     certactions,
     certcheck,
     certs,
+    changes,
     dnscheck,
+    hostcreate,
     inventory,
     runs,
     switch,
@@ -51,7 +53,7 @@ from proxykeep import (
 from proxykeep.config import USER_RE, ConfigError, Settings
 from proxykeep.db import migrate
 from proxykeep.db.engine import make_engine
-from proxykeep.providers import WRITE_TIMEOUT, Check
+from proxykeep.providers import READ_TIMEOUT, WRITE_TIMEOUT, Check, ProviderError
 from proxykeep.providers import npm as npm_provider
 from proxykeep.providers.dns import adguard as adguard_provider
 from proxykeep.resolver import Resolver
@@ -384,7 +386,87 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
             return redirect("/login")
         inv = load()
         cmp = cached_comparison(inv)
-        return render(request, "hosts.html", {"inv": inv, "dns": cmp.by_domain() if cmp else {}}, sess=sess)
+        change = rewrites = None
+        cid = as_id(request.query_params.get("change"))
+        if cid is not None:
+            with engine.connect() as conn:
+                change = changes.get(conn, cid)
+                if change is not None and change.kind != changes.HOST_CREATE:
+                    change = None                    # only a host's result has a box here
+                rewrites = changes.children(conn, cid) if change else None
+        return render(request, "hosts.html", {"inv": inv, "dns": cmp.by_domain() if cmp else {},
+                                              "change": change, "change_rewrites": rewrites or [],
+                                              "target": settings.rewrite_target}, sess=sess)
+
+    def dns_ready() -> bool:
+        return settings.adguard_configured and bool(settings.rewrite_target)
+
+    def open_dns() -> adguard_provider.AdGuard:
+        return adguard_provider.AdGuard(settings.adguard_url, settings.adguard_user, settings.adguard_password,
+                                        verify=settings.adguard_verify, transport=state.dns_transport)
+
+    def read_access_lists() -> list[tuple[int, str]] | None:
+        """The access lists this NPM user may read; None without the right or on any error
+        (the form then leaves the field out)."""
+        if not settings.npm_configured:
+            return None
+        try:
+            with npm_provider.NpmClient(settings.npm_url, settings.npm_user, settings.npm_password,
+                                        verify=settings.npm_verify, timeout=READ_TIMEOUT,
+                                        transport=state.npm_transport, tokens=state.tokens) as npm:
+                return npm.access_lists()
+        except ProviderError:
+            return None
+
+    def host_new_view(request: Request, sess, form: hostcreate.HostForm, inv: inventory.Inventory, *,
+                      checked: hostcreate.Checked | None = None, acls=None, error: str | None = None,
+                      change: changes.Change | None = None, status: int = 200) -> HTMLResponse:
+        return render(request, "host_new.html", {
+            "inv": inv, "form": form, "certs": hostcreate.eligible_certs(inv), "acls": acls,
+            "checked": checked, "error": error, "change": change, "dns_ready": dns_ready(),
+            "target": settings.rewrite_target, "dns_provider": settings.dns_provider}, sess=sess, status=status)
+
+    @app.get("/hosts/new", response_class=HTMLResponse)
+    def host_new(request: Request, name: str = ""):
+        sess = current(request)
+        if sess is None:
+            return redirect("/login")
+        inv = load(with_dns=False)
+        error = None if inv.npm_ok else "upload.err.npm"
+        return host_new_view(request, sess, hostcreate.defaults(inv, dns_ready(), name[:300]), inv,
+                             acls=read_access_lists() if inv.npm_ok else None, error=error)
+
+    @app.post("/hosts/new", response_class=HTMLResponse)
+    def host_new_post(request: Request, csrf_token: str = Form(""), names: str = Form(""), scheme: str = Form(""),
+                      forward_host: str = Form(""), forward_port: str = Form(""), certificate_id: str = Form("0"),
+                      access_list_id: str = Form("0"), ssl_forced: str = Form(""), http2: str = Form(""),
+                      hsts: str = Form(""), block_exploits: str = Form(""), websocket: str = Form(""),
+                      caching: str = Form(""), rewrites: str = Form("")):
+        sess = current(request)
+        if sess is None:
+            return redirect("/login")
+        if not same_origin(request) or not state.csrf.check(auth.session_binding(sess[0]), "/hosts/new", csrf_token):
+            return forbidden(request)
+        form = hostcreate.form_from({
+            "names": names, "scheme": scheme, "forward_host": forward_host, "forward_port": forward_port,
+            "certificate_id": certificate_id, "access_list_id": access_list_id, "ssl_forced": ssl_forced,
+            "http2": http2, "hsts": hsts, "block_exploits": block_exploits, "websocket": websocket,
+            "caching": caching, "rewrites": rewrites})
+        inv = load(with_dns=False)
+        if not settings.npm_configured or not inv.npm_ok:
+            return host_new_view(request, sess, form, inv, error="upload.err.npm", status=502)
+        acls = read_access_lists()
+        checked = hostcreate.check(form, inv, domains=settings.domains, rewrite_target=settings.rewrite_target,
+                                   dns_ready=dns_ready(), access_lists=acls)
+        if not checked.ok:
+            return host_new_view(request, sess, form, inv, checked=checked, acls=acls, status=400)
+        result = hostcreate.run(engine, open_npm, open_dns if dns_ready() else None, checked, sess[1].name,
+                                rewrite_target=settings.rewrite_target, sleep=state.sleep)
+        if not result.ok:
+            with engine.connect() as conn:
+                change = changes.get(conn, result.change_id)
+            return host_new_view(request, sess, form, inv, checked=checked, acls=acls, change=change, status=502)
+        return redirect(f"/hosts?change={result.change_id}")
 
     @app.get("/certificates", response_class=HTMLResponse)
     def certificates_page(request: Request):
@@ -570,8 +652,11 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
     def action_findings() -> list[inventory.Finding]:
         with engine.connect() as conn:
             left = certactions.unfinished(conn)
-        return [inventory.Finding("warn", "action_unfinished", {"id": a.npm_cert_id or "?", "name": a.name},
-                                  "/runs#actions") for a in left[:3]]
+            open_changes = changes.unfinished(conn)
+        found = [inventory.Finding("warn", "action_unfinished", {"id": a.npm_cert_id or "?", "name": a.name},
+                                   "/runs#actions") for a in left[:3]]
+        return found + [inventory.Finding("warn", "change_unfinished", {"id": c.npm_host_id or "?", "name": c.subject},
+                                          "/runs#changes") for c in open_changes[:3]]
 
     def own_names(request: Request) -> set[str]:
         """The name ProxyKeep was reached under: a proxy host carrying it goes last."""
@@ -692,8 +777,10 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
             busy = runs.lock_busy(conn)
             actions = certactions.recent(conn)
             stale = {a.id for a in certactions.unfinished(conn)}
-        return render(request, "runs.html", {"runs": items, "busy": busy, "actions": actions, "stale": stale},
-                      sess=sess)
+            change_items = changes.recent(conn)
+            stale_changes = {c.id for c in changes.unfinished(conn)}
+        return render(request, "runs.html", {"runs": items, "busy": busy, "actions": actions, "stale": stale,
+                                             "changes": change_items, "stale_changes": stale_changes}, sess=sess)
 
     def run_page(request: Request, sess, run_id: int, *, error: str | None = None, status: int = 200):
         with engine.connect() as conn:

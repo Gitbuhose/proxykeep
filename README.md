@@ -49,6 +49,18 @@ does what neither interface can:
   seconds per page view; answers are kept for 5 minutes. If the Docker host does not ask
   your internal DNS server, set `dns:` for the service in `compose.yaml`.
 
+## Create a proxy host with its DNS rewrite
+
+"New proxy host" on the proxy hosts page: names, where NPM forwards to, certificate
+(default: the main certificate; it must cover every name), options (force SSL, HTTP/2,
+HSTS, block exploits and websockets on by default; HSTS for subdomains is never set),
+access list (if the NPM user may read them). ProxyKeep checks the form before NPM sees it,
+reads the new host back and removes it again if NPM did not store it as sent or its nginx
+test failed. Then, per name, it adds the rewrite `name → REWRITE_TARGET` in AdGuard,
+unless that entry is already there, the name already reaches NPM (e.g. through a
+wildcard), or an own entry with another answer exists (left alone, shown in the result).
+Every change is logged under "Runs". Wildcard names are not supported here.
+
 ## Certificate upload and switch
 
 - **Upload** (on "Certificates"): certificate, chain and private key as text, or "choose
@@ -86,7 +98,8 @@ does what neither interface can:
 Tested against NPM 2.17.1: the CI reads from a real NPM of that version, uploads a
 certificate through ProxyKeep, switches two hosts there and back, and deletes expired
 certificates. AdGuard Home is replaced by a stand-in shaped after answers measured
-on a live installation; reading rewrites was tried on AdGuard Home v1.0.0.
+on a live installation; reading rewrites was tried on AdGuard Home v1.0.0, and the CI
+creates hosts in a real NPM 2.17.1 and writes rewrites to a real AdGuard Home v1.0.2.
 
 ## Why
 
@@ -198,7 +211,8 @@ proxy host in NPM, then `ADGUARD_URL=https://…`.
   the secret can sign a session cookie. Keep `.env` at mode 600 (or use
   `APP_SECRET_FILE`) and store backups of the volume privately.
 - **Give ProxyKeep its own NPM user**, not an administrator: permissions "Proxy Hosts" and
-  "Certificates" set to *manage*, visibility *All Items*. A user created in NPM's
+  "Certificates" set to *manage*, visibility *All Items*; "Access Lists" *view* if new
+  hosts should get an access list. A user created in NPM's
   interface has **no password** until you set one (⋮ menu → *Set Password*); until then
   NPM refuses its sign-in. Changed permissions apply at once, ProxyKeep needs no restart.
   Accounts with two-factor sign-in cannot be used through the API.

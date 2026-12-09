@@ -360,6 +360,31 @@ class NpmClient:
         custom certificate it only marks the row deleted; its files stay on the NPM host."""
         self._call("DELETE", f"/api/nginx/certificates/{int(certificate_id)}", raw=True)
 
+    def create_proxy_host(self, payload: dict) -> int:
+        """POST a new proxy host (stage 3). NPM saves the row first and tests nginx after it;
+        a failed test leaves the host saved with `nginx_online` false (source of 2.17.1) –
+        the caller reads it back. Only the id of the answer is used."""
+        data = self._call("POST", "/api/nginx/proxy-hosts", json=payload)
+        hid = _int(data.get("id")) if isinstance(data, dict) else 0
+        if hid <= 0:
+            raise ProviderError(SYSTEM, PROTOCOL)
+        return hid
+
+    def delete_proxy_host(self, host_id: int) -> None:
+        """NPM marks the row deleted, removes its nginx config and reloads (source of 2.17.1)."""
+        self._call("DELETE", f"/api/nginx/proxy-hosts/{int(host_id)}", raw=True)
+
+    def access_lists(self) -> list[tuple[int, str]]:
+        """(id, name) of the access lists this user may read; ProviderError FORBIDDEN without
+        the right."""
+        out = []
+        for item in self._list("/api/nginx/access-lists"):
+            aid = _int(item.get("id"))
+            name = item.get("name")
+            if aid > 0:
+                out.append((aid, name[:100] if isinstance(name, str) else f"#{aid}"))
+        return sorted(out, key=lambda a: a[1].lower())
+
     def me(self) -> dict:
         data = self._get("/api/users/me?expand=permissions")
         if not isinstance(data, dict):

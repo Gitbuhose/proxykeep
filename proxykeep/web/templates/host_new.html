@@ -1,0 +1,93 @@
+{% extends "base.html" %}
+{% from "_macros.html" import source_errors, change_msg with context %}
+{% block title %}{{ t('host.new.title') }}{% endblock %}
+{% block content %}
+<h1 class="h3 mb-2">{{ t('host.new.title') }}</h1>
+<p class="text-body-secondary small mb-3">{{ t('host.new.intro') }}</p>
+{{ source_errors(inv) }}
+{% if error %}<div class="alert alert-danger py-2" role="alert" id="host-error">{{ t(error) }}</div>{% endif %}
+{% if change %}<div class="alert alert-danger py-2" role="alert" id="change-result">{{ change_msg(change) }}</div>{% endif %}
+{% if checked and checked.errors %}
+<div class="alert alert-danger py-2" role="alert" id="host-problems">
+  <div class="fw-semibold">{{ t('host.check_failed') }}</div>
+  <ul class="mb-0">{% for key, params in checked.errors %}<li>{{ t(key, **params) }}</li>{% endfor %}</ul>
+</div>
+{% endif %}
+{% if checked and checked.hints %}
+<div class="alert alert-info py-2" role="status" id="host-hints">
+  <ul class="mb-0">{% for key, params in checked.hints %}<li>{{ t(key, **params) }}</li>{% endfor %}</ul>
+</div>
+{% endif %}
+{% if inv.npm_ok %}
+<form method="post" action="/hosts/new" autocomplete="off" class="card">
+  <input type="hidden" name="csrf_token" value="{{ csrf_for('/hosts/new') }}">
+  <div class="card-body">
+  <div class="mb-3">
+    <label class="form-label small mb-1" for="h-names">{{ t('host.names') }}</label>
+    <textarea class="form-control form-control-sm font-monospace" id="h-names" name="names" rows="3" spellcheck="false" required>{{ form.names }}</textarea>
+    <div class="form-text">{{ t('host.names_help') }}</div>
+  </div>
+  <div class="row g-2 mb-3">
+    <div class="col-sm-3">
+      <label class="form-label small mb-1" for="h-scheme">{{ t('host.scheme') }}</label>
+      <select class="form-select form-select-sm" id="h-scheme" name="scheme">
+        {% for s in ['http', 'https'] %}<option value="{{ s }}"{% if form.scheme == s %} selected{% endif %}>{{ s }}</option>{% endfor %}
+      </select>
+    </div>
+    <div class="col-sm-6">
+      <label class="form-label small mb-1" for="h-forward">{{ t('host.forward_host') }}</label>
+      <input class="form-control form-control-sm font-monospace" id="h-forward" name="forward_host" value="{{ form.forward_host }}" maxlength="253" spellcheck="false" required>
+    </div>
+    <div class="col-sm-3">
+      <label class="form-label small mb-1" for="h-port">{{ t('host.forward_port') }}</label>
+      <input class="form-control form-control-sm font-monospace" id="h-port" name="forward_port" value="{{ form.forward_port }}" inputmode="numeric" maxlength="5" required>
+    </div>
+    <div class="form-text">{{ t('host.forward_help') }}</div>
+  </div>
+  <div class="mb-3">
+    <label class="form-label small mb-1" for="h-cert">{{ t('host.cert') }}</label>
+    <select class="form-select form-select-sm" id="h-cert" name="certificate_id">
+      <option value="0"{% if not form.certificate_id %} selected{% endif %}>{{ t('host.no_cert') }}</option>
+      {% for c in certs %}
+      <option value="{{ c.npm.id }}"{% if form.certificate_id == c.npm.id %} selected{% endif %}>{{ c.npm.name or ('#' ~ c.npm.id) }}{% if c.npm.id == inv.main_cert_id %} ({{ t('hosts.main') }}){% endif %} – {{ ((c.info.names if c.info else c.npm.domains) | join(', '))[:120] }}{% if c.not_after %} – {{ t('certs.until', date=fmt_date(c.not_after)) }}{% endif %}</option>
+      {% endfor %}
+    </select>
+    <div class="form-text">{{ t('host.cert_help') }}</div>
+  </div>
+  <fieldset class="mb-3">
+    <legend class="form-label small mb-1">{{ t('host.options') }}</legend>
+    {% for opt in ['ssl_forced', 'http2', 'hsts', 'block_exploits', 'websocket', 'caching'] %}
+    <div class="form-check form-check-inline">
+      <input class="form-check-input" type="checkbox" id="h-{{ opt }}" name="{{ opt }}" value="1"{% if form[opt] %} checked{% endif %}>
+      <label class="form-check-label small" for="h-{{ opt }}">{{ t('host.opt.' ~ opt) }}</label>
+    </div>
+    {% endfor %}
+    <div class="form-text">{{ t('host.options_help') }}</div>
+  </fieldset>
+  <div class="mb-3">
+    <label class="form-label small mb-1" for="h-acl">{{ t('host.acl') }}</label>
+    {% if acls is not none %}
+    <select class="form-select form-select-sm" id="h-acl" name="access_list_id">
+      <option value="0">{{ t('hosts.no_acl') }}</option>
+      {% for aid, aname in acls %}<option value="{{ aid }}"{% if form.access_list_id == aid %} selected{% endif %}>{{ aname }}</option>{% endfor %}
+    </select>
+    {% else %}
+    <div class="small text-body-secondary" id="h-acl">{{ t('host.acl_none') }}</div>
+    {% endif %}
+  </div>
+  <div class="mb-3">
+    {% if dns_ready %}
+    <div class="form-check">
+      <input class="form-check-input" type="checkbox" id="h-rewrites" name="rewrites" value="1"{% if form.rewrites %} checked{% endif %}>
+      <label class="form-check-label small" for="h-rewrites">{{ t('host.rewrites', target=target) }}</label>
+    </div>
+    <div class="form-text">{{ t('host.rewrites_help') }}</div>
+    {% else %}
+    <div class="small text-body-secondary">{{ t('host.rewrites_off') }}</div>
+    {% endif %}
+  </div>
+  <button class="btn btn-sm btn-primary" type="submit">{{ t('host.submit') }}</button>
+  <a class="btn btn-sm btn-outline-secondary" href="/hosts">{{ t('host.cancel') }}</a>
+</div></form>
+{% endif %}
+{% endblock %}

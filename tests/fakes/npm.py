@@ -19,7 +19,15 @@ POST …/{id}/upload takes only multipart parts with a file name, checks that th
 certificate is not expired and that the key is valid and fits, stores the files and
 answers with them – the private key included; DELETE refuses (400) while a host uses
 the certificate, also host types the user cannot see (`hidden_use`), and only hides the
-entry (soft delete). Every uploaded key is kept in `keys` so tests can search for it."""
+entry (soft delete). Every uploaded key is kept in `keys` so tests can search for it.
+
+Creating proxy hosts (stage 3), after NPM's source (internal/proxy-host.js, host.js):
+POST /api/nginx/proxy-hosts checks every name against all host types, also those the user
+cannot see (`hidden_names`), and refuses with 400 "… is already in use"; a non-empty
+`advanced_config` from a non-admin is refused (403); the row is saved before the nginx
+test, and a failing test (`create_nginx_fail`) leaves it saved with nginx_online false.
+DELETE …/proxy-hosts/{id} removes it (NPM: soft delete). GET /api/nginx/access-lists
+needs the access-list right (`permissions["access_lists"]`)."""
 
 from __future__ import annotations
 
@@ -57,6 +65,7 @@ class FakeNpm:
         self.nginx_fail: dict[tuple[int, int], str] = {}   # (host, certificate) -> "answer" or "error"
         self.put_fail: dict[int, tuple[int, bool]] = {}    # host -> (HTTP status, id saved anyway)
         self.get_fail: set[int] = set()                    # hosts whose single GET fails with 500
+        self.get_fail_once: set[int] = set()               # ... only the first time
         self.on_put = None                                  # callable(host_id, body) for tests
         self.next_cert_id = 100
         self.hidden_use: set[int] = set()                  # certificates used by hosts we cannot see
@@ -73,6 +82,20 @@ class FakeNpm:
         self.disabled = False                              # account disabled: sign-in and tokens refused (400)
         self.login_limit: int | None = None                # failed sign-ins before NPM answers 429
         self.failed_logins = 0
+        self.next_host_id = 50
+        self.hidden_names: set[str] = set()                # names used by hosts the user cannot see
+        self.create_nginx_fail = False
+        self.host_create_fail: int | None = None
+        # created, answer lost: "timeout", "protocol", "drop" (connection dropped), "500";
+        # not created, answer lost: "refused_timeout"
+        self.host_create_lost: str | None = None
+        self.pending_reads = 0                             # GETs of a new host before nginx_online is set
+        self.on_create = None                              # callable(body) at the start of a POST
+        self.host_delete_fail: int | None = None
+        self.host_creates: list[dict] = []                 # every POST body
+        self.host_deletes: list[int] = []
+        self.create_mangle: dict = {}                      # fields NPM stores differently than sent
+        self.access_lists = [{"id": 3, "name": "Internal only"}, {"id": 4, "name": "Admins"}]
 
     def revoke(self) -> None:
         self.valid_tokens.clear()
@@ -146,6 +169,12 @@ class FakeNpm:
                     h.pop("access_list", None)
                 out.append(h)
             return httpx.Response(200, json=out)
+        if request.method == "POST" and path == "/api/nginx/proxy-hosts":
+            return self._create_host(request)
+        if request.method == "GET" and path == "/api/nginx/access-lists":
+            if (self.permissions or {}).get("access_lists", "hidden") == "hidden" and "admin" not in self.roles:
+                return httpx.Response(403, json={"error": {"message": "Permission Denied"}})
+            return httpx.Response(200, json=self.access_lists)
         m = re.fullmatch(r"/api/nginx/proxy-hosts/(\d+)", path)
         if m:
             return self._one_host(request, int(m.group(1)))
@@ -166,6 +195,50 @@ class FakeNpm:
                   "block_exploits", "caching_enabled", "allow_websocket_upgrade", "advanced_config", "enabled",
                   "meta", "locations"}
 
+    POST_FIELDS = PUT_FIELDS | {"trust_forwarded_proto"}
+
+    def _create_host(self, request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        if not isinstance(body, dict) or set(body) - self.POST_FIELDS or not {
+                "domain_names", "forward_scheme", "forward_host", "forward_port"} <= set(body):
+            return httpx.Response(400, json={"error": {"message": "data must NOT have additional properties"}})
+        self.host_creates.append(body)
+        if self.on_create:
+            self.on_create(body)
+        if self.host_create_lost == "refused_timeout":
+            raise httpx.ReadTimeout("lost", request=request)
+        if self.host_create_fail:
+            return httpx.Response(self.host_create_fail, json={"error": {"message": SECRET_IN_BODY}})
+        used = {d.lower() for h in self.hosts for d in h["domain_names"]} | self.hidden_names
+        for name in body["domain_names"]:
+            if name.lower() in used:
+                return httpx.Response(400, json={"error": {"code": 400, "message": f"{name} is already in use"}})
+        if str(body.get("advanced_config") or "").strip() and "admin" not in self.roles:
+            return httpx.Response(403, json={"error": {"message": "Permission Denied"}})
+        hid = self.next_host_id
+        self.next_host_id += 1
+        h = self.host(hid, list(body["domain_names"]), cert=body.get("certificate_id", 0),
+                      acl=body.get("access_list_id", 0), online=not self.create_nginx_fail)
+        for key in self.PUT_FIELDS - {"meta", "locations", "advanced_config", "domain_names"}:
+            if key in body:
+                h[key] = body[key]
+        h.setdefault("hsts_subdomains", False)
+        h.update(self.create_mangle)
+        if self.create_nginx_fail:
+            h["meta"]["nginx_err"] = "nginx: [emerg] test"
+        if self.pending_reads:
+            h["meta"].pop("nginx_online", None)
+            h["_pending"] = self.pending_reads
+        if self.host_create_lost == "timeout":
+            raise httpx.ReadTimeout("lost", request=request)
+        if self.host_create_lost == "protocol":
+            return httpx.Response(200, text="<html>")
+        if self.host_create_lost == "drop":
+            raise httpx.RemoteProtocolError("Server disconnected without sending a response.", request=request)
+        if self.host_create_lost == "500":
+            return httpx.Response(500, json={"error": {"message": SECRET_IN_BODY}})
+        return httpx.Response(201, json=h)
+
     def find(self, hid: int) -> dict | None:
         return next((h for h in self.hosts if h["id"] == hid), None)
 
@@ -176,7 +249,20 @@ class FakeNpm:
         if request.method == "GET":
             if hid in self.get_fail:
                 return httpx.Response(500, json={"error": {"message": SECRET_IN_BODY}})
-            return httpx.Response(200, json=h)
+            if hid in self.get_fail_once:
+                self.get_fail_once.discard(hid)
+                return httpx.Response(500, json={"error": {"message": SECRET_IN_BODY}})
+            if h.get("_pending"):                          # NPM still in its nginx test (source)
+                h["_pending"] -= 1
+                if not h["_pending"]:
+                    h["meta"]["nginx_online"] = not self.create_nginx_fail
+            return httpx.Response(200, json={k: v for k, v in h.items() if k != "_pending"})
+        if request.method == "DELETE":
+            if self.host_delete_fail:
+                return httpx.Response(self.host_delete_fail, json={"error": {"message": SECRET_IN_BODY}})
+            self.hosts.remove(h)
+            self.host_deletes.append(hid)
+            return httpx.Response(200, json=True)
         if request.method != "PUT":
             return httpx.Response(404, json={"error": {"message": "not found"}})
         body = json.loads(request.content)
