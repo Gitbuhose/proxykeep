@@ -108,8 +108,7 @@ class AdGuard:
 
     def update(self, old: Rewrite, new: Rewrite) -> None:
         request_done(self._http, SYSTEM, "PUT", "/control/rewrite/update",
-                     json={"target": self._target(old),
-                           "update": {"domain": new.domain, "answer": new.answer, "enabled": new.enabled}})
+                     json={"target": self._target(old), "update": {**self._target(new), "enabled": new.enabled}})
 
 
 def check(base_url: str, user: str, password: str, rewrite_target: str | None, *, verify: bool | ssl.SSLContext = True,

@@ -191,6 +191,66 @@ def test_dns_error_is_logged(site):
     assert "HTTP 500" in c.get(r.headers["location"]).text
 
 
+def test_no_wildcard_rewrite_from_a_button(site):
+    """A proxy host named *.wild.example.org has no rewrite: no button, and a hand-made
+    request is refused – ProxyKeep never writes a wildcard entry."""
+    c, npm, ag = site
+    npm.host(40, ["*.wild.example.org"])
+    assert "domain=%2A.wild.example.org" not in c.get("/dns").text
+    page = c.get("/dns/rewrite", params={"op": "add", "domain": "*.wild.example.org"})
+    assert page.status_code == 409 and "wildcard" in page.text
+    good = confirm(c, op="add", domain="lost.example.org")
+    r = c.post("/dns/rewrite", data={"csrf_token": token(good.text, "/dns/rewrite"), "op": "add",
+                                     "domain": "*.wild.example.org", "answer": "", "expect": ""})
+    assert r.status_code == 409 and not ag.writes
+
+
+def test_point_never_changes_a_wildcard_entry(site):
+    """A host whose name reaches NPM's address through a wildcard entry: pointing it would
+    change every name below the wildcard."""
+    c, npm, ag = site
+    npm.host(41, ["x.lab2.example.org"])
+    ag.rewrites.append({"domain": "*.lab2.example.org", "answer": "192.0.2.10", "enabled": True})
+    html = c.get("/dns").text
+    assert "op=point&amp;domain=x.lab2.example.org" not in html
+    assert c.get("/dns/rewrite", params={"op": "point", "domain": "x.lab2.example.org"}).status_code == 409
+
+
+def test_point_replaces_the_npm_address_of_several(site):
+    c, npm, ag = site
+    ag.rewrites.insert(0, {"domain": "direct.example.org", "answer": "192.0.2.77", "enabled": True})
+    page = confirm(c, op="point", domain="direct.example.org")
+    assert "direct.example.org → 192.0.2.10" in page.text
+    assert submit(c, page).status_code == 303
+    assert ("direct.example.org", "192.0.2.77", True) in rewrites(ag)
+    assert ("direct.example.org", "192.0.2.10", True) not in rewrites(ag)
+
+
+def test_enable_keeps_the_spelling(site):
+    c, npm, ag = site
+    for rw in ag.rewrites:
+        if rw["domain"] == "off.example.org":
+            rw["answer"] = "NPM.Example.org"
+    page = confirm(c, op="enable", domain="off.example.org", answer="npm.example.org")
+    assert submit(c, page).status_code == 303
+    assert {"domain": "off.example.org", "answer": "NPM.Example.org", "enabled": True} in ag.rewrites
+    (row,) = log(c)
+    undo(c, row.id)
+    assert {"domain": "off.example.org", "answer": "NPM.Example.org", "enabled": False} in ag.rewrites
+
+
+def test_delete_counts_equal_entries_like_adguard(site):
+    """Entries that differ in the answer's case are not equal for AdGuard: one goes, the
+    count says 1 and the read-back confirms it."""
+    c, npm, ag = site
+    ag.rewrites.append({"domain": "gone.example.org", "answer": "NPM.example.org", "enabled": True})
+    page = confirm(c, op="delete", domain="gone.example.org", answer="npm.example.org")
+    assert 'id="confirm-equal"' not in page.text
+    assert submit(c, page).status_code == 303
+    assert log(c)[0].status == "ok"
+    assert [r["answer"] for r in ag.rewrites if r["domain"] == "gone.example.org"] == ["NPM.example.org"]
+
+
 # --- undo --------------------------------------------------------------------------------
 
 def undo(c, change_id):
@@ -226,6 +286,27 @@ def test_undo_puts_a_deleted_entry_back_in_its_spelling(site):
     assert {"domain": "shout.example.org", "answer": "NPM.example.org", "enabled": True} in ag.rewrites
 
 
+def test_undo_needs_the_fingerprint(site):
+    c, npm, ag = site
+    submit(c, confirm(c, op="add", domain="lost.example.org"))
+    (row,) = log(c)
+    page = c.get(f"/changes/{row.id}/undo")
+    r = c.post(f"/changes/{row.id}/undo", data={"csrf_token": token(page.text, f"/changes/{row.id}/undo")})
+    assert r.status_code == 409 and ("lost.example.org", "npm.example.org", True) in rewrites(ag)
+
+
+def test_undo_refused_when_the_list_changed_since_the_page(site):
+    """An equal entry appeared after the page: the delete would take both – refused."""
+    c, npm, ag = site
+    submit(c, confirm(c, op="add", domain="lost.example.org"))
+    (row,) = log(c)
+    page = c.get(f"/changes/{row.id}/undo")
+    ag.rewrites.append({"domain": "lost.example.org", "answer": "npm.example.org", "enabled": True})
+    r = submit(c, page, f"/changes/{row.id}/undo")
+    assert r.status_code == 409 and "changed meanwhile" in r.text
+    assert [r["domain"] for r in ag.rewrites].count("lost.example.org") == 2
+
+
 def test_undo_refused_when_the_entry_changed(site):
     c, npm, ag = site
     submit(c, confirm(c, op="add", domain="lost.example.org"))
@@ -255,6 +336,29 @@ def test_undo_host_create_with_its_rewrites(site):
     kinds = [x.kind for x in log(c)]
     assert kinds.count("host_delete") == 1 and kinds.count("rewrite_delete") == 2
     assert "Proxy host fresh.example.org (#50) deleted." in c.get(r.headers["location"]).text
+
+
+def test_undo_host_reports_a_rewrite_left_in_place(site):
+    c, npm, ag = site
+    create_host(c)
+    host_row = log(c)[0]
+    page = c.get(f"/changes/{host_row.id}/undo")
+    ag.rewrites.append({"domain": "fresh.example.org", "answer": "npm.example.org", "enabled": True})
+    r = submit(c, page, f"/changes/{host_row.id}/undo")
+    assert r.status_code == 303 and npm.host_deletes == [50]
+    result = c.get(r.headers["location"]).text
+    assert "Rewrites deleted: fresh2.example.org" in result
+    assert "Rewrites left in place" in result and "fresh.example.org –" in result
+
+
+def test_undo_host_with_a_lost_delete_answer(site):
+    c, npm, ag = site
+    create_host(c)
+    host_row = log(c)[0]
+    npm.host_delete_lost = True
+    r = submit(c, c.get(f"/changes/{host_row.id}/undo"), f"/changes/{host_row.id}/undo")
+    assert r.status_code == 303 and npm.find(50) is None
+    assert [x.status for x in log(c) if x.kind == "host_delete"] == ["ok"]
 
 
 def test_undo_host_keeps_unticked_rewrites(site):

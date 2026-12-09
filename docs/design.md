@@ -571,7 +571,7 @@ rewrite target's **host name**, never an IP, and only for exact names.
 | Finding | Button | Change |
 |---|---|---|
 | `missing`, `no_rewrite` | create rewrite | add `name → REWRITE_TARGET` |
-| `public` | create internal rewrite (secondary; the page shows the public answer it replaces inside) | add `name → REWRITE_TARGET` |
+| `public` | create internal rewrite (secondary; the page explains what changes inside: no detour through the router, NPM sees the device's own address) | add `name → REWRITE_TARGET` |
 | `ip_direct` | point at the rewrite target | update the answer to `REWRITE_TARGET` |
 | `disabled` | switch on | update `enabled` to true |
 | `orphan` (rewrite without host, chain ends at NPM) | delete rewrite; link "create proxy host" | delete the entry |
@@ -582,7 +582,14 @@ confirmation page; the POST plans again from scratch (`dnsedit.plan`) on the liv
 and the comparison's findings, so a hand-made form cannot change anything else. A
 disabled second entry next to a working one gets no "switch on" (the finding is `ok`).
 A rewrite to an IP is pointed at the target only when it is an exact entry, never a
-wildcard (that would change other names too).
+wildcard (that would change other names too); of several address entries for one name,
+the one naming NPM's address is replaced. A domain with `*` gets no button and is refused
+(ProxyKeep never writes or changes a wildcard entry; found by the review: an NPM host named
+`*.x` showed "create rewrite"). Equal entries are counted as AdGuard compares them – same
+domain, answer in the same spelling – so the warning "N entries go together" and the
+read-back agree with what AdGuard does; "switch on" and an undo keep the answer's spelling.
+The finding on the confirmation page uses the resolver's cache (never waits), so `public`
+shows where the DNS page has resolved the name.
 
 **AdGuard's rewrite API** (source, v1.0.2; to be measured):
 - `POST /control/rewrite/add` `{domain, answer, enabled}` appends **without checking for
@@ -610,8 +617,11 @@ row (decided 2026-12-08) only while it still carries exactly the names, forward 
 certificate ProxyKeep gave it, with a confirmation page (NPM soft-deletes the row and
 removes its nginx config, source; measured in CI: the host is gone from the list and a GET
 answers 404, which is how the delete is confirmed). Its rewrites are offered for deletion
-on the same page (each checked like an undo of its own). A host found after a lost answer
-is never deleted from here.
+on the same page (each checked like an undo of its own, with its own fingerprint); the
+result names the rewrites deleted and those left in place. If NPM's answer to the delete
+is lost, the GET decides. A host found after a lost answer is never deleted from here.
+Every undo form carries the fingerprint of what its page showed; a form without it is
+refused.
 
 **Live tests** (`npm-live`, NPM 2.17.1 and AdGuard Home v1.0.2 as service containers;
 AdGuard's set-up wizard is finished through its API by `tests_live/setup_adguard.py`):

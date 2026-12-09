@@ -417,9 +417,11 @@ def run_host_undo(engine: Engine, open_npm: Callable[[], NpmClient], change: cha
         try:
             npm.delete_proxy_host(host.id)
         except ProviderError as exc:
-            changes.finish(engine, cid, changes.ERROR, message=f"err.{exc.kind}",
-                           params={"system": "npm", "status": exc.status or ""})
-            return dnsedit.Done(False, cid)
+            if not _maybe_sent(exc):          # refused: nothing happened
+                changes.finish(engine, cid, changes.ERROR, message=f"err.{exc.kind}",
+                               params={"system": "npm", "status": exc.status or ""})
+                return dnsedit.Done(False, cid)
+            # no usable answer: the read below tells whether the host went
         try:
             npm.proxy_host(host.id)
             gone = False

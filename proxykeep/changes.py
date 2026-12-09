@@ -16,7 +16,7 @@ import json
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
-from sqlalchemy import Connection, Engine, and_, insert, or_, select, update
+from sqlalchemy import Connection, Engine, and_, insert, select, update
 
 from proxykeep.db.tables import change_action
 from proxykeep.runs import _dump, _params, db_now
@@ -132,15 +132,4 @@ def unfinished(conn: Connection, now: datetime | None = None) -> list[Change]:
     rows = conn.execute(select(change_action).where(and_(change_action.c.status == RUNNING,
                                                          change_action.c.started_at < limit))
                         .order_by(change_action.c.id.desc())).all()
-    return [_change(r) for r in rows]
-
-
-def later_of(conn: Connection, change: Change) -> list[Change]:
-    """Changes after this one that touch the same host or rewrite (for undo: a later change
-    makes the log row stale)."""
-    cond = change_action.c.subject == change.subject
-    if change.npm_host_id is not None:
-        cond = or_(cond, change_action.c.npm_host_id == change.npm_host_id)
-    rows = conn.execute(select(change_action).where(and_(change_action.c.id > change.id, cond))
-                        .order_by(change_action.c.id)).all()
     return [_change(r) for r in rows]

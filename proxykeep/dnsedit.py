@@ -127,22 +127,32 @@ def _state(rw: Rewrite | None) -> dict | None:
             "enabled": rw.enabled}
 
 
+def _raw(rw: Rewrite) -> str:
+    return rw.raw_answer if rw.raw_answer is not None else rw.answer
+
+
 def _equal(rewrites: list[Rewrite], rw: Rewrite) -> list[Rewrite]:
-    return [r for r in rewrites if r.domain == rw.domain and r.answer == rw.answer]
+    """The entries AdGuard treats as equal to `rw` when it deletes or updates: same domain
+    and the answer in the same spelling (measured)."""
+    return [r for r in rewrites if r.domain == rw.domain and _raw(r) == _raw(rw)]
 
 
 def _apply_local(rewrites: list[Rewrite], plan: Plan) -> list[Rewrite]:
     """The list as it will be after the change, for the preview's finding."""
     out = list(rewrites)
     if plan.before is not None:
-        out = [r for r in out if not (r.domain == plan.before.domain and r.answer == plan.before.answer)]
+        drop = _equal(out, plan.before)
+        if plan.op != DELETE:
+            drop = drop[:1]                     # an update replaces the first equal entry only
+        out = [r for r in out if not any(r is d for d in drop)]
     if plan.after is not None:
         out.append(plan.after)
     return out
 
 
-def _category(domain: str, hosts: list[ProxyHost], rewrites: list[Rewrite], target: str) -> str | None:
-    cmp = dnscheck.compare(hosts, rewrites, target)
+def _category(domain: str, hosts: list[ProxyHost], rewrites: list[Rewrite], target: str,
+              resolve=None) -> str | None:
+    cmp = dnscheck.compare(hosts, rewrites, target, resolve=resolve)
     row = cmp.by_domain().get(domain)
     if row is not None:
         return row.category
@@ -150,26 +160,35 @@ def _category(domain: str, hosts: list[ProxyHost], rewrites: list[Rewrite], targ
 
 
 def plan(op: str, domain: str, answer: str, rewrites: list[Rewrite], hosts: list[ProxyHost],
-         target: str | None) -> Plan | str:
+         target: str | None, resolve=None) -> Plan | str:
     """What a button would do with the list as it is now, or the translation key of why it
     is not offered (any more). Decided by the comparison's findings, so only the repairs of
-    the table in docs/design.md go through, whatever a form sends."""
+    the table in docs/design.md go through, whatever a form sends. `resolve` (the resolver's
+    cache, never waiting) only sharpens the finding shown, e.g. `public`."""
     if not target:
         return "dnsedit.err.no_target"
     domain = domain.strip().lower().rstrip(".")
     answer = answer.strip().lower()
     if op not in OPS or not domain or len(domain) > 253:
         return "dnsedit.err.unknown"
-    cmp = dnscheck.compare(hosts, rewrites, target)
+    if domain.startswith("*.") or "*" in domain:
+        return "dnsedit.err.wildcard"              # ProxyKeep never writes or changes a wildcard entry
+    cmp = dnscheck.compare(hosts, rewrites, target, resolve=resolve)
     host_row = cmp.by_domain().get(domain)
     if op == ADD:
         if host_row is None or host_row.category not in ADD_FOR:
             return "dnsedit.err.changed"
         p = Plan(op, domain, None, Rewrite(domain, target, True), 0, host_row.category)
     elif op == POINT:
-        rw = host_row.rewrite if host_row is not None else None
-        if host_row is None or host_row.category != "ip_direct" or rw is None or rw.domain != domain:
-            return "dnsedit.err.changed"           # a wildcard entry is never changed from one name
+        if host_row is None or host_row.category != "ip_direct":
+            return "dnsedit.err.changed"
+        # the exact entry that names one of NPM's addresses (a wildcard entry is never changed
+        # from one name; of several address entries, NPM's is the one replaced)
+        npm = set(cmp.npm_ips)
+        rw = next((r for r in rewrites if r.domain == domain and r.enabled and dnscheck.is_ip(r.answer)
+                   and dnscheck.norm_ip(r.answer) in npm), None)
+        if rw is None:
+            return "dnsedit.err.changed"
         p = Plan(op, domain, rw, Rewrite(domain, target, rw.enabled), len(_equal(rewrites, rw)), host_row.category)
     elif op == ENABLE:
         if host_row is None or host_row.category != "disabled":
@@ -186,7 +205,7 @@ def plan(op: str, domain: str, answer: str, rewrites: list[Rewrite], hosts: list
             return "dnsedit.err.changed"
         rw = next(r for r in rewrites if r.domain == domain and r.answer == answer and r.enabled)
         p = Plan(op, domain, rw, None, len(_equal(rewrites, rw)), row.category)
-    after = _category(domain, hosts, _apply_local(rewrites, p), target)
+    after = _category(domain, hosts, _apply_local(rewrites, p), target, resolve)
     return Plan(p.op, p.domain, p.before, p.after, p.equal, p.category, after)
 
 
@@ -198,7 +217,7 @@ class Done:
 
 
 def _exact(rewrites: list[Rewrite], rw: Rewrite) -> int:
-    return sum(1 for r in rewrites if r.domain == rw.domain and r.answer == rw.answer and r.enabled == rw.enabled)
+    return sum(1 for r in rewrites if r.domain == rw.domain and _raw(r) == _raw(rw) and r.enabled == rw.enabled)
 
 
 def _confirmed(before_list: list[Rewrite], after_list: list[Rewrite], p: Plan) -> bool:
@@ -249,7 +268,8 @@ def fingerprint(p: Plan) -> str:
 
 
 def run_plan(engine: Engine, open_dns: Callable[[], AdGuard], op: str, domain: str, answer: str,
-             hosts: list[ProxyHost], target: str | None, actor: str, *, expect: str | None = None) -> Done:
+             hosts: list[ProxyHost], target: str | None, actor: str, *, expect: str | None,
+             resolve=None) -> Done:
     """Read the list, plan again (the page may be old), write once, read again, log.
     `expect`: the plan the confirmation page showed – refused if the live one differs."""
     with LOCK, open_dns() as dns:
@@ -257,7 +277,7 @@ def run_plan(engine: Engine, open_dns: Callable[[], AdGuard], op: str, domain: s
             before = dns.list()
         except ProviderError as exc:
             return Done(False, error=f"err.{exc.kind}")
-        p = plan(op, domain, answer, before, hosts, target)
+        p = plan(op, domain, answer, before, hosts, target, resolve)
         if isinstance(p, str):
             return Done(False, error=p)
         if expect is not None and fingerprint(p) != expect:
@@ -305,7 +325,7 @@ def undo_plan(change: changes.Change, rewrites: list[Rewrite]) -> Plan | str:
 
 
 def run_undo(engine: Engine, open_dns: Callable[[], AdGuard], change: changes.Change, actor: str, *,
-             expect: str | None = None) -> Done:
+             expect: str | None) -> Done:
     with LOCK, open_dns() as dns:
         try:
             before = dns.list()

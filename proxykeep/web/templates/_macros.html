@@ -101,6 +101,8 @@
   {% if c.status == 'ok' %}{{ t('change.done.' ~ c.kind, name=c.subject, host=c.npm_host_id or '',
       answer=(c.after.answer if c.after else (c.before.answer if c.before else ''))) }}
   {%- if c.params.equal and c.params.equal > 1 and c.kind == 'rewrite_delete' %} {{ t('dnsedit.equal_done', count=c.params.equal) }}{% endif %}
+  {%- if c.kind == 'host_delete' and c.params.rewrites %}{% for key in ['deleted', 'failed'] %}{% if c.params.rewrites[key] %}
+  <div class="small">{{ t('revert.rw.' ~ key, names=c.params.rewrites[key] | join(', ')) }}</div>{% endif %}{% endfor %}{% endif %}
   {% else %}{{ t('change.kind.' ~ c.kind) }}: {{ change_msg(c) }}{% endif %}
 </div>
 {%- endmacro %}

@@ -631,7 +631,8 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
         if not (inv.npm_ok and inv.dns_ok):
             return confirm_view(request, sess, title="dnsedit.title", action="", hidden={},
                                 error="dnsedit.err.sources", status=502)
-        p = dnsedit.plan(op, domain, answer, inv.rewrites, inv.proxy_hosts, settings.rewrite_target)
+        p = dnsedit.plan(op, domain, answer, inv.rewrites, inv.proxy_hosts, settings.rewrite_target,
+                         resolve=state.resolver.peek)
         if isinstance(p, str):
             return confirm_view(request, sess, title="dnsedit.title", action="", hidden={}, error=p, status=409)
         return confirm_view(request, sess, title=f"dnsedit.op.{p.op}", action="/dns/rewrite", plan=p,
@@ -653,7 +654,8 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
             return confirm_view(request, sess, title="dnsedit.title", action="", hidden={},
                                 error="dnsedit.err.sources", status=502)
         done = dnsedit.run_plan(engine, open_dns, op[:10], domain[:253], answer[:253], inv.proxy_hosts,
-                                settings.rewrite_target, sess[1].name, expect=expect[:64])
+                                settings.rewrite_target, sess[1].name, expect=expect[:64],
+                                resolve=state.resolver.peek)
         if done.change_id is None:
             return confirm_view(request, sess, title="dnsedit.title", action="", hidden={},
                                 error=done.error or "dnsedit.err.changed", status=409)
@@ -722,10 +724,13 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
 
     @app.post("/changes/{change_id}/undo", response_class=HTMLResponse)
     async def undo_post(request: Request, change_id: int):
+        form = await request.form()          # the body only; everything else in the thread pool
+        return await run_in_threadpool(undo_work, request, change_id, form)
+
+    def undo_work(request: Request, change_id: int, form) -> Response:
         sess = current(request)
         if sess is None:
             return redirect("/login")
-        form = await request.form()
         if not same_origin(request) or not state.csrf.check(auth.session_binding(sess[0]),
                                                             f"/changes/{change_id}/undo",
                                                             str(form.get("csrf_token", ""))):
@@ -733,26 +738,26 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
         change = find_change(change_id)
         if change is None:
             return PlainTextResponse(state.translator.t(lang_of(request), "error.not_found"), status_code=404)
+        expect = str(form.get("expect", ""))[:64]
         wanted = {as_id(v) for v in form.getlist("rewrite")[:200]} - {None}
         expects = {k[7:]: str(v)[:64] for k, v in form.multi_items() if k.startswith("expect_")}
-        return await run_in_threadpool(undo_work, request, sess, change, str(form.get("expect", ""))[:64],
-                                       wanted, expects)
-
-    def undo_work(request: Request, sess, change: changes.Change, expect: str, wanted: set[int],
-                  expects: dict[str, str]) -> Response:
         if change.kind == changes.HOST_CREATE:
             done = hostcreate.run_host_undo(engine, open_npm, change, sess[1].name)
             if done.change_id is None:
                 return undo_view(request, sess, change, error=done.error, status=409)
-            if done.ok and dns_ready():
+            if done.ok and wanted and dns_ready():
                 with engine.connect() as conn:
                     kids = [k for k in changes.children(conn, change.id) if k.id in wanted]
+                outcome: dict[str, list[str]] = {}
                 for k in kids:
-                    dnsedit.run_undo(engine, open_dns, k, sess[1].name, expect=expects.get(str(k.id)) or None)
+                    # the fingerprint of what the page showed is required: without it, refused
+                    res = dnsedit.run_undo(engine, open_dns, k, sess[1].name, expect=expects.get(str(k.id), ""))
+                    outcome.setdefault("deleted" if res.ok else "failed", []).append(k.subject)
+                changes.merge_params(engine, done.change_id, {"rewrites": outcome})
             return redirect(f"/runs?change={done.change_id}#changes")
         if not dns_ready():
             return undo_view(request, sess, change, error="host.rewrites_off", status=400)
-        done = dnsedit.run_undo(engine, open_dns, change, sess[1].name, expect=expect or None)
+        done = dnsedit.run_undo(engine, open_dns, change, sess[1].name, expect=expect)
         if done.change_id is None:
             return undo_view(request, sess, change, error=done.error, status=409)
         return redirect(f"/runs?change={done.change_id}#changes")

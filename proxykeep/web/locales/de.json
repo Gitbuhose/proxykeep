@@ -601,5 +601,8 @@
   "change.done.rewrite_update": "Rewrite geändert: {name} → {answer}",
   "change.done.rewrite_delete": "Rewrite gelöscht: {name} → {answer}",
   "change.done.host_delete": "Proxy Host {name} (#{host}) gelöscht.",
-  "change.done.host_create": "Proxy Host {name} (#{host}) angelegt."
+  "change.done.host_create": "Proxy Host {name} (#{host}) angelegt.",
+  "dnsedit.err.wildcard": "ProxyKeep schreibt und ändert keine Wildcard-Rewrites.",
+  "revert.rw.deleted": "Rewrites gelöscht: {names}",
+  "revert.rw.failed": "Rewrites stehen geblieben (seit der Seite geändert oder DNS-Server-Fehler): {names} – siehe DNS-Abgleich."
 }

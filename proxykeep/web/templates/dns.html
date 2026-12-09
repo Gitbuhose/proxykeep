@@ -48,7 +48,8 @@
           {% if r.differs %} <span class="badge pk-lvl-warn" title="{{ t('dns.differs_help') }}">{{ t('dns.differs') }}</span>{% endif %}
         </td>
         {% if edit %}<td class="text-nowrap">
-          {% if r.category in ['missing', 'no_rewrite'] %}<a class="btn btn-sm btn-outline-primary py-0" href="/dns/rewrite?{{ {'op': 'add', 'domain': r.domain} | urlencode }}">{{ t('dnsedit.btn.add') }}</a>
+          {% if r.domain.startswith('*.') %}
+          {% elif r.category in ['missing', 'no_rewrite'] %}<a class="btn btn-sm btn-outline-primary py-0" href="/dns/rewrite?{{ {'op': 'add', 'domain': r.domain} | urlencode }}">{{ t('dnsedit.btn.add') }}</a>
           {% elif r.category == 'public' %}<a class="btn btn-sm btn-outline-secondary py-0" href="/dns/rewrite?{{ {'op': 'add', 'domain': r.domain} | urlencode }}">{{ t('dnsedit.btn.add_internal') }}</a>
           {% elif r.category == 'ip_direct' and r.rewrite and not r.wildcard %}<a class="btn btn-sm btn-outline-primary py-0" href="/dns/rewrite?{{ {'op': 'point', 'domain': r.domain} | urlencode }}">{{ t('dnsedit.btn.point') }}</a>
           {% elif r.category == 'disabled' %}{% for rw in inv.rewrites if rw.domain == r.domain and not rw.enabled %}<a class="btn btn-sm btn-outline-primary py-0" href="/dns/rewrite?{{ {'op': 'enable', 'domain': r.domain, 'answer': rw.answer} | urlencode }}">{{ t('dnsedit.btn.enable') }}</a>{% endfor %}
