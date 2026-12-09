@@ -1,6 +1,7 @@
 # ProxyKeep – design
 
-_Status: v0.1.0, stage 2 (switch, upload, clean-up) · started 2026-12-03 · Python · SQLite/MySQL · GPL-3.0-or-later.
+_Status: v0.1.0 released (stage 2: switch, upload, clean-up); stage 3 (host with DNS
+rewrite, buttons in the comparison, undo) built for v0.2 · started 2026-12-03 · Python · SQLite/MySQL · GPL-3.0-or-later.
 Origin: the "proxy & certificates" module of the maintainer's HomeKeep dashboard (PHP),
 whose measurements and logic are taken over; no code is copied._
 
