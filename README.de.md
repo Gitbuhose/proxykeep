@@ -8,7 +8,7 @@
 # ProxyKeep (Kurzfassung)
 
 > [!WARNING]
-> **Frühe Version (v0.1).** ProxyKeep ist gegen die automatischen Tests und eine
+> **Frühe Version (v0.2).** ProxyKeep ist gegen die automatischen Tests und eine
 > Testinstanz von NPM 2.17.1 geprüft, hatte zwei Sicherheitsprüfungen und läuft in einer
 > echten Umgebung (Wechsel mit Rückgängig, ein Upload, ein Aufräumen); breiterer Einsatz
 > fehlt noch. Es ändert Zertifikate an laufenden Proxy Hosts: einen Wechsel zuerst an
@@ -24,13 +24,12 @@ Ein kleiner Container neben **Nginx Proxy Manager** und **AdGuard Home**:
 3. **Später: Zertifikate per ACME mit EAB** (gekaufte Zertifikate kommerzieller Anbieter) holen
    und automatisch verteilen.
 
-> **Stand:** v0.1, eine frühe Version; Stufe 3 ist gebaut und kommt mit v0.2 (Release
-> Candidate `v0.2.0-rc.1`). ProxyKeep zeigt Übersicht, Proxy Hosts, Zertifikate und
-> DNS-Abgleich, lädt ein eigenes Zertifikat mit Schlüsselprüfung hoch, stellt Proxy Hosts
-> darauf um (Prüfung, Protokoll je Host, TLS-Probe, Rückgängig) und räumt abgelaufene
-> Zertifikate auf; neu in v0.2: Proxy Host mit DNS-Rewrites anlegen, Rewrites aus dem
-> Abgleich reparieren, Änderungen an Hosts und Rewrites rückgängig machen. Es läuft in einer
-> echten Umgebung; breiterer Einsatz fehlt noch.
+> **Stand:** v0.2, eine frühe Version (Stufe 3 gebaut). ProxyKeep zeigt Übersicht, Proxy
+> Hosts, Zertifikate und DNS-Abgleich, lädt ein eigenes Zertifikat mit Schlüsselprüfung
+> hoch, stellt Proxy Hosts darauf um (Prüfung, Protokoll je Host, TLS-Probe, Rückgängig)
+> und räumt abgelaufene Zertifikate auf; neu in v0.2: Proxy Host mit DNS-Rewrites anlegen,
+> Rewrites aus dem Abgleich reparieren, Änderungen an Hosts und Rewrites rückgängig
+> machen. Es läuft in einer echten Umgebung; breiterer Einsatz fehlt noch.
 
 Die ausführliche Anleitung steht in der [englischen README](README.md). Das Wichtigste:
 

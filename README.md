@@ -8,7 +8,7 @@
 # ProxyKeep
 
 > [!WARNING]
-> **Early version (v0.1).** ProxyKeep is tested against the automated tests and a test
+> **Early version (v0.2).** ProxyKeep is tested against the automated tests and a test
 > instance of NPM 2.17.1, has had two security reviews and runs in a real setup (switches
 > with undo, an upload, a clean-up); wider use is still missing. It changes certificates
 > on live proxy hosts: try a switch on hosts you can afford to lose for a moment first,
@@ -28,12 +28,12 @@ does what neither interface can:
 
 [Deutsche Kurzfassung](README.de.md)
 
-> **Status:** v0.1, an early version; stage 3 of the [design](docs/design.md) is built and
-> comes with v0.2 (release candidate `v0.2.0-rc.1`). ProxyKeep shows the overview, proxy
-> hosts, certificates and the DNS comparison, uploads an own certificate with key check,
-> switches proxy hosts to it and cleans up expired certificates; new in v0.2: it creates a
-> proxy host together with its DNS rewrites, repairs rewrites from the comparison and
-> undoes host and rewrite changes. It runs in a real setup; wider use is still missing.
+> **Status:** v0.2, an early version (stage 3 of the [design](docs/design.md) built).
+> ProxyKeep shows the overview, proxy hosts, certificates and the DNS comparison, uploads
+> an own certificate with key check, switches proxy hosts to it and cleans up expired
+> certificates; new in v0.2: it creates a proxy host together with its DNS rewrites,
+> repairs rewrites from the comparison and undoes host and rewrite changes. It runs in a
+> real setup; wider use is still missing.
 
 ## What it shows
 
@@ -123,8 +123,8 @@ server and their own domain.
 
 ```sh
 mkdir proxykeep && cd proxykeep
-curl -fsSLO https://raw.githubusercontent.com/gitbuhose/proxykeep/v0.1.0/compose.yaml
-curl -fsSL https://raw.githubusercontent.com/gitbuhose/proxykeep/v0.1.0/.env.example -o .env
+curl -fsSLO https://raw.githubusercontent.com/gitbuhose/proxykeep/v0.2.0/compose.yaml
+curl -fsSL https://raw.githubusercontent.com/gitbuhose/proxykeep/v0.2.0/.env.example -o .env
 mkdir -m 700 secrets
 printf '%s' 'the NPM password'     > secrets/npm_password
 printf '%s' 'the AdGuard password' > secrets/adguard_password
@@ -160,7 +160,7 @@ Find the network and fetch `compose.npm.yaml`:
 
 ```sh
 docker inspect <npm container> --format '{{range $name, $_ := .NetworkSettings.Networks}}{{$name}} {{end}}'
-curl -fsSLO https://raw.githubusercontent.com/gitbuhose/proxykeep/v0.1.0/compose.npm.yaml
+curl -fsSLO https://raw.githubusercontent.com/gitbuhose/proxykeep/v0.2.0/compose.npm.yaml
 ```
 
 Set `NPM_NETWORK=<that network>` and `NPM_URL=http://<npm container name>:81` in `.env`
