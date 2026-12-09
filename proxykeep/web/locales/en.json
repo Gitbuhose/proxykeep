@@ -527,7 +527,7 @@
   "host.err.cert_cover": "The certificate {cert} does not cover {name}.",
   "host.err.acl": "The access list is not available.",
   "host.hint.outside": "{name} is not under the configured domains.",
-  "host.msg.lost": "NPM's answer was lost and no new host with these names was found – look in NPM whether it was created.",
+  "host.msg.lost": "NPM gave no usable answer and no new host with these names was found – look in NPM whether it was created.",
   "host.msg.refused": "NPM refused the host (HTTP {status}) – maybe a name is used by a host this user cannot see (redirection or 404 host).",
   "host.msg.unreadable": "The new host #{host} could not be read back.",
   "host.msg.nginx": "NPM's nginx test failed for the new host #{host}.",
@@ -551,5 +551,9 @@
   "change.kind.rewrite_update": "Change rewrite",
   "change.kind.rewrite_delete": "Delete rewrite",
   "change.unfinished": "Not finished: look at host #{id} in NPM.",
-  "finding.change_unfinished": "A change was not finished ({name}): look at host #{id} in NPM."
+  "finding.change_unfinished": "A change was not finished ({name}): look at host #{id} in NPM.",
+  "host.msg.taken": "{name} is already used by proxy host #{host} (created meanwhile) – nothing was sent to NPM.",
+  "host.msg.adopted_bad": "NPM gave no usable answer; host #{host} with these names appeared afterwards, but it is not as sent or not running in nginx. ProxyKeep left it alone – check it in NPM.",
+  "host.adopted": "NPM gave no usable answer; ProxyKeep found the new host #{host} afterwards and checked it.",
+  "host.outside_note": "Not under the configured domains: {names}"
 }

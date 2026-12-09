@@ -24,7 +24,8 @@ ENV = {"NPM_URL": "http://npm.example.org:81", "NPM_USER": "proxykeep@example.or
 @pytest.fixture
 def site(settings_factory):
     npm, ag = scenario.npm(), scenario.adguard()
-    c = make_client(settings_factory(**ENV), npm_transport=npm.transport(), dns_transport=ag.transport())
+    c = make_client(settings_factory(**ENV), npm_transport=npm.transport(), dns_transport=ag.transport(),
+                    sleep=lambda s: None)
     setup_account(c)
     return c, npm, ag
 
@@ -116,6 +117,18 @@ def test_unticked_boxes_are_off_and_no_rewrite(site):
     ("fresh.example.org", {"forward_host": "a/b"}, "not a valid host name or IPv4"),
     ("fresh.example.org", {"forward_host": "2001:db8::1"}, "IPv6 addresses are not supported"),
     ("fresh.example.org", {"forward_port": "70000"}, "from 1 to 65535"),
+    ("fresh.example.org", {"forward_port": "8_0"}, "from 1 to 65535"),
+    ("fresh.example.org", {"forward_port": "+80"}, "from 1 to 65535"),
+    ("fresh.example.org", {"forward_port": "\u0668\u0660"}, "from 1 to 65535"),
+    ("fresh.example.org", {"forward_host": "[192.0.2.1]"}, "not a valid host name or IPv4"),
+    ("fresh.example.org", {"forward_host": "[2001:db8::1]"}, "IPv6 addresses are not supported"),
+    ("fresh.example.org", {"forward_host": "192.0.2.1]"}, "not a valid host name or IPv4"),
+    ("fresh.example.org", {"forward_host": "192.0.2.256"}, "not a valid host name or IPv4"),
+    ("fresh.example.org", {"forward_host": "1.2.3"}, "not a valid host name or IPv4"),
+    ("fresh.example.org", {"forward_host": "0"}, "not a valid host name or IPv4"),
+    ("fresh.example.org", {"forward_host": "_"}, "not a valid host name or IPv4"),
+    ("192.0.2.1", {}, "not a valid host name"),
+    ("1.2", {}, "not a valid host name"),
     ("fresh.example.org", {"scheme": "ftp"}, "Choose http or https"),
     ("fresh.example.org", {"certificate_id": "25"}, "has expired"),
     ("fresh.example.org", {"certificate_id": "999"}, "not in NPM"),
@@ -139,6 +152,7 @@ def test_name_outside_domains_is_a_hint(site):
     c, npm, ag = site
     r = c.post("/hosts/new", data=fields(c, names="fresh.example.net", certificate_id="0"))
     assert r.status_code == 303 and npm.host_creates
+    assert "Not under the configured domains: fresh.example.net" in c.get(r.headers["location"]).text
 
 
 def test_form_token_and_origin(site):
@@ -193,13 +207,72 @@ def test_read_back_fails_and_is_rolled_back(site):
     assert r.status_code == 502 and "could not be read back" in r.text and npm.host_deletes == [50]
 
 
-@pytest.mark.parametrize("how", ["timeout", "protocol"])
+@pytest.mark.parametrize("how", ["timeout", "protocol", "drop", "500"])
 def test_lost_answer_finds_the_host_without_a_second_post(site, how):
+    """No usable answer although NPM saved the host: a timeout, not JSON, a dropped
+    connection (counts as unreachable), or a 500 from the nginx test or the audit log after
+    the row was saved (source)."""
     c, npm, ag = site
     npm.host_create_lost = how
     r = c.post("/hosts/new", data=fields(c))
     assert r.status_code == 303 and len(npm.host_creates) == 1
-    assert all_changes(c)[0].npm_host_id == 50
+    row = all_changes(c)[0]
+    assert (row.npm_host_id, row.params["adopted"]) == (50, 1)
+    assert "found the new host #50 afterwards" in c.get(r.headers["location"]).text
+
+
+def test_found_host_that_differs_is_never_deleted(site):
+    """After a lost answer the host found may not be ours: it is reported, not removed."""
+    c, npm, ag = site
+    npm.host_create_lost = "timeout"
+    npm.create_mangle = {"forward_port": 9999}
+    r = c.post("/hosts/new", data=fields(c))
+    assert r.status_code == 502 and "ProxyKeep left it alone" in r.text and "forward_port" in r.text
+    assert npm.host_deletes == [] and npm.find(50) is not None and not ag.writes
+    row = all_changes(c)[0]
+    assert (row.status, row.message, row.npm_host_id) == ("error", "host.msg.adopted_bad", 50)
+
+
+def test_found_host_still_in_its_nginx_test_is_waited_for(site):
+    c, npm, ag = site
+    npm.host_create_lost = "timeout"
+    npm.pending_reads = 3
+    r = c.post("/hosts/new", data=fields(c))
+    assert r.status_code == 303 and npm.host_deletes == []
+
+
+def test_found_host_whose_nginx_test_never_ends_is_left_alone(site):
+    c, npm, ag = site
+    npm.host_create_lost = "timeout"
+    npm.pending_reads = 100
+    r = c.post("/hosts/new", data=fields(c))
+    assert r.status_code == 502 and "ProxyKeep left it alone" in r.text and npm.host_deletes == []
+
+
+def test_refused_and_lost_finds_nothing(site):
+    c, npm, ag = site
+    npm.host_create_lost = "refused_timeout"
+    r = c.post("/hosts/new", data=fields(c))
+    assert r.status_code == 502 and "no new host with these names was found" in r.text
+    assert "No answer in time" in r.text and npm.host_deletes == []
+
+
+def test_name_taken_after_the_form_was_read(site):
+    """A host with one of the names appears after the form was shown: the check on the POST
+    reads NPM again and sends nothing. (The same check runs once more under the create lock
+    right before the POST: test_two_creates_at_once_run_one_after_the_other.)"""
+    c, npm, ag = site
+    data = fields(c)
+    npm.host(40, ["fresh.example.org"])
+    r = c.post("/hosts/new", data=data)
+    assert r.status_code in (400, 502) and "proxy host #40" in r.text and not npm.host_creates
+
+
+def test_read_back_fails_once_then_works(site):
+    c, npm, ag = site
+    npm.get_fail_once.add(50)
+    r = c.post("/hosts/new", data=fields(c))
+    assert r.status_code == 303 and npm.host_deletes == []
 
 
 def test_lost_answer_without_a_host(site):
@@ -247,6 +320,41 @@ def test_rewrite_outcomes_per_name(site):
     assert [p for p, _ in ag.writes] == ["/control/rewrite/add"]
     page = c.get(f"/hosts?change={host_row.id}").text
     assert "Left alone" in page and "already reaches NPM" in page and "already there" in page
+
+
+def test_result_box_only_for_a_host_row(site):
+    c, npm, ag = site
+    assert c.post("/hosts/new", data=fields(c)).status_code == 303
+    host_row, rw_row = all_changes(c)
+    assert 'id="change-result"' not in c.get(f"/hosts?change={rw_row.id}").text
+    assert 'id="change-result"' in c.get(f"/hosts?change={host_row.id}").text
+
+
+def test_two_creates_at_once_run_one_after_the_other(site):
+    """A double click: the second request waits for the first, then finds the name taken –
+    one POST only. The fake holds the first POST until a second one arrives (0.5 s at most)."""
+    import threading
+    c, npm, ag = site
+    data = fields(c)
+    arrived = threading.Event()
+    calls = []
+
+    def hold(body):
+        calls.append(body)
+        if len(calls) == 1:
+            arrived.wait(0.5)
+        else:
+            arrived.set()
+    npm.on_create = hold
+    codes = []
+    threads = [threading.Thread(target=lambda: codes.append(c.post("/hosts/new", data=data).status_code))
+               for _ in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert sorted(codes) == [303, 502] and len(npm.host_creates) == 1
+    assert sorted(r.message or "" for r in all_changes(c) if r.kind == "host_create") == ["", "host.msg.taken"]
 
 
 def test_unfinished_change_shows_on_overview(site):
@@ -303,6 +411,49 @@ def test_add_for_host_confirms_by_reading_back(engine):
     with engine.connect() as conn:
         row = changes.get(conn, out.change_id)
     assert (row.status, row.message, row.params["found"]) == ("error", "change.msg.not_confirmed", 2)
+
+
+def test_two_rewrite_adds_at_once_give_one_entry(engine):
+    """Without the writer lock both would read an empty list and add the entry twice
+    (AdGuard does not refuse duplicates, measured)."""
+    import threading
+
+    from proxykeep.db import migrate
+    from proxykeep.providers.dns.adguard import AdGuard
+    migrate.migrate(engine)
+    ag = FakeAdGuard(rewrites=[])
+    lists = []
+    second = threading.Event()
+
+    def hold():
+        lists.append(1)
+        if len(lists) == 1:
+            second.wait(0.5)
+        else:
+            second.set()
+    ag.on_list = hold
+
+    def open_dns():
+        return AdGuard("http://dns.example.org", ag.user, ag.password, transport=ag.transport())
+    threads = [threading.Thread(target=dnsedit.add_for_host, args=(engine, open_dns, "x.example.org",
+                                                                   "npm.example.org", "admin"),
+                                kwargs={"parent_id": None}) for _ in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert [r["domain"] for r in ag.rewrites] == ["x.example.org"]
+
+
+def test_find_lost_skips_known_hosts():
+    from proxykeep.providers.npm import NpmClient
+
+    import scenario as sc
+    npm = sc.npm()
+    npm.host(60, ["fresh.example.org"])
+    with NpmClient("http://npm.example.org:81", npm.user, npm.password, transport=npm.transport()) as c:
+        assert hostcreate._find_lost(c, ("fresh.example.org",), {60}) is None
+        assert hostcreate._find_lost(c, ("fresh.example.org",), set()) == 60
 
 
 def test_name_and_forward_patterns():

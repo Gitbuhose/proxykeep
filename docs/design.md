@@ -506,13 +506,17 @@ host), `changes.py` (log, migration 0004).
 AdGuard provider gets `add()`, `delete()` and `update()`, which `DnsProvider` already names.
 
 **The form.** One to 100 names (NPM's limit), one per line, stored in lower case: ASCII
-host names, no wildcards in this stage (decided 2026-12-08; a wildcard host would want a wildcard rewrite,
+host names whose last label is not a number (no `192.0.2.1` as a name), no wildcards in
+this stage (decided 2026-12-08; a wildcard host would want a wildcard rewrite,
 which ProxyKeep never writes), no duplicates, none already used by a proxy host ProxyKeep
 can see. NPM checks every host type itself, also those the user cannot see (source:
 `isHostnameTaken`), and refuses with 400 "… is already in use", shown as "name already in
 use, maybe by a host you cannot see". A name outside `DOMAINS` (when set) is a hint, not
-an error. Forward host: a host name or an IP address, no path (NPM would accept one;
-locations are out of scope); port 1–65535; scheme `http` or `https`. Certificate: only
+an error. Forward host: an IPv4 address or a host name (one label is fine – a container name –,
+underscores too; every label holds a letter or digit; nothing that only looks like an
+address, such as `192.0.2.256` or `1.2.3`; no brackets, no IPv6 in this stage), no path
+(NPM would accept one; locations are out of scope); port 1–65535 in ASCII digits; scheme
+`http` or `https`. Certificate: only
 certificates that cover every name and are valid now (Let's Encrypt certificates, whose
 PEM NPM does not hand out, by NPM's domain list and expiry, marked "NPM"); default the
 main certificate if it covers all names, else none with a hint. Options with defaults
@@ -524,17 +528,28 @@ only if the user may read access lists (`GET /api/nginx/access-lists`), default 
 **Never sent:** `advanced_config` and `locations` – NPM refuses a non-empty advanced
 config from non-admins on create (source: `assertAdvancedConfigAllowed`).
 
-**Create** (`hostcreate.run`): log row `running` → `POST /api/nginx/proxy-hosts` with an
-explicit field list → NPM saves the row first and then tests nginx; a failed test leaves
-the host saved with `nginx_online` false (source: `internalNginx.configure`). So the
-answer is read back (`GET …/{id}`): our names, forward, certificate, options; an enabled
-host needs `nginx_online` true. Otherwise the host is deleted again (message names it if
-that fails: "delete #N in NPM by hand"). If the answer to the POST was lost (timeout, not
-JSON), the hosts are listed once and a host with exactly our names that was not there
-when the form was read is taken as ours and checked as above; the POST is never sent a
-second time. Creating a host takes no switch lock: a switch reads its hosts under the
-lock and does not see later ones, which is harmless. Two creates in one process run one
-at a time (double click).
+**Create** (`hostcreate.run`, one at a time per process): log row `running` → list the
+hosts **under the lock, right before the POST** (a name that appeared since the form – a
+second click, NPM's own interface – stops here, nothing is sent; these ids are "known") →
+`POST /api/nginx/proxy-hosts` with an explicit field list → NPM saves the row first and
+then tests nginx; a failed test leaves the host saved with `nginx_online` false (source:
+`internalNginx.configure`). So the host is read back (`GET …/{id}`, one more try after a
+second): our names, forward, certificate, options; an enabled host needs `nginx_online`
+true. Otherwise the host is deleted again (message names it if that fails: "delete #N in
+NPM by hand").
+
+**No usable answer** – a timeout, not JSON, a dropped connection (httpx reports that as
+"unreachable", like a refused connection) or a 5xx (NPM's nginx test or audit log can fail
+with 500 after the row is saved; source): the hosts are listed once and the one host with
+exactly our names that is not "known" is taken as ours. The POST is never sent a second
+time. A host found this way may not be ours (someone may have created it in the very same
+moment) or may still be in NPM's nginx test (`nginx_online` not set yet; it is read again
+for up to 10 s): if it is not as sent or does not run, it is **reported, never deleted**
+(found 2026-12-09 by the review: deleting it could remove somebody else's host, or leave
+NPM writing the config of a host it has marked deleted). Without such a host the message
+says to look in NPM. A 4xx means NPM refused; a 400 says "maybe a name is used by a host
+you cannot see". Creating a host takes no switch lock: a switch reads its hosts under the
+lock and does not see later ones, which is harmless.
 
 **Rewrites after the host.** Only after the host stands, for each name when the box is
 ticked (one box for all names: the names are only known once the form is sent, and the

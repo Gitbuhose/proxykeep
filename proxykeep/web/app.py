@@ -391,6 +391,8 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
         if cid is not None:
             with engine.connect() as conn:
                 change = changes.get(conn, cid)
+                if change is not None and change.kind != changes.HOST_CREATE:
+                    change = None                    # only a host's result has a box here
                 rewrites = changes.children(conn, cid) if change else None
         return render(request, "hosts.html", {"inv": inv, "dns": cmp.by_domain() if cmp else {},
                                               "change": change, "change_rewrites": rewrites or [],
@@ -459,7 +461,7 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
         if not checked.ok:
             return host_new_view(request, sess, form, inv, checked=checked, acls=acls, status=400)
         result = hostcreate.run(engine, open_npm, open_dns if dns_ready() else None, checked, sess[1].name,
-                                known={h.host.id for h in inv.hosts}, rewrite_target=settings.rewrite_target)
+                                rewrite_target=settings.rewrite_target, sleep=state.sleep)
         if not result.ok:
             with engine.connect() as conn:
                 change = changes.get(conn, result.change_id)

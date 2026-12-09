@@ -527,7 +527,7 @@
   "host.err.cert_cover": "Das Zertifikat {cert} deckt {name} nicht ab.",
   "host.err.acl": "Die Access List ist nicht verfügbar.",
   "host.hint.outside": "{name} liegt nicht unter den eingerichteten Domains.",
-  "host.msg.lost": "Die Antwort des NPM ging verloren, und es fand sich kein neuer Host mit diesen Namen – im NPM nachsehen, ob er angelegt wurde.",
+  "host.msg.lost": "Der NPM gab keine brauchbare Antwort, und es fand sich kein neuer Host mit diesen Namen – im NPM nachsehen, ob er angelegt wurde.",
   "host.msg.refused": "Der NPM hat den Host abgelehnt (HTTP {status}) – vielleicht nutzt ein Host, den dieser Benutzer nicht sieht, einen der Namen (Redirection oder 404 Host).",
   "host.msg.unreadable": "Der neue Host #{host} ließ sich nicht zurücklesen.",
   "host.msg.nginx": "Der nginx-Test des NPM ist für den neuen Host #{host} fehlgeschlagen.",
@@ -551,5 +551,9 @@
   "change.kind.rewrite_update": "Rewrite ändern",
   "change.kind.rewrite_delete": "Rewrite löschen",
   "change.unfinished": "Nicht beendet: Host #{id} im NPM prüfen.",
-  "finding.change_unfinished": "Eine Änderung wurde nicht beendet ({name}): Host #{id} im NPM prüfen."
+  "finding.change_unfinished": "Eine Änderung wurde nicht beendet ({name}): Host #{id} im NPM prüfen.",
+  "host.msg.taken": "{name} nutzt inzwischen Proxy Host #{host} – an den NPM wurde nichts geschickt.",
+  "host.msg.adopted_bad": "Der NPM gab keine brauchbare Antwort; danach tauchte Host #{host} mit diesen Namen auf, er ist aber nicht wie geschickt oder läuft nicht in nginx. ProxyKeep hat ihn nicht angefasst – im NPM prüfen.",
+  "host.adopted": "Der NPM gab keine brauchbare Antwort; ProxyKeep hat den neuen Host #{host} danach gefunden und geprüft.",
+  "host.outside_note": "Nicht unter den eingerichteten Domains: {names}"
 }

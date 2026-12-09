@@ -72,6 +72,8 @@
 
 {% macro change_msg(c) -%}
 {% if c.message %}{{ t(c.message, **tr_params(c.params)) }}{% endif %}
+{%- if c.message == 'host.msg.lost' and c.params.error %} ({{ t('err.' ~ c.params.error, status=c.params.status) }}){% endif %}
+{%- if c.message == 'host.msg.adopted_bad' and c.params.reason %} ({{ t(c.params.reason, **tr_params(c.params)) }}){% endif %}
 {%- if c.params.removed == 1 %} {{ t('host.msg.removed', host=c.params.host) }}{% elif c.params.removed == 0 %} {{ t('host.msg.not_removed', host=c.params.host) }}{% endif %}
 {%- endmacro %}
 
@@ -80,6 +82,8 @@
 <div class="alert alert-{{ 'success' if c.status == 'ok' and not rw.failed else ('danger' if c.status == 'error' else 'warning') }} py-2" role="status" id="change-result">
   {% if c.kind == 'host_create' and c.status == 'ok' %}
   <div>{{ t('host.done', name=c.subject, host=c.npm_host_id) }}</div>
+  {% if c.params.adopted %}<div class="small">{{ t('host.adopted', host=c.npm_host_id) }}</div>{% endif %}
+  {% if c.params.outside %}<div class="small">{{ t('host.outside_note', names=c.params.outside | join(', ')) }}</div>{% endif %}
   {% for key in ['added', 'present', 'covered', 'conflict', 'failed'] %}{% if rw[key] %}
   <div class="small">{{ t('host.rw.' ~ key, names=rw[key] | join(', '), target=target or '') }}</div>
   {% endif %}{% endfor %}

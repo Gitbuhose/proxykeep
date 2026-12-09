@@ -65,6 +65,7 @@ class FakeNpm:
         self.nginx_fail: dict[tuple[int, int], str] = {}   # (host, certificate) -> "answer" or "error"
         self.put_fail: dict[int, tuple[int, bool]] = {}    # host -> (HTTP status, id saved anyway)
         self.get_fail: set[int] = set()                    # hosts whose single GET fails with 500
+        self.get_fail_once: set[int] = set()               # ... only the first time
         self.on_put = None                                  # callable(host_id, body) for tests
         self.next_cert_id = 100
         self.hidden_use: set[int] = set()                  # certificates used by hosts we cannot see
@@ -85,7 +86,11 @@ class FakeNpm:
         self.hidden_names: set[str] = set()                # names used by hosts the user cannot see
         self.create_nginx_fail = False
         self.host_create_fail: int | None = None
-        self.host_create_lost: str | None = None           # "timeout" or "protocol": created, answer lost
+        # created, answer lost: "timeout", "protocol", "drop" (connection dropped), "500";
+        # not created, answer lost: "refused_timeout"
+        self.host_create_lost: str | None = None
+        self.pending_reads = 0                             # GETs of a new host before nginx_online is set
+        self.on_create = None                              # callable(body) at the start of a POST
         self.host_delete_fail: int | None = None
         self.host_creates: list[dict] = []                 # every POST body
         self.host_deletes: list[int] = []
@@ -198,6 +203,10 @@ class FakeNpm:
                 "domain_names", "forward_scheme", "forward_host", "forward_port"} <= set(body):
             return httpx.Response(400, json={"error": {"message": "data must NOT have additional properties"}})
         self.host_creates.append(body)
+        if self.on_create:
+            self.on_create(body)
+        if self.host_create_lost == "refused_timeout":
+            raise httpx.ReadTimeout("lost", request=request)
         if self.host_create_fail:
             return httpx.Response(self.host_create_fail, json={"error": {"message": SECRET_IN_BODY}})
         used = {d.lower() for h in self.hosts for d in h["domain_names"]} | self.hidden_names
@@ -217,10 +226,17 @@ class FakeNpm:
         h.update(self.create_mangle)
         if self.create_nginx_fail:
             h["meta"]["nginx_err"] = "nginx: [emerg] test"
+        if self.pending_reads:
+            h["meta"].pop("nginx_online", None)
+            h["_pending"] = self.pending_reads
         if self.host_create_lost == "timeout":
             raise httpx.ReadTimeout("lost", request=request)
         if self.host_create_lost == "protocol":
             return httpx.Response(200, text="<html>")
+        if self.host_create_lost == "drop":
+            raise httpx.RemoteProtocolError("Server disconnected without sending a response.", request=request)
+        if self.host_create_lost == "500":
+            return httpx.Response(500, json={"error": {"message": SECRET_IN_BODY}})
         return httpx.Response(201, json=h)
 
     def find(self, hid: int) -> dict | None:
@@ -233,7 +249,14 @@ class FakeNpm:
         if request.method == "GET":
             if hid in self.get_fail:
                 return httpx.Response(500, json={"error": {"message": SECRET_IN_BODY}})
-            return httpx.Response(200, json=h)
+            if hid in self.get_fail_once:
+                self.get_fail_once.discard(hid)
+                return httpx.Response(500, json={"error": {"message": SECRET_IN_BODY}})
+            if h.get("_pending"):                          # NPM still in its nginx test (source)
+                h["_pending"] -= 1
+                if not h["_pending"]:
+                    h["meta"]["nginx_online"] = not self.create_nginx_fail
+            return httpx.Response(200, json={k: v for k, v in h.items() if k != "_pending"})
         if request.method == "DELETE":
             if self.host_delete_fail:
                 return httpx.Response(self.host_delete_fail, json={"error": {"message": SECRET_IN_BODY}})
