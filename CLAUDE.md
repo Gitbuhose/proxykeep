@@ -16,9 +16,10 @@
   `proxykeep/db/migrations/{sqlite,mysql}/`, same numbers in both; a file with an `ALTER`
   holds nothing else. Every change is tested against both databases. Times are stored as
   UTC.
-- Secrets: private keys never go into the database, a log or onto the disk. NPM answers
-  are never logged or shown raw. Credentials only from environment variables or
-  `*_FILE`.
+- Secrets: private keys never go into the database, a log or onto the disk. The one
+  exception (stage 4, `docs/design.md`): the ACME account key and the key of a running
+  order, encrypted with a secret from outside `/data`. NPM answers are never logged or
+  shown raw. Credentials only from environment variables or `*_FILE`.
 - Measure first, then explain. Every fix gets a counter-check: the test must fail without
   the fix.
 - No site-specific data in the repository: no real domains, IP addresses, host names,

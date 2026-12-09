@@ -159,7 +159,10 @@ and SBOM from the workflow; cosign signatures as an option. The image runs as us
   stay and are named in a warning.
 - **Optional (later):** trust a header from a sign-in proxy in front (Authelia,
   Authentik), only when switched on explicitly and only from a configured proxy address.
-- **Private keys never go into the database, a log or onto the disk.** Upload as a text
+- **Private keys never go into the database, a log or onto the disk** – with one exception
+  for stage 4 (decided 2026-12-09, see there): the ACME account key and the key of an order
+  that is still running are kept on the disk, encrypted with a secret from outside `/data`.
+  Upload as a text
   field ("choose file" fills it in the browser), not as `UploadFile` – Starlette writes
   larger uploads to a temporary file. To NPM the key goes as a multipart part with a file
   name, from memory. Logging never shows request bodies; NPM answers are never shown raw.
@@ -669,6 +672,60 @@ the chain and the key to targets registered for this, over SSH.
 - **Tests:** an asyncssh server in the test suite as receiver (refusal, wrong host key,
   deadline, oversized answer); the key must not appear in any log, row or answer.
 
+## Stage 4: ACME with EAB (draft 2026-12-09)
+
+_Draft, not built. Inputs: the known traps above, measured by hand on the maintainer's
+bought wildcard certificate._
+
+**Goal:** a certificate from a commercial CA's ACME server with external account binding is
+ordered, fetched and rolled out without a person – the same way as an upload today
+(upload, probe host, all hosts on the main certificate, then the SSH targets of stage 3b).
+
+**Order as a background job.** A table `acme_order` (migration with the stage) holds the
+order URL, its state (`pending`, `ready`, `processing`, `valid`, `invalid`, ours:
+`fetched`, `rolled_out`, `not_longer`, `failed`), times, the last error kind, attempts and
+the expiry of the result. The timer in the app process (see Architecture) looks at it:
+authorise via DNS-01 (TXT record through a DNS provider building block, wait for it,
+delete it), finalise only in state `ready`, and in `processing`/`valid` only poll and fetch
+(never finalise twice). Polling backs off from minutes to a quarter of an hour and goes on
+for hours; a restart picks the order up from the table. No order is started while one is
+open. A `serverInternal` on finalise means "another order is still processing": try again
+later, not a failure.
+
+**When.** From `ACME_RENEW_DAYS` (default 20, decided 2026-12-09) before the main
+certificate expires. The result is rolled out only if it expires later than the main
+certificate; otherwise it is kept as a hint ("re-issue with the old expiry") and the order
+is tried again some days later. Never more than one order in flight; at most one roll-out
+per result.
+
+**Keys (decided 2026-12-09).** Two private keys must outlive a request, which the rule
+"keys only in memory" of stages 2 and 3b does not allow:
+- the **ACME account key** – the EAB binding happens once, at registration;
+- the **certificate key of a running order** – created with the CSR before the order
+  (never let a client create it), needed when the certificate arrives hours later, also
+  after a restart.
+Both are stored as files under `/data/acme/` (mode 600, PEM encrypted with a key derived
+from `ACME_KEY_SECRET` / `ACME_KEY_SECRET_FILE`, a Docker secret **outside** `/data`, so a
+copy of `/data` or of its backup holds no usable key; not derived from `APP_SECRET`, which
+without configuration lives in `/data` itself). Never in the database (MySQL may run on
+another host), never in a log or an answer. The certificate key is deleted once the
+certificate is in NPM and pushed to every SSH target (or the order failed or was given
+up); NPM keeps its own copy anyway. Without `ACME_KEY_SECRET` stage 4 stays off.
+
+**Credentials.** EAB key id and HMAC only for the registration, as secrets (`*_FILE`); the
+DNS provider's API key as a secret. A separate EAB credential for ProxyKeep is recommended
+(not shared with another client).
+
+**Other tools.** ProxyKeep's switch lock does not reach other tools that change NPM's
+hosts. An automatic roll-out must not run while somebody switches certificates elsewhere;
+the documentation says so, and the switch reads the live state again before every host
+(as today).
+
+**Open:** the `acme` library's handling of a finalise that is still `processing` (measured
+only with scripts around it); the DNS provider building block for the first provider; what
+the CA does from 2027-03-15 (100 days) – whether the successor still comes 18 days before
+the expiry.
+
 ## Stages (each one is usable on its own)
 
 0. **Skeleton:** repository, licence, Dockerfile, Compose, sign-in, connection test
@@ -688,7 +745,7 @@ the chain and the key to targets registered for this, over SSH.
    (drafted above).
 4. **ACME with EAB:** certificate via DNS-01 (`acme` library, DNS providers as building
    blocks, one commercial CA first), rolled out automatically on a timer. Long completion
-   times (measured at a commercial CA: ~25 min) must work.
+   times (measured at a commercial CA: 25 min to hours) must work; drafted above.
 5. **LXC installation**, official: guide, systemd unit, update path, run once in CI in a
    Debian/Ubuntu container.
 6. *(optional)* more DNS providers, expiry warnings by webhook (Home Assistant, ntfy,
@@ -806,9 +863,31 @@ real setup.
 - A fresh AdGuard Home serves its set-up wizard; `POST /control/install/configure` finishes
   it. The web interface may stay on the wizard's port only when it listens on `0.0.0.0`
   (on `127.0.0.1` the port check refuses: address in use; measured).
-- ACME with EAB at a commercial CA: completion ~25 min, only one order at a time (`400 serverInternal` for
-  the second), certbot gives up after 90 s and loses the key → create key and CSR
-  yourself.
+- ACME with EAB at a commercial CA (bought wildcard certificate, measured by the
+  maintainer on 2026-11-30 and 2026-12-09):
+  - Finalising takes 25 minutes up to hours (once 25 min; once more than 20 min and done
+    within 4.5 h). certbot gives up after a fixed 90 s and keeps its key only on success,
+    so the key is lost while the order goes on → create key and CSR yourself, and fetch
+    a certificate that became `valid` later instead of finalising again.
+  - Only one order at a time: while one is `processing`, finalising another one fails with
+    `400 urn:ietf:params:acme:error:serverInternal`; that one stays `ready` and can be
+    finalised later.
+  - An order in the middle of the paid period is only a re-issue and keeps the current
+    expiry (2026-11-30: one day longer than the old certificate). The successor with a
+    full term (199 days) came about 18 days before the expiry, without anything done in
+    the account (twice, June and December). So the result must be checked for a later
+    expiry before it is rolled out.
+  - The certificate must once be switched to ACME in the CA's customer account (linked to
+    the EAB credential); before that every order fails with "No available certificate found
+    for the requested domain(s)", although account, names and DNS are right.
+  - Authorisations stay valid for 7 days and are reused (no new DNS check).
+  - The chain comes as four certificates: leaf, two intermediates (one cross-signed), root.
+    The upload already builds the path and leaves the self-signed root out (measured with
+    this very file on 2026-12-09).
+  - Old certificates must not be revoked in the account after a re-issue: that would hit
+    the one in use.
+  - From 2027-03-15 public certificates may be valid for at most 100 days; the switch then
+    comes about twice as often.
 
 ---
 
