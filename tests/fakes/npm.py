@@ -92,6 +92,7 @@ class FakeNpm:
         self.pending_reads = 0                             # GETs of a new host before nginx_online is set
         self.on_create = None                              # callable(body) at the start of a POST
         self.host_delete_fail: int | None = None
+        self.host_delete_lost = False                      # deleted, answer lost (timeout)
         self.host_creates: list[dict] = []                 # every POST body
         self.host_deletes: list[int] = []
         self.create_mangle: dict = {}                      # fields NPM stores differently than sent
@@ -262,6 +263,8 @@ class FakeNpm:
                 return httpx.Response(self.host_delete_fail, json={"error": {"message": SECRET_IN_BODY}})
             self.hosts.remove(h)
             self.host_deletes.append(hid)
+            if self.host_delete_lost:
+                raise httpx.ReadTimeout("lost", request=request)
             return httpx.Response(200, json=True)
         if request.method != "PUT":
             return httpx.Response(404, json={"error": {"message": "not found"}})

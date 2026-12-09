@@ -98,8 +98,9 @@ class AdGuard:
         return {"domain": rewrite.domain, "answer": answer}
 
     def add(self, rewrite: Rewrite) -> None:
+        """Adds the entry as given; an entry put back by an undo keeps its old spelling."""
         request_done(self._http, SYSTEM, "POST", "/control/rewrite/add",
-                     json={"domain": rewrite.domain, "answer": rewrite.answer, "enabled": rewrite.enabled})
+                     json={**self._target(rewrite), "enabled": rewrite.enabled})
 
     def delete(self, rewrite: Rewrite) -> None:
         """Removes every entry with this domain and answer (AdGuard's rule)."""
@@ -107,8 +108,7 @@ class AdGuard:
 
     def update(self, old: Rewrite, new: Rewrite) -> None:
         request_done(self._http, SYSTEM, "PUT", "/control/rewrite/update",
-                     json={"target": self._target(old),
-                           "update": {"domain": new.domain, "answer": new.answer, "enabled": new.enabled}})
+                     json={"target": self._target(old), "update": {**self._target(new), "enabled": new.enabled}})
 
 
 def check(base_url: str, user: str, password: str, rewrite_target: str | None, *, verify: bool | ssl.SSLContext = True,

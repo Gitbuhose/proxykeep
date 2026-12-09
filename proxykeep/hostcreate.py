@@ -381,3 +381,55 @@ def run(engine: Engine, open_npm: Callable[[], NpmClient], open_dns: Callable[[]
             summary.setdefault(o.result, []).append(o.name)
         changes.merge_params(engine, cid, {"rewrites": summary})    # for the result page
     return result
+
+
+# --- undo: delete a host ProxyKeep created --------------------------------------------------
+
+def undo_problem(change: changes.Change, host: ProxyHost | None) -> str | None:
+    """Why the host of a logged create may not be deleted (any more), or None. Only while it
+    carries exactly the names, forward and certificate ProxyKeep gave it (decided
+    2026-12-08): a host somebody changed since is no longer ProxyKeep's to delete."""
+    if change.kind != changes.HOST_CREATE or change.status != changes.OK or change.params.get("undone_by"):
+        return "revert.err.not_open"
+    if change.params.get("adopted"):
+        return "revert.err.adopted"
+    if host is None:
+        return "revert.err.gone"
+    if change.after is None or host_state(host) != change.after:
+        return "revert.err.host_changed"
+    return None
+
+
+def run_host_undo(engine: Engine, open_npm: Callable[[], NpmClient], change: changes.Change,
+                  actor: str) -> dnsedit.Done:
+    with _LOCK, open_npm() as npm:
+        try:
+            host = npm.proxy_host(change.npm_host_id or 0)
+        except ProviderError as exc:
+            if exc.kind != NOT_FOUND:
+                return dnsedit.Done(False, error=f"err.{exc.kind}")
+            host = None
+        problem = undo_problem(change, host)
+        if problem is not None:
+            return dnsedit.Done(False, error=problem)
+        cid = changes.start(engine, kind=changes.HOST_DELETE, subject=change.subject, actor=actor,
+                            before=host_state(host), npm_host_id=host.id, params={"undo_of": change.id})
+        try:
+            npm.delete_proxy_host(host.id)
+        except ProviderError as exc:
+            if not _maybe_sent(exc):          # refused: nothing happened
+                changes.finish(engine, cid, changes.ERROR, message=f"err.{exc.kind}",
+                               params={"system": "npm", "status": exc.status or ""})
+                return dnsedit.Done(False, cid)
+            # no usable answer: the read below tells whether the host went
+        try:
+            npm.proxy_host(host.id)
+            gone = False
+        except ProviderError as exc:
+            gone = exc.kind == NOT_FOUND
+        if not gone:
+            changes.finish(engine, cid, changes.ERROR, message="revert.msg.host_still_there", params={"host": host.id})
+            return dnsedit.Done(False, cid)
+        changes.finish(engine, cid, changes.OK, params={"host": host.id})
+    changes.merge_params(engine, change.id, {"undone_by": cid})
+    return dnsedit.Done(True, cid)

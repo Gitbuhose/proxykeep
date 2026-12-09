@@ -1,5 +1,5 @@
 {% extends "base.html" %}
-{% from "_macros.html" import run_status, run_msg, action_msg, action_status, change_msg, change_status with context %}
+{% from "_macros.html" import run_status, run_msg, action_msg, action_status, change_msg, change_status, change_done with context %}
 {% block title %}{{ t('runs.title') }}{% endblock %}
 {% block content %}
 <h1 class="h3 mb-2">{{ t('runs.title') }}</h1>
@@ -54,6 +54,7 @@
 </table>
 </div>
 <h2 class="h5 mt-4 mb-2" id="changes">{{ t('changes.title') }}</h2>
+{% if change %}{{ change_done(change) }}{% endif %}
 <p class="text-body-secondary small mb-3">{{ t('changes.intro') }}</p>
 <div class="table-responsive">
 <table class="table table-sm align-middle">
@@ -71,7 +72,10 @@
         {% if c.after and c.after.forward_host %}<div class="text-body-secondary font-monospace">→ {{ c.after.forward_scheme }}://{{ c.after.forward_host }}:{{ c.after.forward_port }}</div>{% endif %}</td>
       <td class="small text-nowrap">{{ fmt_dt(c.started_at) }}</td>
       <td class="small">{{ c.actor }}</td>
-      <td>{{ change_status(c, c.id in stale_changes) }}<div class="small text-body-secondary">{% if c.status == 'running' and c.id in stale_changes %}{{ t('change.unfinished', id=c.npm_host_id or '?') }}{% else %}{{ change_msg(c) }}{% endif %}</div></td>
+      <td>{{ change_status(c, c.id in stale_changes) }}<div class="small text-body-secondary">{% if c.status == 'running' and c.id in stale_changes %}{{ t('change.unfinished', id=c.npm_host_id or '?') }}{% else %}{{ change_msg(c) }}{% endif %}</div>
+        {% if c.params.undone_by %}<div class="small"><span class="badge pk-lvl-muted">{{ t('revert.done_by', id=c.params.undone_by) }}</span></div>
+        {% elif c.status == 'ok' and c.kind in ['host_create', 'rewrite_add', 'rewrite_update', 'rewrite_delete'] and not c.params.adopted %}<a class="btn btn-sm btn-outline-secondary py-0 mt-1" href="/changes/{{ c.id }}/undo">{{ t('revert.button') }}</a>{% endif %}
+        {% if c.params.undo_of %}<div class="small text-body-secondary">{{ t('revert.is_undo_of', id=c.params.undo_of) }}</div>{% endif %}</td>
     </tr>
   {% else %}
     <tr><td colspan="6" class="text-body-secondary">{{ t('changes.none') }}</td></tr>

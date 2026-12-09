@@ -4,9 +4,10 @@
 
 Through the web interface, as the non-admin user the README recommends: create a host on
 the main certificate with every default option, check NPM stored it as sent and nginx
-serves the certificate for the new name, check the rewrite in AdGuard; a name used by the
-redirection host the user cannot see is refused by NPM. Leaves NPM and AdGuard as it found
-them (the host is deleted again through the API)."""
+serves the certificate for the new name, check the rewrite in AdGuard, then undo it from the
+log (host and rewrite go; NPM answers 404 for the deleted host); a name used by the
+redirection host the user cannot see is refused by NPM; a rewrite created from the DNS
+comparison and undone. Leaves NPM and AdGuard as it found them."""
 
 from __future__ import annotations
 
@@ -121,10 +122,45 @@ def test_create_host_with_rewrite(web, expect):
             assert entries == [(NAME, "npm.example.org", True)]
             result = web.get(r.headers["location"]).text
             assert f"#{host.id}" in result and "DNS rewrite created" in result
+            # undo through the web: the host goes, and its rewrite with it
+            cid = int(r.headers["location"].rsplit("=", 1)[1])
+            page = web.get(f"/changes/{cid}/undo").text
+            assert 'name="rewrite"' in page, re.sub(r"\s+", " ", page[page.find("<main"):])[:1500]
+            fields = dict(re.findall(r'<input type="hidden" name="([^"]+)" value="([^"]*)"', page))
+            kids = re.findall(r'name="rewrite" value="(\d+)" checked', page)
+            u = web.post(f"/changes/{cid}/undo", data={**fields, "rewrite": kids,
+                                                       "csrf_token": form_token(page, f"/changes/{cid}/undo")})
+            assert u.status_code == 303, re.sub(r"\s+", " ", u.text[u.text.find("<main"):])[:1500]
+            done = re.sub(r"\s+", " ", web.get(u.headers["location"]).text)
+            print("measured: undo ->", re.search(r'id="change-result">(.*?)</div>', done).group(1).strip())
+            assert f"(#{host.id}) deleted" in done
+            with adguard() as ag:
+                assert ag.list() == []
         finally:
-            npm.delete_proxy_host(host.id)
+            if any(h.id == host.id for h in npm.proxy_hosts()):
+                npm.delete_proxy_host(host.id)
     with npm_client() as npm:
         assert all(NAME not in h.domains for h in npm.proxy_hosts())
+
+
+def test_rewrite_button_and_undo(web):
+    """plain.example.org has no rewrite: the comparison offers "create rewrite"; then undo."""
+    html = web.get("/dns").text
+    assert "op=add&amp;domain=plain.example.org" in html
+    page = web.get("/dns/rewrite", params={"op": "add", "domain": "plain.example.org"}).text
+    fields = dict(re.findall(r'<input type="hidden" name="([^"]+)" value="([^"]*)"', page))
+    r = web.post("/dns/rewrite", data={**fields, "csrf_token": form_token(page, "/dns/rewrite")})
+    assert r.status_code == 303
+    with adguard() as ag:
+        assert [(rw.domain, rw.raw_answer) for rw in ag.list()] == [("plain.example.org", "npm.example.org")]
+    cid = int(r.headers["location"].rsplit("=", 1)[1])
+    page = web.get(f"/changes/{cid}/undo").text
+    fields = dict(re.findall(r'<input type="hidden" name="([^"]+)" value="([^"]*)"', page))
+    u = web.post(f"/changes/{cid}/undo", data={**fields, "csrf_token": form_token(page, f"/changes/{cid}/undo")})
+    assert u.status_code == 303
+    with adguard() as ag:
+        assert ag.list() == []
+    print("\nmeasured: rewrite created and undone through the comparison")
 
 
 def test_name_of_a_hidden_redirection_host_is_refused(web):

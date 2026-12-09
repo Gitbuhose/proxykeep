@@ -42,6 +42,7 @@ from proxykeep import (
     certs,
     changes,
     dnscheck,
+    dnsedit,
     hostcreate,
     inventory,
     runs,
@@ -599,7 +600,167 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
             cmp = dnscheck.compare(inv.proxy_hosts, inv.rewrites, settings.rewrite_target, resolve=result.get)
         return render(request, "dns.html", {"inv": inv, "cmp": cmp, "res": result,
                                             "target": settings.rewrite_target,
-                                            "dns_provider": settings.dns_provider}, sess=sess)
+                                            "dns_provider": settings.dns_provider,
+                                            "change": change_from(request), "edit": dns_ready()}, sess=sess)
+
+    def change_from(request: Request) -> changes.Change | None:
+        cid = as_id(request.query_params.get("change"))
+        if cid is None:
+            return None
+        with engine.connect() as conn:
+            return changes.get(conn, cid)
+
+    def confirm_view(request: Request, sess, *, title: str, action: str, hidden: dict, plan=None,
+                     error: str | None = None, host=None, host_problem: str | None = None, children=(),
+                     change=None, status: int = 200) -> HTMLResponse:
+        return render(request, "change_confirm.html", {
+            "title_key": title, "action": action, "hidden": hidden, "plan": plan, "error": error,
+            "host": host, "host_problem": host_problem, "children": children, "change": change,
+            "target": settings.rewrite_target}, sess=sess, status=status)
+
+    @app.get("/dns/rewrite", response_class=HTMLResponse)
+    def rewrite_confirm(request: Request, op: str = "", domain: str = "", answer: str = ""):
+        sess = current(request)
+        if sess is None:
+            return redirect("/login")
+        op, domain, answer = op[:10], domain[:253], answer[:253]
+        if not dns_ready():
+            return confirm_view(request, sess, title="dnsedit.title", action="", hidden={},
+                                error="host.rewrites_off", status=400)
+        inv = load()
+        if not (inv.npm_ok and inv.dns_ok):
+            return confirm_view(request, sess, title="dnsedit.title", action="", hidden={},
+                                error="dnsedit.err.sources", status=502)
+        p = dnsedit.plan(op, domain, answer, inv.rewrites, inv.proxy_hosts, settings.rewrite_target,
+                         resolve=state.resolver.peek)
+        if isinstance(p, str):
+            return confirm_view(request, sess, title="dnsedit.title", action="", hidden={}, error=p, status=409)
+        return confirm_view(request, sess, title=f"dnsedit.op.{p.op}", action="/dns/rewrite", plan=p,
+                            hidden={"op": op, "domain": domain, "answer": answer, "expect": dnsedit.fingerprint(p)})
+
+    @app.post("/dns/rewrite", response_class=HTMLResponse)
+    def rewrite_post(request: Request, csrf_token: str = Form(""), op: str = Form(""), domain: str = Form(""),
+                     answer: str = Form(""), expect: str = Form("")):
+        sess = current(request)
+        if sess is None:
+            return redirect("/login")
+        if not same_origin(request) or not state.csrf.check(auth.session_binding(sess[0]), "/dns/rewrite", csrf_token):
+            return forbidden(request)
+        if not dns_ready():
+            return confirm_view(request, sess, title="dnsedit.title", action="", hidden={},
+                                error="host.rewrites_off", status=400)
+        inv = load(with_dns=False)
+        if not inv.npm_ok:
+            return confirm_view(request, sess, title="dnsedit.title", action="", hidden={},
+                                error="dnsedit.err.sources", status=502)
+        done = dnsedit.run_plan(engine, open_dns, op[:10], domain[:253], answer[:253], inv.proxy_hosts,
+                                settings.rewrite_target, sess[1].name, expect=expect[:64],
+                                resolve=state.resolver.peek)
+        if done.change_id is None:
+            return confirm_view(request, sess, title="dnsedit.title", action="", hidden={},
+                                error=done.error or "dnsedit.err.changed", status=409)
+        return redirect(f"/dns?change={done.change_id}")
+
+    def undo_view(request: Request, sess, change: changes.Change, *, error: str | None = None,
+                  status: int = 200) -> HTMLResponse:
+        hidden = {}
+        action = f"/changes/{change.id}/undo"
+        if change.kind == changes.HOST_CREATE:
+            host = problem = None
+            try:
+                with npm_provider.NpmClient(settings.npm_url, settings.npm_user, settings.npm_password,
+                                            verify=settings.npm_verify, timeout=READ_TIMEOUT,
+                                            transport=state.npm_transport, tokens=state.tokens) as npm:
+                    host = npm.proxy_host(change.npm_host_id or 0)
+            except ProviderError as exc:
+                if exc.kind != "not_found":
+                    problem = f"err.{exc.kind}"
+            problem = problem or hostcreate.undo_problem(change, host)
+            children = []
+            if dns_ready():
+                with engine.connect() as conn:
+                    kids = [k for k in changes.children(conn, change.id) if k.kind == changes.REWRITE_ADD]
+                rewrites = None
+                try:
+                    with open_dns() as dns:
+                        rewrites = dns.list()
+                except ProviderError:
+                    pass
+                for k in kids:
+                    kp = dnsedit.undo_plan(k, rewrites) if rewrites is not None else "dnsedit.err.sources"
+                    children.append((k, kp, dnsedit.fingerprint(kp) if not isinstance(kp, str) else ""))
+            return confirm_view(request, sess, title="revert.title.host_create", action=action if not problem else "",
+                                hidden=hidden, host=change.after, host_problem=problem, children=children,
+                                change=change, error=error, status=status)
+        if not dns_ready():
+            return confirm_view(request, sess, title="revert.title", action="", hidden={}, error="host.rewrites_off",
+                                change=change, status=400)
+        try:
+            with open_dns() as dns:
+                p = dnsedit.undo_plan(change, dns.list())
+        except ProviderError as exc:
+            p = f"err.{exc.kind}"
+        if isinstance(p, str):
+            return confirm_view(request, sess, title="revert.title", action="", hidden={}, error=p, change=change,
+                                status=409)
+        return confirm_view(request, sess, title="revert.title", action=action, plan=p, change=change, error=error,
+                            hidden={"expect": dnsedit.fingerprint(p)}, status=status)
+
+    def find_change(change_id: int) -> changes.Change | None:
+        if as_id(change_id) is None:
+            return None
+        with engine.connect() as conn:
+            return changes.get(conn, change_id)
+
+    @app.get("/changes/{change_id}/undo", response_class=HTMLResponse)
+    def undo_confirm(request: Request, change_id: int):
+        sess = current(request)
+        if sess is None:
+            return redirect("/login")
+        change = find_change(change_id)
+        if change is None:
+            return PlainTextResponse(state.translator.t(lang_of(request), "error.not_found"), status_code=404)
+        return undo_view(request, sess, change)
+
+    @app.post("/changes/{change_id}/undo", response_class=HTMLResponse)
+    async def undo_post(request: Request, change_id: int):
+        form = await request.form()          # the body only; everything else in the thread pool
+        return await run_in_threadpool(undo_work, request, change_id, form)
+
+    def undo_work(request: Request, change_id: int, form) -> Response:
+        sess = current(request)
+        if sess is None:
+            return redirect("/login")
+        if not same_origin(request) or not state.csrf.check(auth.session_binding(sess[0]),
+                                                            f"/changes/{change_id}/undo",
+                                                            str(form.get("csrf_token", ""))):
+            return forbidden(request)
+        change = find_change(change_id)
+        if change is None:
+            return PlainTextResponse(state.translator.t(lang_of(request), "error.not_found"), status_code=404)
+        expect = str(form.get("expect", ""))[:64]
+        wanted = {as_id(v) for v in form.getlist("rewrite")[:200]} - {None}
+        expects = {k[7:]: str(v)[:64] for k, v in form.multi_items() if k.startswith("expect_")}
+        if change.kind == changes.HOST_CREATE:
+            done = hostcreate.run_host_undo(engine, open_npm, change, sess[1].name)
+            if done.change_id is None:
+                return undo_view(request, sess, change, error=done.error, status=409)
+            if done.ok and wanted and dns_ready():
+                with engine.connect() as conn:
+                    kids = [k for k in changes.children(conn, change.id) if k.id in wanted]
+                outcome: dict[str, list[str]] = {}
+                for k in kids:
+                    # the fingerprint of what the page showed is required: without it, refused
+                    res = dnsedit.run_undo(engine, open_dns, k, sess[1].name, expect=expects.get(str(k.id), ""))
+                    outcome.setdefault("deleted" if res.ok else "failed", []).append(k.subject)
+                changes.merge_params(engine, done.change_id, {"rewrites": outcome})
+            return redirect(f"/runs?change={done.change_id}#changes")
+        if not dns_ready():
+            return undo_view(request, sess, change, error="host.rewrites_off", status=400)
+        done = dnsedit.run_undo(engine, open_dns, change, sess[1].name, expect=expect)
+        if done.change_id is None:
+            return undo_view(request, sess, change, error=done.error, status=409)
+        return redirect(f"/runs?change={done.change_id}#changes")
 
     @app.get("/connection", response_class=HTMLResponse)
     def connection(request: Request):
@@ -780,7 +941,9 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
             change_items = changes.recent(conn)
             stale_changes = {c.id for c in changes.unfinished(conn)}
         return render(request, "runs.html", {"runs": items, "busy": busy, "actions": actions, "stale": stale,
-                                             "changes": change_items, "stale_changes": stale_changes}, sess=sess)
+                                             "changes": change_items, "stale_changes": stale_changes,
+                                             "change": change_from(request), "target": settings.rewrite_target},
+                      sess=sess)
 
     def run_page(request: Request, sess, run_id: int, *, error: str | None = None, status: int = 200):
         with engine.connect() as conn:
