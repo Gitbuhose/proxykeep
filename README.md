@@ -28,10 +28,12 @@ does what neither interface can:
 
 [Deutsche Kurzfassung](README.de.md)
 
-> **Status:** v0.1, an early version (stage 2 of the [design](docs/design.md) built).
-> ProxyKeep shows the overview, proxy hosts, certificates and the DNS comparison,
-> uploads an own certificate with key check, switches proxy hosts to it and cleans up
-> expired certificates. It runs in a real setup; wider use is still missing.
+> **Status:** v0.1, an early version; stage 3 of the [design](docs/design.md) is built and
+> comes with v0.2 (release candidate `v0.2.0-rc.1`). ProxyKeep shows the overview, proxy
+> hosts, certificates and the DNS comparison, uploads an own certificate with key check,
+> switches proxy hosts to it and cleans up expired certificates; new in v0.2: it creates a
+> proxy host together with its DNS rewrites, repairs rewrites from the comparison and
+> undoes host and rewrite changes. It runs in a real setup; wider use is still missing.
 
 ## What it shows
 
