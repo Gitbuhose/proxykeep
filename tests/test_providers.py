@@ -235,12 +235,12 @@ def test_adguard_wrong_password():
     assert states(checks) == [("reachable", "fail")] and checks[0].detail == "err.auth"
 
 
-def test_adguard_list_and_no_writes_yet():
+def test_adguard_list_normalises_for_comparison():
+    """Writing is covered by tests/test_adguard_write.py."""
     fake = FakeAdGuard(rewrites=[{"domain": "A.example.org.", "answer": " 192.0.2.1 "}])
     with adguard.AdGuard(AG_URL, fake.user, fake.password, transport=fake.transport()) as ag:
-        assert ag.list() == [Rewrite("a.example.org", "192.0.2.1", True)]
-        with pytest.raises(NotImplementedError):
-            ag.add(Rewrite("b.example.org", "192.0.2.2"))
+        (rw,) = ag.list()
+    assert rw == Rewrite("a.example.org", "192.0.2.1", True) and rw.raw_answer == " 192.0.2.1 "
 
 
 def test_resolve_chain():

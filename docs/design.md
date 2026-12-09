@@ -744,6 +744,19 @@ real setup.
 - AdGuard: `/control/rewrite/settings` (global switch) exists only in newer versions
   (404 before); older versions return rewrites without `enabled`.
 - AdGuard has no permission levels → store its credentials only as a secret.
+- AdGuard's rewrite writes (measured on v1.0.2 with a real instance, also in CI): `add`
+  appends without looking for an equal entry, so two adds give two entries; the domain is
+  stored in lower case without a trailing dot (also when read from the configuration
+  file), the answer exactly as sent. `delete` removes **every** entry with exactly that
+  domain and answer – the request is not normalised, so `npm.example.org` does not find a
+  stored `NPM.example.org` – and answers 200 when nothing matched. `update` replaces the
+  first equal entry in place, keeps `enabled` unless the update names it, and answers 400
+  "target rule not found" otherwise. Answers are empty; requests must be
+  `application/json`. Entries have no id. The provider keeps the stored answer
+  (`Rewrite.raw_answer`) for delete and update.
+- A fresh AdGuard Home serves its set-up wizard; `POST /control/install/configure` finishes
+  it. The web interface may stay on the wizard's port only when it listens on `0.0.0.0`
+  (on `127.0.0.1` the port check refuses: address in use; measured).
 - ACME with EAB at a commercial CA: completion ~25 min, only one order at a time (`400 serverInternal` for
   the second), certbot gives up after 90 s and loses the key → create key and CSR
   yourself.

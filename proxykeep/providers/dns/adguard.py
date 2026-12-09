@@ -1,10 +1,23 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""AdGuard Home (HTTP basic auth). Stage 0 reads only.
+"""AdGuard Home (HTTP basic auth).
 
 Measured against AdGuard Home on the primary instance:
 - GET /control/status           -> {version, running, protection_enabled, ...}
 - GET /control/rewrite/settings -> {enabled}   (newer versions only; 404 before)
 - GET /control/rewrite/list     -> [{domain, answer, enabled}]  (older versions lack enabled)
+
+Writing, measured on v1.0.2 (2026-12-08); every answer is an empty 200, requests must be
+`application/json`:
+- POST /control/rewrite/add {domain, answer, enabled}: appends without looking for an equal
+  entry (two adds give two entries); the domain is stored in lower case without a trailing
+  dot, the answer as sent; an answer that is neither an address, `A`/`AAAA` nor a host name
+  is a 400.
+- POST /control/rewrite/delete {domain, answer}: removes *every* entry with exactly that
+  domain and answer (the request is not normalised) and answers 200 also when none matched.
+- PUT /control/rewrite/update {target, update}: replaces the first entry equal to target
+  (same comparison) in place; without `enabled` in update the old value stays; 400 "target
+  rule not found" otherwise.
+So callers check the list before and after a write (see dnsedit).
 
 AdGuard's default `ratelimit: 20` per /24 drops DNS queries silently. ProxyKeep talks to
 the HTTP API only, so this does not affect the API, but any later DNS look-ups must be
@@ -17,7 +30,16 @@ import ssl
 
 import httpx
 
-from proxykeep.providers import NOT_FOUND, PROTOCOL, Check, ProviderError, error_check, make_client, request_json
+from proxykeep.providers import (
+    NOT_FOUND,
+    PROTOCOL,
+    Check,
+    ProviderError,
+    error_check,
+    make_client,
+    request_done,
+    request_json,
+)
 from proxykeep.providers.dns import Rewrite, resolve_chain
 
 SYSTEM = "adguard"
@@ -63,19 +85,30 @@ class AdGuard:
         for item in data:
             if not isinstance(item, dict):
                 raise ProviderError(SYSTEM, PROTOCOL)
+            answer = str(item.get("answer", ""))
             out.append(Rewrite(domain=str(item.get("domain", "")).lower().rstrip("."),
-                               answer=str(item.get("answer", "")).strip().lower(),
-                               enabled=bool(item.get("enabled", True))))
+                               answer=answer.strip().lower(), enabled=bool(item.get("enabled", True)),
+                               raw_answer=answer))
         return out
 
+    @staticmethod
+    def _target(rewrite: Rewrite) -> dict:
+        """The entry as AdGuard stores it: domain in lower case, answer as listed."""
+        answer = rewrite.answer if rewrite.raw_answer is None else rewrite.raw_answer
+        return {"domain": rewrite.domain, "answer": answer}
+
     def add(self, rewrite: Rewrite) -> None:
-        raise NotImplementedError("writing rewrites arrives with stage 3")
+        request_done(self._http, SYSTEM, "POST", "/control/rewrite/add",
+                     json={"domain": rewrite.domain, "answer": rewrite.answer, "enabled": rewrite.enabled})
 
     def delete(self, rewrite: Rewrite) -> None:
-        raise NotImplementedError("writing rewrites arrives with stage 3")
+        """Removes every entry with this domain and answer (AdGuard's rule)."""
+        request_done(self._http, SYSTEM, "POST", "/control/rewrite/delete", json=self._target(rewrite))
 
     def update(self, old: Rewrite, new: Rewrite) -> None:
-        raise NotImplementedError("writing rewrites arrives with stage 3")
+        request_done(self._http, SYSTEM, "PUT", "/control/rewrite/update",
+                     json={"target": self._target(old),
+                           "update": {"domain": new.domain, "answer": new.answer, "enabled": new.enabled}})
 
 
 def check(base_url: str, user: str, password: str, rewrite_target: str | None, *, verify: bool | ssl.SSLContext = True,
