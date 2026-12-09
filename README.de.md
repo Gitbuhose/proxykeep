@@ -52,8 +52,15 @@ Die ausführliche Anleitung steht in der [englischen README](README.md). Das Wic
   HTTPS-Proxy-Host im NPM erreichbar machen (`NPM_URL=https://…`; diesen Proxy Host erst
   in einem eigenen Lauf umstellen, wenn die anderen geklappt haben) oder ein Netz nur für
   die beiden Hosts nutzen (VLAN, VPN). Für AdGuard Home gilt dasselbe.
+- **Neuer Proxy Host** (Seite „Proxy Hosts“): legt den Host im NPM an, liest ihn zurück
+  (bei nginx-Fehler oder Abweichung wird er wieder entfernt) und danach je Name den
+  Rewrite `Name → REWRITE_TARGET` in AdGuard – außer der Eintrag ist schon da, der Name
+  erreicht den NPM schon (z. B. über eine Wildcard) oder es gibt einen eigenen Eintrag mit
+  anderer Antwort (bleibt unangetastet). Vorgaben: SSL erzwingen, HTTP/2, HSTS, Exploits
+  blocken und Websockets an; HSTS für Subdomains nie. Keine Wildcard-Namen.
 - Für ProxyKeep einen **eigenen NPM-Benutzer** ohne Administratorrechte anlegen: „Proxy
-  Hosts“ und „Certificates“ verwalten, Sichtbarkeit „Alle Elemente“. Ein in der
+  Hosts“ und „Certificates“ verwalten, Sichtbarkeit „Alle Elemente“; „Access Lists“
+  ansehen, wenn neue Hosts eine Access List bekommen sollen. Ein in der
   Oberfläche angelegter Benutzer hat **kein Passwort**, bis man es im ⋮-Menü per „Set
   Password“ setzt; bis dahin lehnt der NPM die Anmeldung ab.
 - Passwörter gehören in Dateien unter `secrets/` (siehe `secrets/README.md`), alle

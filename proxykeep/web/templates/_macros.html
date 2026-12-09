@@ -69,3 +69,25 @@
 {% if a.status == 'running' and stale %}<span class="badge pk-lvl-warn">{{ t('run.status.unfinished') }}</span>
 {%- else %}<span class="badge pk-lvl-{{ {'running': 'info', 'ok': 'ok', 'error': 'danger'}[a.status] }}">{{ t('action.status.' ~ a.status) }}</span>{% endif %}
 {%- endmacro %}
+
+{% macro change_msg(c) -%}
+{% if c.message %}{{ t(c.message, **tr_params(c.params)) }}{% endif %}
+{%- if c.params.removed == 1 %} {{ t('host.msg.removed', host=c.params.host) }}{% elif c.params.removed == 0 %} {{ t('host.msg.not_removed', host=c.params.host) }}{% endif %}
+{%- endmacro %}
+
+{% macro change_result(c, rewrites, target) -%}
+{% set rw = c.params.rewrites or {} %}
+<div class="alert alert-{{ 'success' if c.status == 'ok' and not rw.failed else ('danger' if c.status == 'error' else 'warning') }} py-2" role="status" id="change-result">
+  {% if c.kind == 'host_create' and c.status == 'ok' %}
+  <div>{{ t('host.done', name=c.subject, host=c.npm_host_id) }}</div>
+  {% for key in ['added', 'present', 'covered', 'conflict', 'failed'] %}{% if rw[key] %}
+  <div class="small">{{ t('host.rw.' ~ key, names=rw[key] | join(', '), target=target or '') }}</div>
+  {% endif %}{% endfor %}
+  {% else %}{{ change_msg(c) }}{% endif %}
+</div>
+{%- endmacro %}
+
+{% macro change_status(c, stale) -%}
+{% if c.status == 'running' and stale %}<span class="badge pk-lvl-warn">{{ t('run.status.unfinished') }}</span>
+{%- else %}<span class="badge pk-lvl-{{ {'running': 'info', 'ok': 'ok', 'error': 'danger'}[c.status] }}">{{ t('action.status.' ~ c.status) }}</span>{% endif %}
+{%- endmacro %}

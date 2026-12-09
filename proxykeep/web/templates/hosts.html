@@ -1,8 +1,12 @@
 {% extends "base.html" %}
-{% from "_macros.html" import source_errors, days, cat_badge with context %}
+{% from "_macros.html" import source_errors, days, cat_badge, change_result with context %}
 {% block title %}{{ t('hosts.title') }}{% endblock %}
 {% block content %}
-<h1 class="h3 mb-3">{{ t('hosts.title') }}</h1>
+<div class="d-flex flex-wrap gap-2 align-items-center justify-content-between mb-3">
+  <h1 class="h3 mb-0">{{ t('hosts.title') }}</h1>
+  {% if inv.npm_ok %}<a class="btn btn-sm btn-primary" href="/hosts/new">{{ t('host.new.button') }}</a>{% endif %}
+</div>
+{% if change %}{{ change_result(change, change_rewrites, target) }}{% endif %}
 {{ source_errors(inv) }}
 {% if inv.npm_ok %}
 <div data-pk-filter-group data-pk-hash="f">

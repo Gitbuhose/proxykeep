@@ -92,3 +92,20 @@ cert_action = Table(
     Column("message", String(64), nullable=True),            # translation key
     Column("params", Text, nullable=True),                   # JSON for the key (and the hints)
 )
+
+change_action = Table(
+    "change_action", metadata,
+    Column("id", Integer, primary_key=True),
+    Column("kind", String(20), nullable=False),              # host_create, host_delete, rewrite_add, ...
+    Column("parent_id", Integer, nullable=True),             # the host_create row a rewrite belongs to
+    Column("subject", String(255), nullable=False),          # first name of the host, or the rewrite's domain
+    Column("npm_host_id", Integer, nullable=True),           # set as soon as NPM created the host
+    Column("before_state", Text, nullable=True),             # JSON: the entry before the change
+    Column("after_state", Text, nullable=True),              # JSON: the entry after the change
+    Column("actor", String(64), nullable=False),
+    Column("started_at", DateTime, nullable=False),
+    Column("finished_at", DateTime, nullable=True),
+    Column("status", String(10), nullable=False),            # running, ok, error
+    Column("message", String(64), nullable=True),            # translation key
+    Column("params", Text, nullable=True),                   # JSON for the key
+)
