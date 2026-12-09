@@ -486,8 +486,8 @@ NPM refuses the other because a redirection host the user cannot see uses it.
 
 ## Stage 3: create a proxy host with its DNS rewrite (drafted 2026-12-08, being built)
 
-_Built: the AdGuard writes and creating a host with its rewrites (`/hosts/new`). Still a
-draft: the buttons in the comparison and undo. Facts marked "source" come from reading NPM
+_Built: the AdGuard writes, creating a host with its rewrites (`/hosts/new`), the buttons
+in the comparison and undo from the log. Facts marked "source" come from reading NPM
 2.17.1 and are not measured yet; "measured" ones ran against a real NPM 2.17.1 and AdGuard
 Home v1.0.2 in CI (`npm-live`)._
 
@@ -496,7 +496,8 @@ Home v1.0.2 in CI (`npm-live`)._
 | `/hosts/new` | Form: names, forward scheme/host/port, certificate, options, access list, one box "also create the DNS rewrites"; `?name=` fills in a name (link from an orphan rewrite); link "New proxy host" on `/hosts` |
 | `POST /hosts/new` | Check, create the host, read it back, then the rewrites, log; 303 to `/hosts?change=<id>`, which shows the result per name |
 | `/dns` | One button per row where the finding has a clear repair (table below); each leads to a confirmation page |
-| `/dns/rewrite` (GET/POST) | Confirmation page: the rewrite before → after and the finding it will have; the POST reads AdGuard again and refuses if the entry changed meanwhile |
+| `/dns/rewrite` (GET/POST) | Confirmation page: the rewrite before → after and the finding now → afterwards; the form carries a fingerprint of what the page showed; the POST plans again on the live list and refuses if it differs |
+| `/changes/{id}/undo` (GET/POST) | Undo of a logged change, with a confirmation page (for a created host: its rewrites as boxes, ticked) |
 | `/runs` | Below runs and certificate actions: every host and rewrite change (`change_action`) |
 
 **Modules:** `hostcreate.py` (checks, create, read back, roll back),
@@ -576,7 +577,12 @@ rewrite target's **host name**, never an IP, and only for exact names.
 | `orphan` (rewrite without host, chain ends at NPM) | delete rewrite; link "create proxy host" | delete the entry |
 | `bypass`, `own`, `external`, `upstream`, `loop`, `wildcard`, `target`, `unknown_npm` | none | intentional or needs a person |
 
-One entry per click, no bulk changes in this stage.
+One entry per click, no bulk changes in this stage. The buttons are links to the
+confirmation page; the POST plans again from scratch (`dnsedit.plan`) on the live list
+and the comparison's findings, so a hand-made form cannot change anything else. A
+disabled second entry next to a working one gets no "switch on" (the finding is `ok`).
+A rewrite to an IP is pointed at the target only when it is an exact entry, never a
+wildcard (that would change other names too).
 
 **AdGuard's rewrite API** (source, v1.0.2; to be measured):
 - `POST /control/rewrite/add` `{domain, answer, enabled}` appends **without checking for
@@ -594,11 +600,18 @@ One entry per click, no bulk changes in this stage.
 **Undo and log.** Migration 0004: table `change_action` (kind `host_create`,
 `rewrite_add`, `rewrite_update`, `rewrite_delete`; subject; before and after as JSON; NPM
 id; status; message; times from the database clock on MySQL). A rewrite change can be
-undone from its log row (add → delete, delete → add, update → back), each again with a
-confirmation page and the live state checked. A created host can be deleted from its log
+undone from its log row (add → delete, delete → add back in the spelling it had, update →
+back), each again with a confirmation page and the live state checked: the entry must
+still be as ProxyKeep left it (an added one still there, a deleted one not back, an
+updated one still in its new form). The log row then names the row that undid it
+(`undone_by`); the undo row names what it undoes (`undo_of`); an undone row cannot be
+undone again. A created host can be deleted from its log
 row (decided 2026-12-08) only while it still carries exactly the names, forward and
 certificate ProxyKeep gave it, with a confirmation page (NPM soft-deletes the row and
-removes its nginx config, source). Its rewrites are offered for deletion on the same page.
+removes its nginx config, source; measured in CI: the host is gone from the list and a GET
+answers 404, which is how the delete is confirmed). Its rewrites are offered for deletion
+on the same page (each checked like an undo of its own). A host found after a lost answer
+is never deleted from here.
 
 **Live tests** (`npm-live`, NPM 2.17.1 and AdGuard Home v1.0.2 as service containers;
 AdGuard's set-up wizard is finished through its API by `tests_live/setup_adguard.py`):
@@ -659,7 +672,7 @@ the chain and the key to targets registered for this, over SSH.
    maintainer's setup; a second security review led to rc.3 (2026-12-08), which passed
    the acceptance there (four hosts switched and back); **v0.1.0** follows from it.
 3. **Create host with DNS rewrite**, buttons in the comparison (create, switch, delete);
-   drafted above; creating a host with its rewrites built.
+   built: creating a host with its rewrites, buttons in the comparison, undo.
    3b. **More targets over SSH:** push chain and key to registered hosts at upload time
    (drafted above).
 4. **ACME with EAB:** certificate via DNS-01 (`acme` library, DNS providers as building

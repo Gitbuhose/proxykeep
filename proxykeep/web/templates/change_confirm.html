@@ -1,0 +1,55 @@
+{% extends "base.html" %}
+{% from "_macros.html" import cat_badge, change_msg with context %}
+{% block title %}{{ t(title_key) }}{% endblock %}
+{% macro entry(rw) -%}
+{% if rw %}<span class="font-monospace text-break">{{ rw.domain }} → {{ rw.raw_answer if rw.raw_answer is not none else rw.answer }}</span>{% if not rw.enabled %} <span class="badge pk-lvl-muted">{{ t('dnsedit.off') }}</span>{% endif %}{% else %}<span class="text-body-secondary">–</span>{% endif %}
+{%- endmacro %}
+{% block content %}
+<h1 class="h3 mb-2">{{ t(title_key) }}</h1>
+{% if change %}<p class="small text-body-secondary mb-3">{{ t('revert.of', id=change.id, kind=t('change.kind.' ~ change.kind), name=change.subject) }}</p>{% endif %}
+{% if error %}<div class="alert alert-danger py-2" role="alert" id="confirm-error">{{ t(error, status='') }}</div>{% endif %}
+{% if plan %}
+<div class="card mb-3" id="confirm-plan"><div class="card-body">
+  <dl class="row mb-0">
+    <dt class="col-sm-3">{{ t('dnsedit.before') }}</dt><dd class="col-sm-9">{{ entry(plan.before) }}</dd>
+    <dt class="col-sm-3">{{ t('dnsedit.after') }}</dt><dd class="col-sm-9">{{ entry(plan.after) }}</dd>
+    {% if plan.category %}<dt class="col-sm-3">{{ t('dnsedit.finding') }}</dt><dd class="col-sm-9">{{ cat_badge(plan.category) }} → {% if plan.category_after %}{{ cat_badge(plan.category_after) }}{% else %}<span class="text-body-secondary">{{ t('dnsedit.no_row') }}</span>{% endif %}</dd>{% endif %}
+  </dl>
+  {% if plan.op == 'delete' and plan.equal > 1 %}<div class="alert alert-warning py-2 mt-3 mb-0" id="confirm-equal">{{ t('dnsedit.equal', count=plan.equal) }}</div>{% endif %}
+  {% if plan.op == 'add' and plan.category == 'public' %}<div class="small text-body-secondary mt-2">{{ t('dnsedit.public_note') }}</div>{% endif %}
+</div></div>
+{% endif %}
+{% if host %}
+<div class="card mb-3" id="confirm-host"><div class="card-body">
+  <div class="fw-semibold">{{ t('revert.host', host=host.id) }}</div>
+  <div class="font-monospace small text-break">{{ host.domain_names | join(', ') }} → {{ host.forward_scheme }}://{{ host.forward_host }}:{{ host.forward_port }}</div>
+  {% if host_problem %}<div class="alert alert-warning py-2 mt-2 mb-0" id="confirm-host-problem">{{ t(host_problem, status='') }}</div>{% endif %}
+</div></div>
+{% endif %}
+{% if action %}
+<form method="post" action="{{ action }}">
+  <input type="hidden" name="csrf_token" value="{{ csrf_for(action) }}">
+  {% for k, v in hidden.items() %}<input type="hidden" name="{{ k }}" value="{{ v }}">{% endfor %}
+  {% if children %}
+  <fieldset class="mb-3"><legend class="form-label small mb-1">{{ t('revert.rewrites') }}</legend>
+  {% for k, kp, fp in children %}
+    <div class="form-check">
+      {% if kp is string %}
+      <input class="form-check-input" type="checkbox" id="rw-{{ k.id }}" disabled>
+      <label class="form-check-label small text-body-secondary" for="rw-{{ k.id }}">{{ k.subject }} – {{ t(kp, status='') }}</label>
+      {% else %}
+      <input class="form-check-input" type="checkbox" id="rw-{{ k.id }}" name="rewrite" value="{{ k.id }}" checked>
+      <input type="hidden" name="expect_{{ k.id }}" value="{{ fp }}">
+      <label class="form-check-label small" for="rw-{{ k.id }}">{{ t('revert.delete_rewrite') }} {{ entry(kp.before) }}{% if kp.equal > 1 %} ({{ t('dnsedit.equal', count=kp.equal) }}){% endif %}</label>
+      {% endif %}
+    </div>
+  {% endfor %}
+  </fieldset>
+  {% endif %}
+  <button class="btn btn-sm btn-{{ 'danger' if (plan and plan.op == 'delete') or host else 'primary' }}" type="submit">{{ t('dnsedit.confirm') }}</button>
+  <a class="btn btn-sm btn-outline-secondary" href="{{ '/runs#changes' if change else '/dns' }}">{{ t('host.cancel') }}</a>
+</form>
+{% else %}
+<a class="btn btn-sm btn-outline-secondary" href="{{ '/runs#changes' if change else '/dns' }}">{{ t('dnsedit.back') }}</a>
+{% endif %}
+{% endblock %}

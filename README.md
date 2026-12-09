@@ -61,6 +61,14 @@ unless that entry is already there, the name already reaches NPM (e.g. through a
 wildcard), or an own entry with another answer exists (left alone, shown in the result).
 Every change is logged under "Runs". Wildcard names are not supported here.
 
+The **DNS comparison** offers one button per row where the finding has a clear repair:
+create the missing rewrite (also an internal one for a name that resolves to a public
+address), point a rewrite that names NPM's address at the rewrite target, switch a
+disabled rewrite on, delete an orphaned rewrite (or create the proxy host it is missing).
+Each button shows what will change before anything is written. Changes to hosts and
+rewrites can be **undone** from "Runs" while the entry is still as ProxyKeep left it; a
+created host is deleted together with the rewrites you tick.
+
 ## Certificate upload and switch
 
 - **Upload** (on "Certificates"): certificate, chain and private key as text, or "choose

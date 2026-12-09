@@ -58,6 +58,10 @@ Die ausführliche Anleitung steht in der [englischen README](README.md). Das Wic
   erreicht den NPM schon (z. B. über eine Wildcard) oder es gibt einen eigenen Eintrag mit
   anderer Antwort (bleibt unangetastet). Vorgaben: SSL erzwingen, HTTP/2, HSTS, Exploits
   blocken und Websockets an; HSTS für Subdomains nie. Keine Wildcard-Namen.
+- **DNS-Abgleich mit Buttons:** fehlenden Rewrite anlegen, Rewrite auf NPM-Adresse aufs
+  Rewrite-Ziel richten, ausgeschalteten einschalten, verwaisten löschen – jeweils mit
+  Bestätigungsseite. Änderungen an Hosts und Rewrites lassen sich im Verlauf rückgängig
+  machen, solange der Eintrag noch so ist, wie ProxyKeep ihn hinterlassen hat.
 - Für ProxyKeep einen **eigenen NPM-Benutzer** ohne Administratorrechte anlegen: „Proxy
   Hosts“ und „Certificates“ verwalten, Sichtbarkeit „Alle Elemente“; „Access Lists“
   ansehen, wenn neue Hosts eine Access List bekommen sollen. Ein in der
