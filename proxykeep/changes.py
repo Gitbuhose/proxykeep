@@ -24,10 +24,12 @@ from proxykeep.runs import _dump, _params, db_now
 HOST_CREATE, HOST_DELETE = "host_create", "host_delete"
 REWRITE_ADD, REWRITE_UPDATE, REWRITE_DELETE = "rewrite_add", "rewrite_update", "rewrite_delete"
 RUNNING, OK, ERROR = "running", "ok", "error"
-# Longest a change can take in one request: create, read back, delete again (each at most
-# 40 s, plus a second sign-in), then one rewrite after another (each a list, a write and a
-# list, at most 20 s each). A row still `running` after this is from a process that ended.
-STALE = timedelta(minutes=10)
+# Longest a change can take in one request, with every NPM call at its 40 s deadline
+# (providers.call_deadline): list, create, list after a lost answer, two reads back and up to
+# ten more while NPM's nginx test runs, delete again, plus a second sign-in – about 11
+# minutes – then the rewrites (each a list, a write and a list, at most 20 s each) on a row
+# of their own. A row still `running` after this is from a process that ended.
+STALE = timedelta(minutes=15)
 
 
 @dataclass(frozen=True)

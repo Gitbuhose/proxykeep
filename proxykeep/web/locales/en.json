@@ -555,5 +555,6 @@
   "host.msg.taken": "{name} is already used by proxy host #{host} (created meanwhile) – nothing was sent to NPM.",
   "host.msg.adopted_bad": "NPM gave no usable answer; host #{host} with these names appeared afterwards, but it is not as sent or not running in nginx. ProxyKeep left it alone – check it in NPM.",
   "host.adopted": "NPM gave no usable answer; ProxyKeep found the new host #{host} afterwards and checked it.",
-  "host.outside_note": "Not under the configured domains: {names}"
+  "host.outside_note": "Not under the configured domains: {names}",
+  "host.msg.no_nginx_state": "NPM reported no nginx state for host #{host}."
 }

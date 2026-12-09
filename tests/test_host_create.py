@@ -247,6 +247,7 @@ def test_found_host_whose_nginx_test_never_ends_is_left_alone(site):
     npm.pending_reads = 100
     r = c.post("/hosts/new", data=fields(c))
     assert r.status_code == 502 and "ProxyKeep left it alone" in r.text and npm.host_deletes == []
+    assert "reported no nginx state" in r.text
 
 
 def test_refused_and_lost_finds_nothing(site):
@@ -369,7 +370,7 @@ def test_unfinished_change_shows_on_overview(site):
     cid = changes.start(engine, kind=changes.HOST_CREATE, subject="half.example.org", actor="admin")
     changes.set_npm_id(engine, cid, 77)
     with engine.begin() as conn:
-        conn.execute(update(change_action).values(started_at=utcnow() - timedelta(minutes=11)))
+        conn.execute(update(change_action).values(started_at=utcnow() - timedelta(minutes=16)))
     assert "look at host #77 in NPM" in c.get("/").text
     assert "look at host #77 in NPM" in c.get("/runs").text
 

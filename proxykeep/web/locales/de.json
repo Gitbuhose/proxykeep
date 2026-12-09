@@ -555,5 +555,6 @@
   "host.msg.taken": "{name} nutzt inzwischen Proxy Host #{host} – an den NPM wurde nichts geschickt.",
   "host.msg.adopted_bad": "Der NPM gab keine brauchbare Antwort; danach tauchte Host #{host} mit diesen Namen auf, er ist aber nicht wie geschickt oder läuft nicht in nginx. ProxyKeep hat ihn nicht angefasst – im NPM prüfen.",
   "host.adopted": "Der NPM gab keine brauchbare Antwort; ProxyKeep hat den neuen Host #{host} danach gefunden und geprüft.",
-  "host.outside_note": "Nicht unter den eingerichteten Domains: {names}"
+  "host.outside_note": "Nicht unter den eingerichteten Domains: {names}",
+  "host.msg.no_nginx_state": "Der NPM hat für Host #{host} keinen nginx-Zustand gemeldet."
 }

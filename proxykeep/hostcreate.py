@@ -347,7 +347,9 @@ def run(engine: Engine, open_npm: Callable[[], NpmClient], open_dns: Callable[[]
                 problem = ("host.msg.unreadable", {"status": read_error.status or "" if read_error else ""})
             else:
                 field_ = mismatch(host, checked.payload)
-                if host.nginx_online is not True:
+                if host.nginx_online is None:
+                    problem = ("host.msg.no_nginx_state", {})       # NPM never said (e.g. still testing)
+                elif host.nginx_online is not True:
                     problem = ("host.msg.nginx", {})
                 elif field_ is not None:
                     problem = ("host.msg.differs", {"field": field_})
