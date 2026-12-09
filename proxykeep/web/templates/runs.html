@@ -79,30 +79,4 @@
   </tbody>
 </table>
 </div>
-<h2 class="h5 mt-4 mb-2" id="changes">{{ t('changes.title') }}</h2>
-<p class="text-body-secondary small mb-3">{{ t('changes.intro') }}</p>
-<div class="table-responsive">
-<table class="table table-sm align-middle">
-  <thead><tr>
-    <th>#</th><th>{{ t('runs.kind') }}</th><th>{{ t('changes.subject') }}</th><th>{{ t('runs.started') }}</th>
-    <th>{{ t('runs.actor') }}</th><th>{{ t('runs.status') }}</th>
-  </tr></thead>
-  <tbody>
-  {% for c in changes %}
-    <tr>
-      <td>{{ c.id }}{% if c.parent_id %}<div class="small text-body-secondary">↳ {{ c.parent_id }}</div>{% endif %}</td>
-      <td>{{ t('change.kind.' ~ c.kind) }}</td>
-      <td class="small text-break">{{ c.subject }}{% if c.npm_host_id %} <span class="text-body-secondary">#{{ c.npm_host_id }}</span>{% endif %}
-        {% if c.after and c.after.answer %}<div class="text-body-secondary font-monospace">→ {{ c.after.answer }}</div>{% endif %}
-        {% if c.after and c.after.forward_host %}<div class="text-body-secondary font-monospace">→ {{ c.after.forward_scheme }}://{{ c.after.forward_host }}:{{ c.after.forward_port }}</div>{% endif %}</td>
-      <td class="small text-nowrap">{{ fmt_dt(c.started_at) }}</td>
-      <td class="small">{{ c.actor }}</td>
-      <td>{{ change_status(c, c.id in stale_changes) }}<div class="small text-body-secondary">{% if c.status == 'running' and c.id in stale_changes %}{{ t('change.unfinished', id=c.npm_host_id or '?') }}{% else %}{{ change_msg(c) }}{% endif %}</div></td>
-    </tr>
-  {% else %}
-    <tr><td colspan="6" class="text-body-secondary">{{ t('changes.none') }}</td></tr>
-  {% endfor %}
-  </tbody>
-</table>
-</div>
 {% endblock %}

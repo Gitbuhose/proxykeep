@@ -84,7 +84,7 @@ def test_create_with_rewrite(site):
     page = c.get(r.headers["location"]).text
     assert "fresh.example.org" in page and "#50" in page and 'id="change-result"' in page
     runs = c.get("/runs").text
-    assert 'id="changes"' in runs and "fresh.example.org" in runs
+    assert runs.count('id="changes"') == 1 and "fresh.example.org" in runs
 
 
 def test_without_certificate_tls_options_are_off(site):
