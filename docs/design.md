@@ -687,8 +687,11 @@ upload ProxyKeep can push the chain and the key to targets registered for this, 
 **Contract with the receiver** (general, so that other receivers can implement it):
 
 - The receiver runs a forced command (`restrict`, `from=` the address ProxyKeep connects
-  from – behind Docker's NAT that is the Docker host). ProxyKeep sends no command of its
-  own.
+  from – behind Docker's NAT that is the Docker host). ProxyKeep asks for the command
+  `false`: sshd runs the forced command instead; on a target without one, `false` reads
+  nothing and ends with exit 1 and no line, which is red ("answer not understood"), so the
+  key never reaches a shell (measured with OpenSSH: nothing written, writing to stdin
+  ends with a broken pipe).
 - ProxyKeep writes to stdin: PEM, first the chain with the leaf first, then exactly one
   unencrypted private key, within the limits above, then EOF.
 - The receiver checks (form, key fits, chain consistent, valid now, names fit, not
@@ -715,7 +718,15 @@ once the job ends.
 
 - **Library:** asyncssh (pure Python; needs only `cryptography` and `typing_extensions`,
   both already in the image). Only public-key authentication, no agent, no
-  `known_hosts` file, no forwarding; host key checked against the pinned key only.
+  `~/.ssh/config` (asyncssh reads it unless told not to), no `known_hosts` file, no
+  forwarding; host key checked against the pinned key only – asyncssh then offers only
+  that key's algorithms, so a target pinned to RSA works although the server prefers
+  Ed25519, and the other way round (measured). Scanning offers Ed25519 first: without a
+  list asyncssh takes RSA when a server has both (measured).
+- **Measured 2026-12-10** against OpenSSH with a receiver of this contract as forced command
+  (`restrict`, `from=`, `PermitRootLogin forced-commands-only`): new pair `ok`, same pair
+  `unchanged`, a shorter-lived pair and a pair for other names `refused` (red), a longer-lived
+  one `ok` again; files written 444/400.
 - **Tests:** an asyncssh server in the test suite as receiver (each line of the table,
   wrong host key, deadline, oversized or missing answer); the key must not appear in any
   log, row or answer.
