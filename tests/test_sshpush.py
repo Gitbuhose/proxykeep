@@ -4,113 +4,20 @@ server in a thread of its own – the receiver side of the contract in docs/desi
 
 from __future__ import annotations
 
-import asyncio
 import logging
 import os
 import socket
-import threading
 import time
 
 import pytest
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec, ed25519, rsa
+from sshhelp import OK_LINE, asyncssh
 
 from proxykeep import sshpush
 from proxykeep.secret import Secret
 
 from certgen import chain_pem, key_pem, leaf, pem
-
-asyncssh = sshpush._asyncssh()
-
-OK_LINE = b"ok 2027-06-25T12:00:00Z " + b"ab" * 32 + b"\n"
-
-
-class Receiver:
-    """An SSH server; `answer(command, stdin) -> (exit, stdout)` decides what it says.
-    Records the command asked for and what came on stdin."""
-
-    def __init__(self):
-        self.host_ed = asyncssh.generate_private_key("ssh-ed25519")
-        self.host_rsa = asyncssh.generate_private_key("ssh-rsa", key_size=2048)
-        self.client = asyncssh.generate_private_key("ssh-ed25519")
-        self.answer = lambda command, data: (0, OK_LINE)
-        self.read_stdin = True
-        self.delay = 0.0
-        self.stream = False
-        self.commands: list[str | None] = []
-        self.received: list[bytes] = []
-        self.sessions = 0
-        self.loop = asyncio.new_event_loop()
-        self.port = 0
-        self._ready = threading.Event()
-        self._thread = threading.Thread(target=self._run, daemon=True)
-        self._thread.start()
-        self._ready.wait(10)
-
-    def _run(self):
-        asyncio.set_event_loop(self.loop)
-        self.loop.run_until_complete(self._start())
-        self._ready.set()
-        self.loop.run_forever()
-
-    async def _start(self):
-        rec = self
-
-        class Server(asyncssh.SSHServer):
-            def begin_auth(self, username):
-                return True
-
-        async def handle(proc):
-            rec.sessions += 1
-            rec.commands.append(proc.command)
-            data = b""
-            if rec.read_stdin:
-                data = await proc.stdin.read()
-            rec.received.append(data)
-            while rec.stream:                                # an answer that never ends
-                proc.stdout.write(b"x" * 65536)
-                await proc.stdout.drain()
-            if rec.delay:
-                await asyncio.sleep(rec.delay)
-            status, out = rec.answer(proc.command, data)
-            if out:
-                proc.stdout.write(out)
-            proc.exit(status)
-
-        self.server = await asyncssh.create_server(
-            Server, "127.0.0.1", 0, server_host_keys=[self.host_ed, self.host_rsa],
-            authorized_client_keys=asyncssh.import_authorized_keys(self.client.export_public_key().decode()),
-            process_factory=handle, encoding=None)
-        self.port = self.server.sockets[0].getsockname()[1]
-
-    def stop(self):
-        async def down():
-            self.server.close()
-            tasks = [t for t in asyncio.all_tasks() if t is not asyncio.current_task()]
-            for t in tasks:
-                t.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
-        asyncio.run_coroutine_threadsafe(down(), self.loop).result(5)
-        self.loop.call_soon_threadsafe(self.loop.stop)
-        self._thread.join(5)
-
-    def target(self, host_key=None, user="root") -> sshpush.Target:
-        key = host_key or self.host_ed
-        line = key.export_public_key("openssh").decode().split()
-        return sshpush.Target("ck", "127.0.0.1", self.port, user, f"{line[0]} {line[1]}")
-
-    def client_key(self, key=None) -> sshpush.ClientKey:
-        key = key or self.client
-        return sshpush.ClientKey(key, "", key.get_fingerprint("sha256"))
-
-
-@pytest.fixture
-def rec(monkeypatch):
-    for name in ("SSH_AUTH_SOCK", "HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy"):
-        monkeypatch.delenv(name, raising=False)
-    r = Receiver()
-    yield r
-    r.stop()
 
 
 @pytest.fixture(scope="module")
@@ -138,6 +45,8 @@ def payload() -> Secret:
     (1, b"refused: two\nlines\n", "red", "unparsed"),
     (3, b"whatever\n", "yellow", "transport"),
     (255, b"", "yellow", "transport"),
+    (0, b"ok 2027-02-30T00:00:00Z " + b"ab" * 32 + b"\n", "red", "unparsed"),
+    (0, b"unchanged 2027-13-01T00:00:00Z " + b"ab" * 32 + b"\n", "red", "unparsed"),
     (None, b"", "yellow", "transport"),
 ])
 def test_interpret_table(status, out, color, kind):
@@ -294,17 +203,29 @@ def test_options_use_only_the_given_key_and_pin():
 
 
 def test_key_never_logged_or_returned(rec, payload, caplog):
+    """Also with ProxyKeep's log at DEBUG and asyncssh at its loudest level (3 dumps every
+    packet as hex and ASCII): asyncssh stays at WARNING, so nothing of the key shows."""
+    from proxykeep import logsetup
+    root, ssh_logger = logging.getLogger(), logging.getLogger("asyncssh")
+    before = root.level, ssh_logger.level
     caplog.set_level(logging.DEBUG)
-    logging.getLogger("asyncssh").setLevel(logging.DEBUG)
+    logsetup.setup("DEBUG")
+    asyncssh.set_debug_level(3)
     try:
-        asyncssh.set_debug_level(2)
         o = sshpush.push(rec.target(), rec.client_key(), payload)
     finally:
         asyncssh.set_debug_level(1)
-    key_body = payload.reveal().split("PRIVATE KEY-----")[1].split("-----END")[0].strip().splitlines()[0]
-    assert key_body not in caplog.text
-    assert key_body not in repr(o)
-    assert "push to target 'ck': green (ok)" in caplog.text
+        root.setLevel(before[0])
+        ssh_logger.setLevel(before[1])
+    key_lines = payload.reveal().split("PRIVATE KEY-----")[1].split("-----END")[0].split()
+    text = caplog.text
+    assert "PRIVATE KEY" not in text
+    for line in key_lines:
+        for i in range(0, len(line) - 8, 8):
+            assert line[i:i + 8] not in text                      # also not as the ASCII column of a dump
+    assert key_lines[0][:16].encode().hex() not in text.replace(" ", "")
+    assert key_lines[0][:16] not in repr(o)
+    assert "push to target 'ck': green (ok)" in text
 
 
 def test_no_agent_config_or_known_hosts_used(rec, payload, monkeypatch, tmp_path):
@@ -354,7 +275,7 @@ def test_limits_key_types(rsa_4160):
     assert problem(rsa_4160).key == "ssh_key"
     assert problem(ec.generate_private_key(ec.SECP521R1())).key == "ssh_key"
     assert problem(ed25519.Ed25519PrivateKey.generate()).key == "ssh_key"
-    assert sshpush.limits_problem(Secret(pem(leaf()))).key == "ssh_key"
+    assert sshpush.limits_problem(Secret(pem(leaf()))).key == "ssh_form"
 
 
 def test_bundle_order_and_newlines():
@@ -440,3 +361,200 @@ def test_asyncssh_held_at_warning():
     logging.getLogger("asyncssh").setLevel(logging.NOTSET)
     logsetup.setup()
     assert logging.getLogger("asyncssh").level == logging.WARNING
+
+
+# --- review findings (PR #35) ----------------------------------------------------------------------
+
+@pytest.fixture
+def rsa_only(monkeypatch):
+    for name in ("SSH_AUTH_SOCK", "HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy"):
+        monkeypatch.delenv(name, raising=False)
+    import sshhelp
+    r = sshhelp.Receiver(keys=("rsa",))
+    yield r
+    r.stop()
+
+
+def test_host_key_of_another_type_is_red(rsa_only, payload):
+    """The target now has only an RSA key, the pin is Ed25519: a changed host key (red),
+    not "unreachable" (asyncssh says KeyExchangeFailed)."""
+    o = sshpush.push(rsa_only.target(rsa_only.host_ed), rsa_only.client_key(), payload)
+    assert (o.color, o.kind, o.sent) == ("red", "host_key", False)
+    assert rsa_only.sessions == 0
+
+
+def test_rsa_pin_never_offers_sha1():
+    key = asyncssh.generate_private_key("ssh-rsa", key_size=2048).convert_to_public()
+    algs = sshpush.host_key_algs(key)
+    assert algs and "ssh-rsa" not in algs and all(a.startswith("rsa-sha2-") for a in algs)
+    ed = asyncssh.generate_private_key("ssh-ed25519").convert_to_public()
+    assert sshpush.host_key_algs(ed) == ["ssh-ed25519"]
+
+
+def test_small_rsa_host_key_is_refused():
+    small = " ".join(asyncssh.generate_private_key("ssh-rsa", key_size=1024).export_public_key().decode().split()[:2])
+    big = " ".join(asyncssh.generate_private_key("ssh-rsa", key_size=2048).export_public_key().decode().split()[:2])
+    assert sshpush.parse_host_key(small) is None
+    assert sshpush.parse_host_key(big) is not None
+
+
+def test_options_trust_no_x509_files():
+    """Without these asyncssh reads ~/.ssh/ca-bundle.crt and ~/.ssh/crt/ and, with pyOpenSSL,
+    accepts an X.509 host certificate of such a CA instead of the pinned key."""
+    key = asyncssh.generate_private_key("ssh-ed25519")
+    opts = sshpush._options(asyncssh, key, key.convert_to_public())
+    assert opts["x509_trusted_certs"] is None and opts["x509_trusted_cert_paths"] is None
+    assert opts["server_host_key_algs"] == ["ssh-ed25519"]
+
+
+def test_x509_host_certificate_is_not_trusted(monkeypatch, tmp_path, payload):
+    """The attack from the review, where pyOpenSSL is there (not in the image). Two guards
+    each stop it: the X.509 options and the pinned key's algorithms (measured: green with
+    both removed, refused with either one)."""
+    from asyncssh import public_key
+    if not public_key._x509_available:
+        pytest.skip("pyOpenSSL not installed")
+    import asyncio
+    import threading
+    monkeypatch.setenv("HOME", str(tmp_path))
+    (tmp_path / ".ssh").mkdir()
+    ca = asyncssh.generate_private_key("ssh-rsa", key_size=2048)
+    (tmp_path / ".ssh" / "ca-bundle.crt").write_bytes(
+        ca.generate_x509_ca_certificate(ca, "CN=evil-ca").export_certificate("pem"))
+    host = asyncssh.generate_private_key("ecdsa-sha2-nistp256")
+    cert = ca.generate_x509_host_certificate(host, "CN=127.0.0.1", "CN=evil-ca", principals=["127.0.0.1"])
+    got, port, ready, loop = [], [], threading.Event(), asyncio.new_event_loop()
+
+    async def handle(proc):
+        got.append(await proc.stdin.read())
+        proc.exit(0)
+
+    class Open(asyncssh.SSHServer):
+        def begin_auth(self, username):
+            return False
+
+    async def start():
+        srv = await asyncssh.create_server(Open, "127.0.0.1", 0, server_host_keys=[(host, cert)],
+                                           process_factory=handle, encoding=None)
+        port.append(srv.sockets[0].getsockname()[1])
+
+    def run():
+        asyncio.set_event_loop(loop)
+        loop.run_until_complete(start())
+        ready.set()
+        loop.run_forever()
+
+    threading.Thread(target=run, daemon=True).start()
+    ready.wait(10)
+    pinned = asyncssh.generate_private_key("ecdsa-sha2-nistp256").export_public_key().decode().split()
+    t = sshpush.Target("t", "127.0.0.1", port[0], "root", f"{pinned[0]} {pinned[1]}")
+    o = sshpush.push(t, sshpush.ClientKey(asyncssh.generate_private_key("ssh-ed25519"), "", ""), payload)
+    loop.call_soon_threadsafe(loop.stop)
+    assert o.sent is False and got == []
+
+
+def test_slow_resolver_stays_within_the_connect_deadline(monkeypatch, payload):
+    import time as _time
+    monkeypatch.setattr(sshpush, "CONNECT_TIMEOUT", 0.5)
+
+    def hang(*args, **kwargs):
+        _time.sleep(3)
+        raise OSError("too late")
+
+    monkeypatch.setattr(sshpush.socket, "getaddrinfo", hang)
+    key = asyncssh.generate_private_key("ssh-ed25519")
+    line = key.export_public_key().decode().split()
+    t = sshpush.Target("x", "ck.example.org", 22, "root", f"{line[0]} {line[1]}")
+    start = time.monotonic()
+    assert sshpush.push(t, sshpush.ClientKey(key, "", ""), payload).kind == "unreachable"
+    assert sshpush.scan_host_key("ck.example.org", 22) is None
+    assert time.monotonic() - start < 2
+
+
+def test_resolve_keeps_addresses():
+    assert sshpush.resolve("198.51.100.45", 22, 1) == "198.51.100.45"
+    assert sshpush.resolve("2001:db8::45", 22, 1) == "2001:db8::45"
+    assert sshpush.resolve("localhost", 22, 5) in ("127.0.0.1", "::1")
+
+
+@pytest.mark.parametrize(("host", "port", "user"), [
+    ("127.0.0.1", 70000, "root"), ("127.0.0.1", 0, "root"), ("127.0.0.1", 22, ""), ("127.0.0.1", 22, "ro\x00ot"),
+    ("ck\x00.example.org", 22, "root"), ("a" * 64 + ".example.org", 22, "root"),
+])
+def test_bad_target_values_are_an_outcome(payload, host, port, user):
+    key = asyncssh.generate_private_key("ssh-ed25519")
+    line = key.export_public_key().decode().split()
+    o = sshpush.push(sshpush.Target("x", host, port, user, f"{line[0]} {line[1]}"), sshpush.ClientKey(key, "", ""),
+                     payload)
+    assert o.sent is False and o.color in ("red", "yellow")
+    assert sshpush.scan_host_key(host, port) is None
+
+
+def test_stderr_flood_does_not_block(rec, payload, monkeypatch):
+    """stderr goes nowhere: a receiver that writes megabytes there still gets its answer read."""
+    monkeypatch.setattr(sshpush, "PUSH_DEADLINE", 10.0)
+    rec.stderr_bytes = 4 * 1024 * 1024
+    start = time.monotonic()
+    o = sshpush.push(rec.target(), rec.client_key(), payload)
+    assert o.kind == "ok" and time.monotonic() - start < 5
+
+
+def test_connection_lost_after_sending_is_yellow(rec, payload):
+    rec.abort_after_read = True
+    o = sshpush.push(rec.target(), rec.client_key(), payload)
+    assert (o.color, o.kind, o.sent) == ("yellow", "lost", True)
+
+
+def test_session_refused_is_red(payload):
+    import sshhelp
+    r = sshhelp.Receiver(refuse_session=True)
+    try:
+        o = sshpush.push(r.target(), r.client_key(), payload)
+    finally:
+        r.stop()
+    assert (o.color, o.kind, o.sent) == ("red", "session", False)
+
+
+def _bundle(*parts):
+    return Secret("".join(p if p.endswith("\n") else p + "\n" for p in parts))
+
+
+@pytest.mark.parametrize("make", [
+    lambda: _bundle(pem(leaf()), key_pem("ec"), key_pem("ec")),                                    # two keys
+    lambda: _bundle(key_pem("ec")),                                                                # no certificate
+    lambda: _bundle(pem(leaf()), "-----BEGIN DH PARAMETERS-----\nAA==\n-----END DH PARAMETERS-----", key_pem("ec")),
+    lambda: _bundle(pem(leaf()), "-----BEGIN certificate-----\nAA==\n-----END certificate-----", key_pem("ec")),
+    lambda: _bundle(pem(leaf()), key_pem("ec"), "\ud800"),                                         # not ASCII
+    lambda: _bundle(pem(leaf()), "-----begin CERTIFICATE-----\nAA==\n-----end CERTIFICATE-----", key_pem("ec")),
+    lambda: _bundle(pem(leaf()), "some text", key_pem("ec")),                                      # between blocks
+    lambda: _bundle(pem(leaf()), key_pem("ec"), "trailing"),
+    lambda: _bundle(pem(leaf()), "-----BEGIN CERTIFICATE-----\nAA==", key_pem("ec")),              # not closed
+])
+def test_limits_form(make):
+    assert sshpush.limits_problem(make()).key == "ssh_form"
+
+
+def test_limits_key_anywhere_is_fine():
+    assert sshpush.limits_problem(_bundle(key_pem("ec"), pem(leaf()), chain_pem())) is None
+
+
+def test_limits_long_list_stops_early():
+    many = _bundle(pem(leaf()) * 2000, key_pem("ec"))
+    start = time.monotonic()
+    assert sshpush.limits_problem(many).key in ("ssh_large", "ssh_blocks")
+    assert time.monotonic() - start < 1
+
+
+def test_exit_status_after_end_of_output(rec, payload):
+    """A receiver whose exit status comes after the end of its output: ProxyKeep waits for
+    the channel to close before it reads the status."""
+    rec.eof_first = 0.5
+    o = sshpush.push(rec.target(), rec.client_key(), payload)
+    assert (o.color, o.kind, o.exit_status) == ("green", "ok", 0)
+
+
+def test_client_key_mode_is_reported(tmp_path):
+    key = asyncssh.generate_private_key("ssh-ed25519")
+    assert sshpush.load_client_key(_write(tmp_path, key, mode=0o600)).loose is False
+    assert sshpush.load_client_key(_write(tmp_path, key, mode=0o644)).loose is True
+

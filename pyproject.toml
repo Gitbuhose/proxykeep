@@ -13,7 +13,7 @@ dependencies = [
     "sqlalchemy>=2.0,<3",
     "httpx>=0.27",
     "cryptography>=42",   # certificate checks (stage 1); wheels for amd64 and arm64
-    "asyncssh>=2.14",     # stage 3b: push to SSH targets; pure Python on top of cryptography
+    "asyncssh>=2.24",     # stage 3b: push to SSH targets; pure Python on top of cryptography
 ]
 
 [project.optional-dependencies]
@@ -24,7 +24,8 @@ web = [
     "opentelemetry-api!=1.46.0",
 ]
 mysql = ["pymysql>=1.1"]   # pure Python, nothing to compile in the slim image
-dev = ["pytest>=8", "ruff>=0.6", "uv>=0.5", "pyyaml>=6"]   # uv: tools/lock.py; pyyaml: workflow tests
+dev = ["pytest>=8", "ruff>=0.6", "uv>=0.5", "pyyaml>=6", "pyopenssl>=24"]   # uv: tools/lock.py; pyyaml: workflow tests;
+#                                         pyopenssl: the X.509 host certificate test of stage 3b
 
 [project.scripts]
 proxykeep = "proxykeep.cli:main"

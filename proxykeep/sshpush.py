@@ -14,18 +14,26 @@ holds the client side:
 
 ProxyKeep asks the receiver for the command `false`. With a forced command sshd runs the
 forced command instead; a target without one runs `false`, which reads nothing and ends with
-exit 1 and no line – red, "answer not understood" – so the key never reaches a shell.
+exit 1 and no line – red, "answer not understood" – so the key never reaches a shell. That
+relies on the target's login shell running the command it is given (`sh -c false`); a
+target whose shell ignores the command and reads stdin instead (some appliance CLIs) must
+have the forced command.
 
 The connection uses public-key authentication with the given key only: no agent, no
-`~/.ssh/config`, no `known_hosts` file, no forwarding. Each call opens its own connection;
-nothing is retried. The key is held in memory for the call only and never logged.
+`~/.ssh/config`, no `known_hosts` file, no X.509 trust files, no forwarding; the host key
+must be the pinned one, offered with the pinned key's algorithms only (never SHA-1 RSA).
+Each call opens its own connection; nothing is retried. The key is held in memory for the
+call only and never logged.
 """
 
 from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import re
+import socket
+import threading
 import warnings
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -52,10 +60,13 @@ REMOTE_COMMAND = "false"        # see the module docstring
 # asyncssh takes RSA when the server has RSA and Ed25519 keys (measured)
 SCAN_ALGS = ("ssh-ed25519", "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521",
              "rsa-sha2-512", "rsa-sha2-256")
+HOST_KEY_TYPES = ("ssh-ed25519", "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521", "ssh-rsa")
+MIN_HOST_RSA = 2048
+PEM_KEY_LABELS = ("PRIVATE KEY", "RSA PRIVATE KEY", "EC PRIVATE KEY")   # what the receiver takes
 
 GREEN, RED, YELLOW = "green", "red", "yellow"
 
-ANY_BEGIN_RE = re.compile(r"-----BEGIN [A-Z0-9 ]{1,40}-----")
+BEGIN_RE = re.compile(r"-----BEGIN ([^\r\n-]{0,64})-----")
 OK_RE = re.compile(r"(ok|unchanged) (\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ) ([0-9a-f]{64})")
 RETRY_PREFIXES = {1: "refused: no complete input within ", 2: "error: installing did not finish within "}
 ANSWER_PREFIXES = {1: "refused: ", 2: "error: "}
@@ -92,24 +103,48 @@ def _key_ok(key) -> bool:
     return False
 
 
+def _blocks(text: str) -> list[str] | None:
+    """The labels of the PEM blocks in order, or None if anything but white space stands
+    between them (an unclosed block included), as the receiver requires. Linear: each block
+    is searched from where the last one ended."""
+    labels: list[str] = []
+    pos = 0
+    while (m := BEGIN_RE.search(text, pos)) is not None:
+        end_marker = f"-----END {m.group(1)}-----"
+        end = text.find(end_marker, m.end())
+        if text[pos:m.start()].strip() or end < 0:
+            return None
+        labels.append(m.group(1))
+        pos = end + len(end_marker)
+    return labels if not text[pos:].strip() else None
+
+
 def limits_problem(payload: Secret) -> Problem | None:
-    """The receiver's limits, so a pair it must refuse is not sent: size, number of PEM
-    blocks and certificates, key type and size."""
-    text = payload.reveal()
-    if len(text.encode("utf-8")) > MAX_BUNDLE:
+    """The receiver's limits, so a pair it must refuse is not sent: size, the form (only
+    certificates and exactly one unencrypted private key, at least one certificate), the
+    number of PEM blocks, key type and size."""
+    try:
+        data = payload.reveal().encode("ascii")
+    except UnicodeEncodeError:
+        return Problem("ssh_form")
+    if len(data) > MAX_BUNDLE:
         return Problem("ssh_large", {"max": MAX_BUNDLE // 1024})
-    # with exactly one key (checked below) at most 9 blocks means at most 8 certificates
-    if len(ANY_BEGIN_RE.findall(text)) > MAX_BLOCKS:
+    text = data.decode("ascii")
+    labels = _blocks(text)
+    if labels is None:
+        return Problem("ssh_form")
+    if len(labels) > MAX_BLOCKS:         # one key, so at most 8 certificates
         return Problem("ssh_blocks", {"blocks": MAX_BLOCKS, "certs": MAX_CERTS})
-    m = re.search(r"-----BEGIN ([A-Z ]{0,10}PRIVATE KEY)-----", text)
-    if not m:
-        return Problem("ssh_key")
-    end_marker = f"-----END {m.group(1)}-----"
-    end = text.find(end_marker, m.end())
+    keys = [label for label in labels if label in PEM_KEY_LABELS]
+    if len(keys) != 1 or len(labels) < 2 or labels.count("CERTIFICATE") + 1 != len(labels):
+        return Problem("ssh_form")
+    begin = f"-----BEGIN {keys[0]}-----"
+    end_marker = f"-----END {keys[0]}-----"
+    start, end = text.find(begin), text.find(end_marker)
     key = None
-    if end >= 0:
+    if 0 <= start < end:
         try:
-            key = serialization.load_pem_private_key(text[m.start():end + len(end_marker)].encode("ascii"),
+            key = serialization.load_pem_private_key(text[start:end + len(end_marker)].encode("ascii"),
                                                      password=None)
         except Exception:  # noqa: BLE001 - never the key in a message
             key = None
@@ -134,6 +169,7 @@ class ClientKey:
     key: object = None            # asyncssh.SSHKey; repr hides it
     public: str = ""              # OpenSSH line for authorized_keys
     fingerprint: str = ""
+    loose: bool = False           # group or others may read the file (a warning, not an error)
 
     def __repr__(self) -> str:
         return f"ClientKey({self.fingerprint})"
@@ -146,6 +182,7 @@ def load_client_key(path: str | None) -> ClientKey:
     try:
         with open(path, "rb") as fh:
             data = fh.read(64 * 1024)
+            loose = bool(os.fstat(fh.fileno()).st_mode & 0o077)
     except OSError:
         raise ClientKeyError("unreadable") from None
     try:
@@ -160,7 +197,7 @@ def load_client_key(path: str | None) -> ClientKey:
     if key.get_algorithm() != "ssh-ed25519":
         raise ClientKeyError("type")
     public = key.export_public_key("openssh").decode("ascii").split()
-    return ClientKey(key, f"{public[0]} {public[1]} proxykeep", key.get_fingerprint("sha256"))
+    return ClientKey(key, f"{public[0]} {public[1]} proxykeep", key.get_fingerprint("sha256"), loose)
 
 
 def parse_host_key(text: str):
@@ -174,7 +211,9 @@ def parse_host_key(text: str):
         key = asyncssh.import_public_key(text)
     except Exception:  # noqa: BLE001
         return None
-    if key.get_algorithm() not in SCAN_ALGS and key.get_algorithm() != "ssh-rsa":
+    if key.get_algorithm() not in HOST_KEY_TYPES:
+        return None
+    if key.get_algorithm() == "ssh-rsa" and key.pyca_key.key_size < MIN_HOST_RSA:
         return None
     canon = key.export_public_key("openssh").decode("ascii").split()
     return f"{canon[0]} {canon[1]}", key.get_fingerprint("sha256")
@@ -194,8 +233,8 @@ class Target:
 @dataclass(frozen=True)
 class Outcome:
     color: str                    # green | red | yellow
-    kind: str                     # see KIND_* in the interface: ok, unchanged, refused, error, retry,
-    #                               unparsed, transport, timeout, lost, unreachable, host_key, auth, client_key
+    kind: str                     # ok, unchanged, refused, error, retry, unparsed, transport, timeout, lost,
+    #                               unreachable, host_key, auth, session, target
     line: str = ""                # the receiver's line, cleaned
     exit_status: int | None = None
     not_after: datetime | None = None
@@ -204,7 +243,7 @@ class Outcome:
     @property
     def sent(self) -> bool:
         """Whether the key may have reached the target."""
-        return self.kind not in ("unreachable", "host_key", "auth", "client_key")
+        return self.kind not in ("unreachable", "host_key", "auth", "session", "target")
 
 
 def clean_line(raw: bytes) -> str:
@@ -225,7 +264,10 @@ def interpret(exit_status: int | None, raw: bytes) -> Outcome:
         m = OK_RE.fullmatch(line)
         if not m:
             return Outcome(RED, "unparsed", line, exit_status)
-        not_after = datetime.strptime(m.group(2), "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=UTC)
+        try:
+            not_after = datetime.strptime(m.group(2), "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=UTC)
+        except ValueError:                   # e.g. 2027-02-30
+            return Outcome(RED, "unparsed", line, exit_status)
         return Outcome(GREEN, m.group(1), line, 0, not_after, m.group(3))
     if line.startswith(RETRY_PREFIXES[exit_status]):
         return Outcome(YELLOW, "retry", line, exit_status)
@@ -236,15 +278,53 @@ def interpret(exit_status: int | None, raw: bytes) -> Outcome:
 
 # --- connecting ------------------------------------------------------------------------------------
 
+def host_key_algs(pinned) -> list[str]:
+    """The algorithms offered for the pinned key: the target is asked for exactly that key
+    (a server with RSA and Ed25519 keys shows the pinned one, measured), and RSA never with
+    SHA-1."""
+    return [a for a in (x.decode("ascii") for x in pinned.sig_algorithms) if a in SCAN_ALGS]
+
+
 def _options(asyncssh, client_key, pinned) -> dict:
     return dict(
-        # known_hosts holds only the pinned key; asyncssh then offers only its algorithms, so a
-        # target pinned to RSA is not refused for showing Ed25519 first (measured)
-        client_keys=[client_key], known_hosts=([pinned], [], []),
+        client_keys=[client_key], known_hosts=([pinned], [], []), server_host_key_algs=host_key_algs(pinned),
+        # without these asyncssh reads ~/.ssh/ca-bundle.crt and ~/.ssh/crt/ (HOME is /data in the
+        # image) and, with pyOpenSSL installed, accepts an X.509 host certificate from such a CA
+        # instead of the pinned key (measured in review)
+        x509_trusted_certs=None, x509_trusted_cert_paths=None,
         config=None, agent_path=None, agent_forwarding=False, password=None, kbdint_auth=False,
         gss_auth=False, host_based_auth=False, preferred_auth="publickey", ignore_encrypted=True,
         connect_timeout=CONNECT_TIMEOUT, keepalive_interval=0,
     )
+
+
+def resolve(host: str, port: int, timeout: float) -> str | None:
+    """The first address of `host`, within `timeout`. asyncssh resolves in the event loop's
+    thread pool, outside its connect deadline, and asyncio.run() waits for that thread at
+    the end (measured: a resolver hanging 12 s held push and scan 12 s). Here the lookup
+    runs in a daemon thread that is left behind if it hangs."""
+    try:
+        return socket.inet_pton(socket.AF_INET6 if ":" in host else socket.AF_INET, host) and host
+    except (OSError, ValueError):
+        pass
+    result: list = []
+
+    def look() -> None:
+        try:
+            result.append(socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)[0][4][0])
+        except (OSError, UnicodeError, ValueError):
+            result.append(None)
+
+    worker = threading.Thread(target=look, name="proxykeep-resolve", daemon=True)
+    worker.start()
+    worker.join(timeout)
+    return result[0] if result else None
+
+
+def _target_problem(target: Target) -> bool:
+    """Values asyncssh would raise on instead of failing (checked again where targets are saved)."""
+    return not (1 <= target.port <= 65535 and target.user and target.user.isascii() and target.user.isprintable()
+                and target.host and target.host.isascii() and target.host.isprintable())
 
 
 async def _read_capped(stream) -> bytes:
@@ -257,26 +337,35 @@ async def _read_capped(stream) -> bytes:
     return data
 
 
-async def _push(target: Target, client_key: ClientKey, payload: Secret) -> Outcome:
+async def _push(target: Target, client_key: ClientKey, payload: Secret, address: str) -> Outcome:
     asyncssh = _asyncssh()
     try:
         pinned = asyncssh.import_public_key(target.host_key)
     except Exception:  # noqa: BLE001 - a broken row: treated like a wrong key
         return Outcome(RED, "host_key")
+    if not host_key_algs(pinned):
+        return Outcome(RED, "host_key")
+    if _target_problem(target):
+        return Outcome(RED, "target")
     sent = False
     try:
         async with asyncio.timeout(PUSH_DEADLINE):
             try:
-                conn = await asyncssh.connect(target.host, target.port, username=target.user,
+                conn = await asyncssh.connect(address, target.port, username=target.user,
                                               **_options(asyncssh, client_key.key, pinned))
             except asyncssh.HostKeyNotVerifiable:
                 return Outcome(RED, "host_key")
+            except asyncssh.KeyExchangeFailed:
+                return Outcome(RED, "host_key")     # the target has no key of the pinned type (any more)
             except asyncssh.PermissionDenied:
                 return Outcome(RED, "auth")
-            except (OSError, asyncssh.Error, TimeoutError):
+            except (OSError, asyncssh.Error, TimeoutError, ValueError):
                 return Outcome(YELLOW, "unreachable")
             async with conn:
-                proc = await conn.create_process(REMOTE_COMMAND, encoding=None, stderr=asyncssh.DEVNULL)
+                try:
+                    proc = await conn.create_process(REMOTE_COMMAND, encoding=None, stderr=asyncssh.DEVNULL)
+                except asyncssh.ChannelOpenError:
+                    return Outcome(RED, "session")  # signed in, but no session for this key
                 sent = True
                 try:
                     proc.stdin.write(payload.reveal().encode("utf-8"))
@@ -297,7 +386,11 @@ async def _push(target: Target, client_key: ClientKey, payload: Secret) -> Outco
 
 def push(target: Target, client_key: ClientKey, payload: Secret) -> Outcome:
     """One push, blocking; call it from a worker thread (no running event loop)."""
-    outcome = asyncio.run(_push(target, client_key, payload))
+    address = resolve(target.host, target.port, CONNECT_TIMEOUT) if not _target_problem(target) else target.host
+    if address is None:
+        outcome = Outcome(YELLOW, "unreachable")
+    else:
+        outcome = asyncio.run(_push(target, client_key, payload, address))
     log.info("push to target %r: %s (%s)", target.name, outcome.color, outcome.kind)
     return outcome
 
@@ -313,8 +406,11 @@ async def _scan(host: str, port: int) -> Scanned | None:
     try:
         async with asyncio.timeout(CONNECT_TIMEOUT + 1):
             key = await asyncssh.get_server_host_key(host, port, config=None,
-                                                     server_host_key_algs=list(SCAN_ALGS))
-    except (OSError, asyncssh.Error, TimeoutError):
+                                                     server_host_key_algs=list(SCAN_ALGS),
+                                                     options=asyncssh.SSHClientConnectionOptions(
+                                                         x509_trusted_certs=None, x509_trusted_cert_paths=None,
+                                                         config=None))
+    except (OSError, asyncssh.Error, TimeoutError, ValueError):
         return None
     if key is None:
         return None
@@ -324,4 +420,7 @@ async def _scan(host: str, port: int) -> Scanned | None:
 
 def scan_host_key(host: str, port: int) -> Scanned | None:
     """The host key a target shows now, for the person to confirm; None if unreachable."""
-    return asyncio.run(_scan(host, port))
+    if not 1 <= port <= 65535:
+        return None
+    address = resolve(host, port, CONNECT_TIMEOUT)
+    return asyncio.run(_scan(address, port)) if address else None
