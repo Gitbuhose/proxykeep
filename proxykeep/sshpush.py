@@ -47,7 +47,8 @@ from proxykeep.secret import Secret
 
 log = logging.getLogger("proxykeep.sshpush")
 
-CONNECT_TIMEOUT = 5.0           # TCP, key exchange and authentication
+CONNECT_TIMEOUT = 5.0           # TCP, key exchange and authentication, per address
+CONNECT_BUDGET = 10.0           # all addresses (and a follow-up scan) together: 65 s stay for the receiver
 PUSH_DEADLINE = 75.0            # the whole push: the receiver may take 30 s + 30 s
 MAX_BUNDLE = 64 * 1024          # bytes on stdin
 MAX_BLOCKS = 9                  # PEM blocks (certificates + key)
@@ -348,10 +349,14 @@ async def _read_capped(stream) -> bytes:
 async def _other_host_key(asyncssh, address: str, port: int, pinned) -> bool:
     """After a connection that ended during the key exchange: does the target show another
     key now? Both sides abort a failed key exchange at once, so asyncssh reports either
-    KeyExchangeFailed or ConnectionLost (measured in review: 5 of 60). Nothing was sent."""
-    scanned = await _scan_one(asyncssh, address, port)
+    KeyExchangeFailed or ConnectionLost (measured in review: 5 of 60). First ask for the
+    pinned key's type: if the target shows the pinned key, nothing changed (a passing drop).
+    Only if it has no key of that type, a key of another type means a changed host key."""
     canon = " ".join(pinned.export_public_key("openssh").decode("ascii").split()[:2])
-    return scanned is not None and scanned.host_key != canon
+    same_type = await _scan_one(asyncssh, address, port, host_key_algs(pinned))
+    if same_type is not None:
+        return same_type.host_key != canon
+    return await _scan_one(asyncssh, address, port) is not None
 
 
 async def _push(target: Target, client_key: ClientKey, payload: Secret, addresses: list[str]) -> Outcome:
@@ -368,22 +373,31 @@ async def _push(target: Target, client_key: ClientKey, payload: Secret, addresse
     try:
         async with asyncio.timeout(PUSH_DEADLINE):
             conn = None
+            loop = asyncio.get_running_loop()
+            budget = loop.time() + CONNECT_BUDGET
             for address in addresses:
-                try:
-                    conn = await asyncssh.connect(address, target.port, username=target.user,
-                                                  **_options(asyncssh, client_key.key, pinned))
+                remaining = budget - loop.time()
+                if remaining <= 0:
                     break
-                except asyncssh.HostKeyNotVerifiable:
-                    return Outcome(RED, "host_key")
-                except asyncssh.KeyExchangeFailed:
-                    return Outcome(RED, "host_key")     # the target has no key of the pinned type (any more)
-                except asyncssh.PermissionDenied:
-                    return Outcome(RED, "auth")
-                except (asyncssh.ConnectionLost, asyncssh.DisconnectError):
-                    if await _other_host_key(asyncssh, address, target.port, pinned):
-                        return Outcome(RED, "host_key")
-                except (OSError, asyncssh.Error, TimeoutError, ValueError):
-                    pass                                # the next address, if any
+                try:
+                    async with asyncio.timeout(remaining):
+                        try:
+                            conn = await asyncssh.connect(address, target.port, username=target.user,
+                                                          **_options(asyncssh, client_key.key, pinned))
+                            break
+                        except asyncssh.HostKeyNotVerifiable:
+                            return Outcome(RED, "host_key")
+                        except asyncssh.KeyExchangeFailed:
+                            return Outcome(RED, "host_key")    # no key of the pinned type (any more)
+                        except asyncssh.PermissionDenied:
+                            return Outcome(RED, "auth")
+                        except (asyncssh.ConnectionLost, asyncssh.DisconnectError):
+                            if await _other_host_key(asyncssh, address, target.port, pinned):
+                                return Outcome(RED, "host_key")
+                        except (OSError, asyncssh.Error, ValueError):
+                            pass                               # the next address, if any
+                except TimeoutError:
+                    pass                                       # this address took its share of the budget
             if conn is None:
                 return Outcome(YELLOW, "unreachable")
             async with conn:
@@ -426,14 +440,14 @@ class Scanned:
     fingerprint: str              # SHA256:…
 
 
-async def _scan_one(asyncssh, address: str, port: int) -> Scanned | None:
+async def _scan_one(asyncssh, address: str, port: int, algs: list[str] | None = None) -> Scanned | None:
     try:
         async with asyncio.timeout(CONNECT_TIMEOUT + 1):
             # no client key at all (without client_keys=None asyncssh opens ~/.ssh/id_* – HOME is
             # /data in the image – and fails on a broken one, measured in review), no agent, no
             # ssh config, no X.509 trust files
             key = await asyncssh.get_server_host_key(
-                address, port, server_host_key_algs=list(SCAN_ALGS),
+                address, port, server_host_key_algs=list(algs or SCAN_ALGS),
                 options=asyncssh.SSHClientConnectionOptions(
                     client_keys=None, agent_path=None, config=None, known_hosts=None,
                     x509_trusted_certs=None, x509_trusted_cert_paths=None))
@@ -456,7 +470,7 @@ async def _scan(addresses: list[str], port: int) -> Scanned | None:
 
 def scan_host_key(host: str, port: int) -> Scanned | None:
     """The host key a target shows now, for the person to confirm; None if unreachable."""
-    if not isinstance(port, int) or not 1 <= port <= 65535 or not host:
+    if not isinstance(port, int) or not 1 <= port <= 65535 or not host or not host.isascii():
         return None
     addresses = resolve(host, port, CONNECT_TIMEOUT)
     return asyncio.run(_scan(addresses, port)) if addresses else None

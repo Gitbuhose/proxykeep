@@ -729,6 +729,10 @@ once the job ends.
   pinned algorithms stop it as well). Host keys: Ed25519, ECDSA, RSA from 2048 bits.
   Scanning offers Ed25519 first: without a list asyncssh takes RSA when a server has both
   (measured).
+- **Connecting** tries every address of the name (IPv4 first, at most 4), 5 s each and
+  10 s for all together, so at least 65 s of the 75 s stay for the receiver. After a
+  connection lost during the key exchange a scan decides: the pinned key's type first (the
+  pinned key there: a passing drop, yellow), then any type (another key: red).
 - **Name resolution** runs in a thread of its own within the 5 s: asyncssh resolves
   outside its connect deadline, and `asyncio.run` waits for that lookup at the end
   (measured in the review: a resolver hanging 12 s held a push 12 s).

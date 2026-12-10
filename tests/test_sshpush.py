@@ -167,8 +167,8 @@ def test_slow_receiver_hits_push_deadline(rec, monkeypatch, payload):
 
 def test_deadline_default_covers_receiver_limits():
     """The receiver may take 30 s for the input and 30 s to check and write."""
-    assert sshpush.PUSH_DEADLINE >= 30 + 30 + sshpush.CONNECT_TIMEOUT
-    assert sshpush.CONNECT_TIMEOUT == 5
+    assert sshpush.PUSH_DEADLINE >= 30 + 30 + sshpush.CONNECT_BUDGET
+    assert sshpush.CONNECT_TIMEOUT == 5 and sshpush.CONNECT_BUDGET >= sshpush.CONNECT_TIMEOUT
 
 
 def test_oversized_answer_is_red(rec, payload):
@@ -603,4 +603,65 @@ def test_client_key_mode_is_reported(tmp_path):
     key = asyncssh.generate_private_key("ssh-ed25519")
     assert sshpush.load_client_key(_write(tmp_path, key, mode=0o600)).loose is False
     assert sshpush.load_client_key(_write(tmp_path, key, mode=0o644)).loose is True
+
+
+# --- review findings, third round ------------------------------------------------------------------
+
+def _lose_first_connect(monkeypatch):
+    """The first asyncssh.connect ends with a lost connection, as a passing drop would."""
+    real = asyncssh.connect
+    calls = []
+
+    async def connect(*args, **kwargs):
+        calls.append(args)
+        if len(calls) == 1:
+            raise asyncssh.ConnectionLost("injected")
+        return await real(*args, **kwargs)
+
+    monkeypatch.setattr(asyncssh, "connect", connect)
+    return calls
+
+
+@pytest.mark.parametrize("pin", ["rsa", "ed25519"])
+def test_passing_drop_is_not_a_changed_key(rec, payload, monkeypatch, pin):
+    """A drop during connect on a server whose keys did not change: yellow, whatever type is
+    pinned (the follow-up scan asks for the pinned type first)."""
+    _lose_first_connect(monkeypatch)
+    o = sshpush.push(rec.target(rec.host_rsa if pin == "rsa" else rec.host_ed), rec.client_key(), payload)
+    assert (o.color, o.kind) == ("yellow", "unreachable")
+
+
+def test_connect_budget_covers_all_addresses(monkeypatch, payload):
+    """Four silent addresses: the loop ends after CONNECT_BUDGET, not 4 × CONNECT_TIMEOUT."""
+    monkeypatch.setattr(sshpush, "CONNECT_BUDGET", 1.0)
+    first = socket.socket()
+    first.bind(("127.0.0.1", 0))
+    first.listen(1)
+    port = first.getsockname()[1]
+    silent = [first]
+    for i in range(2, 5):                           # the same port on 127.0.0.2-4: accepted, never answered
+        s = socket.socket()
+        s.bind((f"127.0.0.{i}", port))
+        s.listen(1)
+        silent.append(s)
+    try:
+        ports = [port]
+
+        def fake(host, port, type=0):  # noqa: A002
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (f"127.0.0.{i + 1}", port)) for i in range(4)]
+        monkeypatch.setattr(sshpush.socket, "getaddrinfo", fake)
+        key = asyncssh.generate_private_key("ssh-ed25519")
+        line = key.export_public_key().decode().split()
+        t = sshpush.Target("x", "ck.example.org", ports[0], "root", f"{line[0]} {line[1]}")
+        start = time.monotonic()
+        o = sshpush.push(t, sshpush.ClientKey(key, "", ""), payload)
+        assert o.kind == "unreachable" and time.monotonic() - start < 2.5
+    finally:
+        for s in silent:
+            s.close()
+
+
+def test_scan_refuses_non_ascii_hosts(rec):
+    """Full-width digits pass ipaddress and would reach 127.0.0.1; push refuses them too."""
+    assert sshpush.scan_host_key("\uff11\uff12\uff17.0.0.1", rec.port) is None
 
