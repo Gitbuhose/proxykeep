@@ -13,6 +13,7 @@ dependencies = [
     "sqlalchemy>=2.0,<3",
     "httpx>=0.27",
     "cryptography>=42",   # certificate checks (stage 1); wheels for amd64 and arm64
+    "asyncssh>=2.14",     # stage 3b: push to SSH targets; pure Python on top of cryptography
 ]
 
 [project.optional-dependencies]
