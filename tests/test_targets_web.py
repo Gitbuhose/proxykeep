@@ -109,7 +109,8 @@ def test_unreachable_target_is_an_error(site):
     ("port", "0"), ("port", "65536"), ("port", "ssh"), ("port", "+22"), ("port", "2_2"), ("port", "\u0662\u0662"),
     ("username", "-root"), ("username", "a b"),
     ("host", "fe80::1%a b"), ("host", "fe80::1%\u00e9"), ("host", "fe80::1%a\ninfo x"), ("host", "198.51.100.45%eth0"),
-    ("host", "2001:db8::45%eth0"), ("host", "ck.example.org%eth0"), ("host", "b\u00fcro.example.org"),
+    ("host", "2001:db8::45%eth0"), ("host", "ck.example.org%eth0"), ("host", "fe80::1%"), ("host", "fe80::1%.."),
+    ("host", "b\u00fcro.example.org"),
     ("username", "x" * 33), ("host_key", "ssh-ed25519 broken"),
 ])
 def test_form_checks(site, field, value):
@@ -122,6 +123,7 @@ def test_form_checks(site, field, value):
 @pytest.mark.parametrize(("host", "stored"), [
     ("CK.Example.org.", "ck.example.org"), ("ck", "ck"), ("[2001:db8::45]", "2001:db8::45"),
     ("2001:0db8::0045", "2001:db8::45"), ("198.51.100.45", "198.51.100.45"), ("fe80::1%eth0", "fe80::1%eth0"),
+    ("FE80::1%enP2p1s0", "fe80::1%enP2p1s0"), ("CK.example.org", "ck.example.org"),
 ])
 def test_host_forms(site, host, stored):
     c, _scan = site
@@ -426,4 +428,37 @@ def test_failed_edit_keeps_the_box(site):
     r = c.post(f"/targets/{row.id}", data={"csrf_token": token(page, f"/targets/{row.id}"), "name": "",
                                            "username": "root"})
     assert r.status_code == 400 and 'id="e-default" name="push_default" value="1" checked' not in r.text
+
+
+# --- review findings (PR #36), second round -------------------------------------------------------
+
+def test_markup_on_the_edit_page_is_escaped(site):
+    c, _scan = site
+    c.post("/targets/new", data=form(c, name='<b id="x">ck</b>', host_key=HOST_LINE))
+    page = c.get(f"/targets/{rows(c)[0].id}").text
+    assert '<b id="x">' not in page and "&lt;b id=&#34;x&#34;&gt;ck&lt;/b&gt;" in page
+
+
+def test_key_file_that_is_no_regular_file(settings_factory, tmp_path):
+    """/dev/null opens and reads fine, but is no key file: 'unreadable', not 'invalid'."""
+    c = make_client(settings_factory(SSH_KEY_FILE="/dev/null"), scan=Scanner())
+    setup_account(c)
+    texts = c.app.state.pk.translator
+    page = c.get("/targets").text.replace("&#39;", "'")
+    assert texts.t("en", "targets.key.err.unreadable", file="/dev/null") in page
+
+
+def test_limit_race_shows_the_limit(site, monkeypatch):
+    """The form passed the check, then the limit was reached before the insert."""
+    c, _scan = site
+    real = sshtargets.add
+
+    def add_after_another(engine, checked, host_key, push_default):
+        monkeypatch.setattr(sshtargets, "MAX_TARGETS", 1)
+        real(engine, sshtargets.Checked(name="other", host="198.51.100.46", username="root"), HOST_LINE, True)
+        return real(engine, checked, host_key, push_default)
+
+    monkeypatch.setattr(sshtargets, "add", add_after_another)
+    r = c.post("/targets/new", data=form(c, host_key=HOST_LINE))
+    assert r.status_code == 409 and "At most 1 targets." in r.text and "{max}" not in r.text
 

@@ -127,11 +127,15 @@ def name_key(name: str) -> str:
 
 
 def clean_host(text: str) -> str | None:
-    """A host name (also a single label) or an IP address, in lower case; None if neither."""
-    text = text.strip().strip("[]").lower().rstrip(".")
+    """A host name (also a single label) or an IP address, in lower case (a zone of a
+    link-local IPv6 address keeps its case); None if neither."""
+    text = text.strip().strip("[]").rstrip(".")
     if not text or len(text) > 253 or not text.isascii():
         return None
-    address, _, zone = text.partition("%")
+    address, percent, zone = text.partition("%")
+    address = address.lower()                                # the zone is an interface name: case stays
+    if percent and not zone:
+        return None
     try:
         ip = ipaddress.ip_address(address)
     except ValueError:
@@ -142,6 +146,9 @@ def clean_host(text: str) -> str | None:
         # a zone only for a link-local IPv6 address, and only an interface name
         return f"{ip.compressed}%{zone}" if ip.version == 6 and ip.is_link_local and ZONE_RE.fullmatch(zone) \
             else None
+    if percent:
+        return None
+    text = address
     labels = text.split(".")
     if all(LABEL_RE.fullmatch(label) for label in labels) and not text.replace(".", "").isdigit():
         return text

@@ -869,8 +869,9 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
         if new_id is None:
             with engine.connect() as conn:
                 again = sshtargets.check(form, conn)
-            error = again.problems[0].key if again.problems else "targets.err.confirm"
-            return targets_view(request, sess, form=form, error=error, status=409)
+            if again.problems:
+                return targets_view(request, sess, form=form, checked=again, status=409)
+            return targets_view(request, sess, form=form, error="targets.err.confirm", status=409)
         log.info("SSH target %r added by %s (%r, host key %s)", checked.name, sess[1].name,
                  f"{checked.username}@{checked.host}:{checked.port}", checked.fingerprint)
         return redirect("/targets?done=added")
