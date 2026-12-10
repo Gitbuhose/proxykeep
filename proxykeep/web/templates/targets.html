@@ -1,0 +1,90 @@
+{% extends "base.html" %}
+{% block title %}{{ t('targets.title') }}{% endblock %}
+{% block content %}
+<h1 class="h3 mb-2">{{ t('targets.title') }}</h1>
+<p class="text-body-secondary small mb-3">{{ t('targets.intro') }}</p>
+{% if notice %}<div class="alert alert-success py-2" role="status" id="targets-notice">{{ t('targets.done.' ~ notice) }}</div>{% endif %}
+{% if error %}<div class="alert alert-danger py-2" role="alert" id="targets-error">{{ t(error, name=form.name) }}</div>{% endif %}
+{% if checked and checked.problems %}
+<div class="alert alert-danger py-2" role="alert" id="targets-problems">
+  <ul class="mb-0">{% for p in checked.problems %}<li>{{ t(p.key, **p.params) }}</li>{% endfor %}</ul>
+</div>
+{% endif %}
+
+<div class="card mb-4" id="client-key">
+  <div class="card-header fw-semibold">{{ t('targets.key.title') }}</div>
+  <div class="card-body small">
+    {% if key %}
+    <p class="mb-2">{{ t('targets.key.ok', fingerprint=key.fingerprint) }}</p>
+    {% if key.loose %}<p class="mb-2 text-warning-emphasis" id="key-loose">{{ t('targets.key.loose', file=key_file) }}</p>{% endif %}
+    <label class="form-label mb-1" for="pubkey">{{ t('targets.key.public') }}</label>
+    <textarea class="form-control form-control-sm font-monospace mb-2" id="pubkey" rows="2" readonly spellcheck="false">{{ key.public }}</textarea>
+    <p class="mb-1">{{ t('targets.key.receiver') }}</p>
+    <pre class="pk-pre small mb-0">from="&lt;{{ t('targets.key.sender') }}&gt;",restrict,command="&lt;{{ t('targets.key.command') }}&gt;" {{ key.public }}</pre>
+    {% else %}
+    <p class="mb-0 text-warning-emphasis">{{ t('targets.key.err.' ~ key_error, file=key_file or '') }}</p>
+    {% endif %}
+  </div>
+</div>
+
+<h2 class="h5">{{ t('targets.list') }}</h2>
+{% if rows %}
+<div class="table-responsive mb-4">
+<table class="table table-sm align-middle" id="targets-table">
+  <thead><tr>
+    <th>{{ t('targets.name') }}</th><th>{{ t('targets.address') }}</th><th>{{ t('targets.host_key') }}</th>
+    <th>{{ t('targets.default') }}</th><th>{{ t('targets.last') }}</th><th></th>
+  </tr></thead>
+  <tbody>
+  {% for r in rows %}
+    <tr>
+      <td class="text-break">{{ r.name }}</td>
+      <td class="font-monospace small text-break">{{ r.address }}</td>
+      <td class="font-monospace small text-break" title="{{ r.key_type }}">{{ r.fingerprint }}</td>
+      <td>{{ t('targets.yes') if r.push_default else t('targets.no') }}</td>
+      <td class="small">{% if r.last_not_after %}{{ t('targets.last_value', date=fmt_date(r.last_not_after), sha=r.last_sha256[:12], at=fmt_dt(r.last_at)) }}{% else %}<span class="text-body-secondary">{{ t('targets.last_none') }}</span>{% endif %}</td>
+      <td class="text-end"><a class="btn btn-sm btn-outline-secondary" href="/targets/{{ r.id }}">{{ t('targets.edit') }}</a></td>
+    </tr>
+  {% endfor %}
+  </tbody>
+</table>
+</div>
+{% else %}
+<p class="text-body-secondary small mb-4">{{ t('targets.empty') }}</p>
+{% endif %}
+
+<h2 class="h5">{{ t('targets.add') }}</h2>
+<form method="post" action="/targets/new" autocomplete="off" class="card" id="target-new">
+  <input type="hidden" name="csrf_token" value="{{ csrf_for('/targets/new') }}">
+  <div class="card-body">
+    <div class="row g-2 mb-3">
+      <div class="col-sm-4">
+        <label class="form-label small mb-1" for="t-name">{{ t('targets.name') }}</label>
+        <input class="form-control form-control-sm" id="t-name" name="name" value="{{ form.name }}" maxlength="64" required>
+      </div>
+      <div class="col-sm-4">
+        <label class="form-label small mb-1" for="t-host">{{ t('targets.host') }}</label>
+        <input class="form-control form-control-sm font-monospace" id="t-host" name="host" value="{{ form.host }}" maxlength="253" spellcheck="false" required>
+      </div>
+      <div class="col-sm-2">
+        <label class="form-label small mb-1" for="t-port">{{ t('targets.port') }}</label>
+        <input class="form-control form-control-sm font-monospace" id="t-port" name="port" value="{{ form.port }}" inputmode="numeric" maxlength="5" required>
+      </div>
+      <div class="col-sm-2">
+        <label class="form-label small mb-1" for="t-user">{{ t('targets.user') }}</label>
+        <input class="form-control form-control-sm font-monospace" id="t-user" name="username" value="{{ form.username }}" maxlength="32" spellcheck="false" required>
+      </div>
+    </div>
+    <div class="mb-3">
+      <label class="form-label small mb-1" for="t-key">{{ t('targets.host_key_paste') }}</label>
+      <input class="form-control form-control-sm font-monospace" id="t-key" name="host_key" value="{{ form.host_key }}" spellcheck="false">
+      <div class="form-text">{{ t('targets.host_key_help') }}</div>
+    </div>
+    <div class="form-check mb-3">
+      <input class="form-check-input" type="checkbox" id="t-default" name="push_default" value="1"{% if form.push_default %} checked{% endif %}>
+      <label class="form-check-label small" for="t-default">{{ t('targets.default_label') }}</label>
+    </div>
+    <button class="btn btn-primary btn-sm" type="submit">{{ t('targets.add_button') }}</button>
+  </div>
+</form>
+{% endblock %}

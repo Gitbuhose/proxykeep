@@ -1,0 +1,53 @@
+{% extends "base.html" %}
+{% block title %}{{ t('targets.edit_title', name=row.name) }}{% endblock %}
+{% block content %}
+<h1 class="h3 mb-2">{{ t('targets.edit_title', name=row.name) }}</h1>
+{% if problems %}
+<div class="alert alert-danger py-2" role="alert" id="target-problems">
+  <ul class="mb-0">{% for p in problems %}<li>{{ t(p.key, **p.params) }}</li>{% endfor %}</ul>
+</div>
+{% endif %}
+<div class="card mb-3">
+  <div class="card-body">
+    <dl class="row small mb-0">
+      <dt class="col-sm-3">{{ t('targets.address') }}</dt><dd class="col-sm-9 font-monospace text-break">{{ row.address }}</dd>
+      <dt class="col-sm-3">{{ t('targets.key_type') }}</dt><dd class="col-sm-9 font-monospace">{{ row.key_type }}</dd>
+      <dt class="col-sm-3">{{ t('targets.fingerprint') }}</dt><dd class="col-sm-9 font-monospace text-break">{{ row.fingerprint }}</dd>
+      <dt class="col-sm-3">{{ t('targets.last') }}</dt><dd class="col-sm-9">{% if row.last_not_after %}{{ t('targets.last_value', date=fmt_date(row.last_not_after), sha=row.last_sha256[:12], at=fmt_dt(row.last_at)) }}{% else %}{{ t('targets.last_none') }}{% endif %}</dd>
+    </dl>
+    <p class="form-text mb-0 mt-2">{{ t('targets.fixed_help') }}</p>
+  </div>
+</div>
+<form method="post" action="/targets/{{ row.id }}" autocomplete="off" class="card mb-3" id="target-edit">
+  <input type="hidden" name="csrf_token" value="{{ csrf_for('/targets/' ~ row.id) }}">
+  <div class="card-body">
+    <div class="row g-2 mb-3">
+      <div class="col-sm-6">
+        <label class="form-label small mb-1" for="e-name">{{ t('targets.name') }}</label>
+        <input class="form-control form-control-sm" id="e-name" name="name" value="{{ name if name is defined else row.name }}" maxlength="64" required>
+      </div>
+      <div class="col-sm-6">
+        <label class="form-label small mb-1" for="e-user">{{ t('targets.user') }}</label>
+        <input class="form-control form-control-sm font-monospace" id="e-user" name="username" value="{{ username if username is defined else row.username }}" maxlength="32" spellcheck="false" required>
+      </div>
+    </div>
+    <div class="form-check mb-3">
+      <input class="form-check-input" type="checkbox" id="e-default" name="push_default" value="1"{% if row.push_default %} checked{% endif %}>
+      <label class="form-check-label small" for="e-default">{{ t('targets.default_label') }}</label>
+    </div>
+    <button class="btn btn-primary btn-sm" type="submit">{{ t('targets.save') }}</button>
+    <a class="btn btn-outline-secondary btn-sm" href="/targets">{{ t('targets.cancel') }}</a>
+  </div>
+</form>
+<form method="post" action="/targets/{{ row.id }}/delete" class="card border-danger-subtle" id="target-delete">
+  <input type="hidden" name="csrf_token" value="{{ csrf_for('/targets/' ~ row.id ~ '/delete') }}">
+  <div class="card-body">
+    <div class="form-check mb-2">
+      <input class="form-check-input" type="checkbox" id="d-sure" name="sure" value="1" required>
+      <label class="form-check-label small" for="d-sure">{{ t('targets.delete_sure', name=row.name) }}</label>
+    </div>
+    {% if delete_error %}<div class="text-danger small mb-2">{{ t('targets.delete_tick') }}</div>{% endif %}
+    <button class="btn btn-outline-danger btn-sm" type="submit">{{ t('targets.delete') }}</button>
+  </div>
+</form>
+{% endblock %}

@@ -1,0 +1,222 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""SSH targets for chain and key (stage 3b): the rows, the form and its checks.
+
+A target is name, address, port, user and the pinned host key. The host key is fixed when
+the target is added (scanned and confirmed, or pasted) and never changes afterwards: a
+target with a new host key, a new address or a new port is removed and added again, so a
+changed key is always an error at push time, never a silent update. Name, user and the
+"ticked at upload" switch can be edited.
+
+A removed target keeps its row (`removed_at`): the database user needs no DELETE (see
+docs/design.md, "Data"). Names are unique among targets not removed; the code checks that
+under a lock, so a removed name can be used again.
+"""
+
+from __future__ import annotations
+
+import ipaddress
+import re
+import threading
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+
+from sqlalchemy import Connection, Engine, func, insert, select, update
+
+from proxykeep import sshpush
+from proxykeep.certcheck import Problem
+from proxykeep.db.tables import ssh_target
+
+MAX_NAME = 64
+MAX_TARGETS = 50
+DEFAULT_PORT = 22
+DEFAULT_USER = "root"
+LABEL_RE = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+SSH_USER_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]{0,31}")
+ACTIVE = ssh_target.c.removed_at.is_(None)
+NAME_LOCK = threading.Lock()          # name check and write in one step
+
+
+@dataclass(frozen=True)
+class Row:
+    id: int
+    name: str
+    host: str
+    port: int
+    username: str
+    host_key: str
+    push_default: bool
+    last_not_after: datetime | None
+    last_sha256: str | None
+    last_at: datetime | None
+
+    @property
+    def fingerprint(self) -> str:
+        parsed = sshpush.parse_host_key(self.host_key)
+        return parsed[1] if parsed else "?"
+
+    @property
+    def key_type(self) -> str:
+        return self.host_key.split(" ", 1)[0]
+
+    @property
+    def address(self) -> str:
+        host = f"[{self.host}]" if ":" in self.host else self.host
+        return f"{self.username}@{host}" + ("" if self.port == DEFAULT_PORT else f":{self.port}")
+
+    def target(self) -> sshpush.Target:
+        return sshpush.Target(self.name, self.host, self.port, self.username, self.host_key)
+
+
+def _utc(value: datetime | None) -> datetime | None:
+    return value.replace(tzinfo=UTC) if value is not None and value.tzinfo is None else value
+
+
+def _row(r) -> Row:
+    return Row(r.id, r.name, r.host, r.port, r.username, r.host_key, bool(r.push_default),
+               _utc(r.last_not_after), r.last_sha256, _utc(r.last_at))
+
+
+def all_rows(conn: Connection) -> list[Row]:
+    return [_row(r) for r in conn.execute(select(ssh_target).where(ACTIVE).order_by(ssh_target.c.name))]
+
+
+def get(conn: Connection, target_id: int) -> Row | None:
+    r = conn.execute(select(ssh_target).where(ssh_target.c.id == target_id, ACTIVE)).first()
+    return _row(r) if r else None
+
+
+# --- the form ------------------------------------------------------------------------------------
+
+@dataclass
+class Form:
+    name: str = ""
+    host: str = ""
+    port: str = str(DEFAULT_PORT)
+    username: str = DEFAULT_USER
+    host_key: str = ""               # pasted, optional
+    push_default: bool = True
+
+
+@dataclass
+class Checked:
+    problems: list[Problem] = field(default_factory=list)
+    name: str = ""
+    host: str = ""
+    port: int = DEFAULT_PORT
+    username: str = ""
+    host_key: str | None = None      # canonical, when pasted
+    fingerprint: str | None = None
+
+    @property
+    def ok(self) -> bool:
+        return not self.problems
+
+
+def clean_name(text: str) -> str:
+    return " ".join("".join(c if c.isprintable() else " " for c in text).split())
+
+
+def clean_host(text: str) -> str | None:
+    """A host name (also a single label) or an IP address, in lower case; None if neither."""
+    text = text.strip().strip("[]").lower().rstrip(".")
+    if not text or len(text) > 253:
+        return None
+    try:
+        return ipaddress.ip_address(text).compressed
+    except ValueError:
+        pass
+    labels = text.split(".")
+    if all(LABEL_RE.fullmatch(label) for label in labels) and not text.replace(".", "").isdigit():
+        return text
+    return None
+
+
+def _taken(conn: Connection, name: str, own_id: int | None) -> bool:
+    """Another target not removed has this name (compared without case, as MySQL does)."""
+    q = select(ssh_target.c.id).where(func.lower(ssh_target.c.name) == name.lower(), ACTIVE)
+    return any(i != own_id for i in conn.execute(q).scalars())
+
+
+def check_name(name: str, conn: Connection, own_id: int | None = None) -> tuple[str, list[Problem]]:
+    name = clean_name(name)
+    if not name:
+        return name, [Problem("targets.err.name")]
+    if len(name) > MAX_NAME:
+        return name, [Problem("targets.err.name_long", {"max": MAX_NAME})]
+    if _taken(conn, name, own_id):
+        return name, [Problem("targets.err.name_taken", {"name": name})]
+    return name, []
+
+
+def check_user(text: str) -> tuple[str, list[Problem]]:
+    user = text.strip()
+    return user, ([] if SSH_USER_RE.fullmatch(user) else [Problem("targets.err.user")])
+
+
+def check(form: Form, conn: Connection) -> Checked:
+    out = Checked()
+    out.name, problems = check_name(form.name, conn)
+    out.problems += problems
+    host = clean_host(form.host)
+    if host is None:
+        out.problems.append(Problem("targets.err.host"))
+    else:
+        out.host = host
+    try:
+        port = int(form.port.strip())
+    except ValueError:
+        port = 0
+    if not 1 <= port <= 65535:
+        out.problems.append(Problem("targets.err.port"))
+    else:
+        out.port = port
+    out.username, problems = check_user(form.username)
+    out.problems += problems
+    if form.host_key.strip():
+        parsed = sshpush.parse_host_key(form.host_key)
+        if parsed is None:
+            out.problems.append(Problem("targets.err.host_key"))
+        else:
+            out.host_key, out.fingerprint = parsed
+    count = conn.execute(select(func.count()).select_from(ssh_target).where(ACTIVE)).scalar()
+    if count >= MAX_TARGETS:
+        out.problems.append(Problem("targets.err.many", {"max": MAX_TARGETS}))
+    return out
+
+
+# --- changes -------------------------------------------------------------------------------------
+
+def add(engine: Engine, checked: Checked, host_key: str, push_default: bool) -> int | None:
+    """Insert a target with its confirmed host key; None if the name was taken meanwhile."""
+    now = datetime.now(UTC).replace(tzinfo=None)
+    with NAME_LOCK, engine.begin() as conn:
+        if _taken(conn, checked.name, None):
+            return None
+        return conn.execute(insert(ssh_target).values(
+            name=checked.name, host=checked.host, port=checked.port, username=checked.username,
+            host_key=host_key, push_default=push_default, created_at=now, updated_at=now)).inserted_primary_key[0]
+
+
+def edit(engine: Engine, target_id: int, name: str, username: str, push_default: bool) -> bool:
+    """False if another target has the name meanwhile, or the target was removed."""
+    now = datetime.now(UTC).replace(tzinfo=None)
+    with NAME_LOCK, engine.begin() as conn:
+        if _taken(conn, name, target_id):
+            return False
+        return bool(conn.execute(update(ssh_target).where(ssh_target.c.id == target_id, ACTIVE).values(
+            name=name, username=username, push_default=push_default, updated_at=now)).rowcount)
+
+
+def remove(engine: Engine, target_id: int) -> bool:
+    now = datetime.now(UTC).replace(tzinfo=None)
+    with engine.begin() as conn:
+        return bool(conn.execute(update(ssh_target).where(ssh_target.c.id == target_id, ACTIVE).values(
+            removed_at=now, updated_at=now)).rowcount)
+
+
+def record_answer(engine: Engine, target_id: int, not_after: datetime, sha256: str) -> None:
+    """The last confirmed certificate of a target (from an `ok`/`unchanged` answer)."""
+    now = datetime.now(UTC).replace(tzinfo=None)
+    with engine.begin() as conn:
+        conn.execute(update(ssh_target).where(ssh_target.c.id == target_id).values(
+            last_not_after=not_after.astimezone(UTC).replace(tzinfo=None), last_sha256=sha256, last_at=now))

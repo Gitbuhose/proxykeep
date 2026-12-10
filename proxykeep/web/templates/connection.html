@@ -26,6 +26,11 @@
           <dt class="col-4">{{ t('connection.domains') }}</dt><dd class="col-8 text-break">{{ s.domains | join(', ') if s.domains else t('connection.none') }}</dd>
           <dt class="col-4">{{ t('connection.rewrite_target') }}</dt><dd class="col-8 text-break">{{ s.rewrite_target or t('connection.not_set') }}</dd>
         </dl>
+        <h2 class="h6">{{ t('connection.ssh') }}</h2>
+        <dl class="row small mb-3" id="connection-ssh">
+          <dt class="col-4">{{ t('connection.ssh_key') }}</dt>
+          <dd class="col-8 text-break">{% if s.ssh[0] %}<span class="font-monospace">{{ t('connection.ssh_ok', fingerprint=s.ssh[0].fingerprint) }}</span>{% elif s.ssh[1] == 'missing' %}{{ t('connection.ssh_off') }}{% else %}<a href="/targets#client-key">{{ t('connection.ssh_bad') }}</a>{% endif %}</dd>
+        </dl>
         <h2 class="h6">{{ t('connection.database') }}</h2>
         <p class="small mb-3">{{ s.db_backend }} · {{ t('connection.schema', have=s.schema, want=s.schema_latest) }}</p>
         <h2 class="h6" id="transport">{{ t('connection.transport') }}</h2>

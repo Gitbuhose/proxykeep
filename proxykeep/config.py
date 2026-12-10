@@ -141,6 +141,7 @@ class Settings:
     allowed_hosts: tuple[str, ...] = ()   # Host header names ProxyKeep answers to (empty: any)
     tls_cert_file: str | None = None   # serve HTTPS: certificate (chain) and its key, as files
     tls_key_file: str | None = None
+    ssh_key_file: str | None = None    # stage 3b: client key for SSH targets (path, read when needed)
     tz: str = "UTC"
 
     @property
@@ -272,5 +273,6 @@ def load(env: Mapping[str, str] | None = None) -> Settings:
         allowed_hosts=allowed_hosts,
         tls_cert_file=tls_cert,
         tls_key_file=tls_key,
+        ssh_key_file=(env.get("SSH_KEY_FILE") or "").strip() or None,
         tz=tz,
     )

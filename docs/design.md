@@ -179,7 +179,7 @@ and SBOM from the workflow; cosign signatures as an option. The image runs as us
 
 Tables: `schema_version`, `account`, `setting` (stage 0); `run`, `run_host`, `run_lock`
 (stage 2a, migration 0002); `cert_action` (stage 2b, migration 0003); `change_action`
-(stage 3, migration 0004). Proxy
+(stage 3, migration 0004); `ssh_target` (stage 3b, migration 0005). Proxy
 hosts, certificates and rewrites are **never mirrored**; they are always read live.
 
 | | Example | For |
@@ -668,7 +668,10 @@ upload ProxyKeep can push the chain and the key to targets registered for this, 
   stores it only after it is confirmed (or it is pasted in). Later a different host key is
   an error, never a prompt. Targets live in the database (no secrets in them). The target
   list shows a target whose last confirmed certificate is older than NPM's main
-  certificate.
+  certificate. Address, port and host key stay fixed; for a new one the target is removed
+  and added again, so a changed key is always noticed. A removed target keeps its row
+  (`removed_at`), so the database user still needs no `DELETE`; names are unique among
+  targets not removed (checked by the code under a lock, without case). At most 50.
 - **Client key:** one key for all targets, Ed25519 without passphrase, from `SSH_KEY_FILE`
   (readable for UID 10001); the public key is shown on the connection page for the
   receiver's `authorized_keys`.

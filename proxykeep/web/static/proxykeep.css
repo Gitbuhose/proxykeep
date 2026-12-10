@@ -61,3 +61,7 @@
 .pk-tile:hover { border-color: var(--pk-teal); }
 .pk-search { max-width: 16rem; }
 .pk-fp { font-size: .7rem; word-break: break-all; max-width: 18rem; }
+
+/* command lines to copy (SSH targets) */
+.pk-pre { background: var(--bs-tertiary-bg); border-radius: .375rem; padding: .5rem .75rem;
+          white-space: pre-wrap; word-break: break-all; }

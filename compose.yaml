@@ -23,6 +23,9 @@ services:
       # under "secrets:" of the service and the two at the end of the file.
       #TLS_CERT_FILE: /run/secrets/tls_cert
       #TLS_KEY_FILE: /run/secrets/tls_key
+      # SSH targets (README "SSH targets"): the key in secrets/ssh_key, then uncomment this
+      # line, the one under "secrets:" of the service and the two at the end of the file.
+      #SSH_KEY_FILE: /run/secrets/ssh_key
     volumes:
       - proxykeep-data:/data
     secrets:
@@ -30,6 +33,7 @@ services:
       - adguard_password
       #- tls_cert
       #- tls_key
+      #- ssh_key
     read_only: true
     tmpfs:
       - /tmp:size=16m        # RAM of the host: keep it small (ProxyKeep itself writes nothing there)
@@ -55,3 +59,5 @@ secrets:
   #  file: ./secrets/tls_cert
   #tls_key:
   #  file: ./secrets/tls_key
+  #ssh_key:
+  #  file: ./secrets/ssh_key

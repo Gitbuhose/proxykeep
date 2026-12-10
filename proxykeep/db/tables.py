@@ -109,3 +109,21 @@ change_action = Table(
     Column("message", String(64), nullable=True),            # translation key
     Column("params", Text, nullable=True),                   # JSON for the key
 )
+
+# stage 3b: SSH targets for chain and key
+ssh_target = Table(
+    "ssh_target", metadata,
+    Column("id", Integer, primary_key=True),
+    Column("name", String(64), nullable=False),              # unique among rows not removed (code)
+    Column("host", String(255), nullable=False),
+    Column("port", Integer, nullable=False),
+    Column("username", String(32), nullable=False),
+    Column("host_key", Text, nullable=False),                # pinned public key, `type base64`
+    Column("push_default", Boolean, nullable=False),         # ticked in the upload form
+    Column("last_not_after", DateTime, nullable=True),       # last confirmed answer, UTC
+    Column("last_sha256", String(64), nullable=True),
+    Column("last_at", DateTime, nullable=True),
+    Column("created_at", DateTime, nullable=False),
+    Column("updated_at", DateTime, nullable=False),
+    Column("removed_at", DateTime, nullable=True),           # removed targets keep their row
+)

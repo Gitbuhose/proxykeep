@@ -111,6 +111,28 @@ certificates. AdGuard Home is replaced by a stand-in shaped after answers measur
 on a live installation; reading rewrites was tried on AdGuard Home v1.0.0, and the CI
 creates hosts in a real NPM 2.17.1 and writes rewrites to a real AdGuard Home v1.0.2.
 
+## SSH targets
+
+Services outside NPM can get the same certificate: a service that must stay reachable
+while NPM restarts, or one that is not behind NPM at all. ProxyKeep pushes chain and key
+to them over SSH; the receiving side is a small command on the target that sshd runs as
+a forced command (contract in `docs/design.md`, "Stage 3b").
+
+- **Client key:** one Ed25519 key without passphrase for all targets, from
+  `SSH_KEY_FILE` (see `secrets/README.md`). The page "SSH targets" shows its public key
+  and the line for the receiver's `authorized_keys`:
+
+      from="<address ProxyKeep connects from>",restrict,command="<receiving command>" ssh-ed25519 AAAA… proxykeep
+
+  Behind Docker's NAT the address is the Docker host's.
+- **Targets:** name, address, port, user and the host key. Left empty, ProxyKeep reads
+  the host key the target presents and shows its fingerprint to confirm; or paste the
+  key from `/etc/ssh/ssh_host_*_key.pub`. Afterwards any other host key is refused.
+  Address, port and host key stay fixed; for a new one remove the target and add it again.
+- ProxyKeep uses only that key and the pinned host key: no agent, no `~/.ssh/config`, no
+  `known_hosts` file, no forwarding. It asks the target for the command `false`, so a
+  target without a forced command never feeds the key to a shell.
+
 ## Why
 
 NPM can store a custom certificate, but every proxy host has to be switched to it by
@@ -274,6 +296,7 @@ them all with comments. Passwords can be given as files (`NPM_PASSWORD_FILE`,
 | `TZ` | `UTC` | time zone for display; the database always stores UTC |
 | `LISTEN_PORT` | `8080` | port inside the container (the health check follows it) |
 | `TLS_CERT_FILE`, `TLS_KEY_FILE` | – | serve HTTPS: certificate (PEM, may hold the chain) and its key (PEM, no password); both or neither |
+| `SSH_KEY_FILE` | – | Ed25519 private key without passphrase for [SSH targets](#ssh-targets), readable for user 10001; without it pushing over SSH is off |
 
 ### Database
 

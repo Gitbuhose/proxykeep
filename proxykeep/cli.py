@@ -141,7 +141,19 @@ def cmd_check(settings: config.Settings, _args) -> int:
         print("dns: not configured")
     for c in checks:
         print(f"{c.state.upper():8} {c.area:4} {c.name:12} {tr.t('en', c.detail, **c.params)}")
-    return 1 if any(c.state == "fail" for c in checks) else 0
+    failed = any(c.state == "fail" for c in checks)
+    if settings.ssh_key_file:
+        from proxykeep import sshpush
+        try:
+            key = sshpush.load_client_key(settings.ssh_key_file)
+            print(f"{'OK':8} {'ssh':4} {'client_key':12} Ed25519, {key.fingerprint}")
+        except sshpush.ClientKeyError as exc:
+            failed = True
+            print(f"{'FAIL':8} {'ssh':4} {'client_key':12} "
+                  f"{tr.t('en', f'targets.key.err.{exc.code}', file=settings.ssh_key_file)}")
+    else:
+        print("ssh: not configured (SSH_KEY_FILE)")
+    return 1 if failed else 0
 
 
 COMMANDS = {
