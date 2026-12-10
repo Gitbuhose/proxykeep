@@ -732,7 +732,9 @@ once the job ends.
 - **Connecting** tries every address of the name (IPv4 first, at most 4), 5 s each and
   10 s for all together, so at least 65 s of the 75 s stay for the receiver. After a
   connection lost during the key exchange a scan decides: the pinned key's type first (the
-  pinned key there: a passing drop, yellow), then any type (another key: red).
+  pinned key there: a passing drop, yellow), then any type and the pinned type once more
+  (still none of the pinned type: red). A target that drops three times within seconds can
+  still show red once; nothing is sent then, and the next push corrects it.
 - **Name resolution** runs in a thread of its own within the 5 s: asyncssh resolves
   outside its connect deadline, and `asyncio.run` waits for that lookup at the end
   (measured in the review: a resolver hanging 12 s held a push 12 s).

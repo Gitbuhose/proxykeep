@@ -683,4 +683,5 @@ def test_drop_in_connect_and_first_scan_is_not_a_changed_key(rec, payload, monke
     monkeypatch.setattr(asyncssh, "get_server_host_key", scan)
     o = sshpush.push(rec.target(rec.host_rsa if pin == "rsa" else rec.host_ed), rec.client_key(), payload)
     assert (o.color, o.kind) == ("yellow", "unreachable")
+    assert len(scans) == 3                       # pinned type (lost), any type, pinned type again
 
