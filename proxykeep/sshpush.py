@@ -353,10 +353,16 @@ async def _other_host_key(asyncssh, address: str, port: int, pinned) -> bool:
     pinned key's type: if the target shows the pinned key, nothing changed (a passing drop).
     Only if it has no key of that type, a key of another type means a changed host key."""
     canon = " ".join(pinned.export_public_key("openssh").decode("ascii").split()[:2])
-    same_type = await _scan_one(asyncssh, address, port, host_key_algs(pinned))
+    algs = host_key_algs(pinned)
+    same_type = await _scan_one(asyncssh, address, port, algs)
     if same_type is not None:
         return same_type.host_key != canon
-    return await _scan_one(asyncssh, address, port) is not None
+    if await _scan_one(asyncssh, address, port) is None:
+        return False
+    # the target shows some key: ask for the pinned type once more, as the first ask may have
+    # been a drop as well (measured in review); still none of that type → changed
+    again = await _scan_one(asyncssh, address, port, algs)
+    return again is None or again.host_key != canon
 
 
 async def _push(target: Target, client_key: ClientKey, payload: Secret, addresses: list[str]) -> Outcome:

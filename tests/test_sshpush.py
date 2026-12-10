@@ -665,3 +665,22 @@ def test_scan_refuses_non_ascii_hosts(rec):
     """Full-width digits pass ipaddress and would reach 127.0.0.1; push refuses them too."""
     assert sshpush.scan_host_key("\uff11\uff12\uff17.0.0.1", rec.port) is None
 
+
+@pytest.mark.parametrize("pin", ["rsa", "ed25519"])
+def test_drop_in_connect_and_first_scan_is_not_a_changed_key(rec, payload, monkeypatch, pin):
+    """Connect lost and the first follow-up scan lost too, then the server answers: its keys
+    did not change, so yellow."""
+    _lose_first_connect(monkeypatch)
+    real = asyncssh.get_server_host_key
+    scans = []
+
+    async def scan(*args, **kwargs):
+        scans.append(kwargs.get("server_host_key_algs"))
+        if len(scans) == 1:
+            raise asyncssh.ConnectionLost("injected")
+        return await real(*args, **kwargs)
+
+    monkeypatch.setattr(asyncssh, "get_server_host_key", scan)
+    o = sshpush.push(rec.target(rec.host_rsa if pin == "rsa" else rec.host_ed), rec.client_key(), payload)
+    assert (o.color, o.kind) == ("yellow", "unreachable")
+
