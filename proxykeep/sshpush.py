@@ -29,6 +29,7 @@ call only and never logged.
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import logging
 import os
 import re
@@ -103,20 +104,23 @@ def _key_ok(key) -> bool:
     return False
 
 
-def _blocks(text: str) -> list[str] | None:
-    """The labels of the PEM blocks in order, or None if anything but white space stands
-    between them (an unclosed block included), as the receiver requires. Linear: each block
-    is searched from where the last one ended."""
-    labels: list[str] = []
+WHITE = " \t\r\n"
+
+
+def _blocks(text: str) -> list[tuple[str, int, int]] | None:
+    """The PEM blocks in order as (label, start, end), or None if anything but blanks, tabs
+    and line breaks stands between them (an unclosed block included), as the receiver
+    requires. Linear: each block is searched from where the last one ended."""
+    blocks: list[tuple[str, int, int]] = []
     pos = 0
     while (m := BEGIN_RE.search(text, pos)) is not None:
         end_marker = f"-----END {m.group(1)}-----"
         end = text.find(end_marker, m.end())
-        if text[pos:m.start()].strip() or end < 0:
+        if text[pos:m.start()].strip(WHITE) or end < 0:
             return None
-        labels.append(m.group(1))
         pos = end + len(end_marker)
-    return labels if not text[pos:].strip() else None
+        blocks.append((m.group(1), m.start(), pos))
+    return blocks if not text[pos:].strip(WHITE) else None
 
 
 def limits_problem(payload: Secret) -> Problem | None:
@@ -130,24 +134,20 @@ def limits_problem(payload: Secret) -> Problem | None:
     if len(data) > MAX_BUNDLE:
         return Problem("ssh_large", {"max": MAX_BUNDLE // 1024})
     text = data.decode("ascii")
-    labels = _blocks(text)
-    if labels is None:
+    blocks = _blocks(text)
+    if blocks is None:
         return Problem("ssh_form")
-    if len(labels) > MAX_BLOCKS:         # one key, so at most 8 certificates
+    if len(blocks) > MAX_BLOCKS:         # one key, so at most 8 certificates
         return Problem("ssh_blocks", {"blocks": MAX_BLOCKS, "certs": MAX_CERTS})
-    keys = [label for label in labels if label in PEM_KEY_LABELS]
-    if len(keys) != 1 or len(labels) < 2 or labels.count("CERTIFICATE") + 1 != len(labels):
+    keys = [b for b in blocks if b[0] in PEM_KEY_LABELS]
+    certs = [b for b in blocks if b[0] == "CERTIFICATE"]
+    if len(keys) != 1 or not certs or len(keys) + len(certs) != len(blocks):
         return Problem("ssh_form")
-    begin = f"-----BEGIN {keys[0]}-----"
-    end_marker = f"-----END {keys[0]}-----"
-    start, end = text.find(begin), text.find(end_marker)
-    key = None
-    if 0 <= start < end:
-        try:
-            key = serialization.load_pem_private_key(text[start:end + len(end_marker)].encode("ascii"),
-                                                     password=None)
-        except Exception:  # noqa: BLE001 - never the key in a message
-            key = None
+    _label, start, end = keys[0]                 # the key block as counted, not a text search
+    try:
+        key = serialization.load_pem_private_key(text[start:end].encode("ascii"), password=None)
+    except Exception:  # noqa: BLE001 - never the key in a message
+        key = None
     if key is None or not _key_ok(key):
         return Problem("ssh_key")
     return None
@@ -298,27 +298,35 @@ def _options(asyncssh, client_key, pinned) -> dict:
     )
 
 
-def resolve(host: str, port: int, timeout: float) -> str | None:
-    """The first address of `host`, within `timeout`. asyncssh resolves in the event loop's
-    thread pool, outside its connect deadline, and asyncio.run() waits for that thread at
-    the end (measured: a resolver hanging 12 s held push and scan 12 s). Here the lookup
-    runs in a daemon thread that is left behind if it hangs."""
+MAX_ADDRESSES = 4
+
+
+def resolve(host: str, port: int, timeout: float) -> list[str]:
+    """The addresses of `host`, IPv4 first (a name with an AAAA record that is not routable
+    from a container must still work), at most MAX_ADDRESSES; [] if the lookup fails or
+    takes longer than `timeout`. asyncssh resolves in the event loop's thread pool, outside
+    its connect deadline, and asyncio.run() waits for that thread at the end (measured: a
+    resolver hanging 12 s held push and scan 12 s). Here the lookup runs in a daemon thread
+    that is left behind if it hangs. An address – also a scoped IPv6 one – is kept as given."""
     try:
-        return socket.inet_pton(socket.AF_INET6 if ":" in host else socket.AF_INET, host) and host
-    except (OSError, ValueError):
+        ipaddress.ip_address(host)
+        return [host]
+    except ValueError:
         pass
     result: list = []
 
     def look() -> None:
         try:
-            result.append(socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)[0][4][0])
+            infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
         except (OSError, UnicodeError, ValueError):
-            result.append(None)
+            infos = []
+        ordered = sorted(infos, key=lambda i: 0 if i[0] == socket.AF_INET else 1)
+        result.append(list(dict.fromkeys(i[4][0] for i in ordered))[:MAX_ADDRESSES])
 
     worker = threading.Thread(target=look, name="proxykeep-resolve", daemon=True)
     worker.start()
     worker.join(timeout)
-    return result[0] if result else None
+    return result[0] if result else []
 
 
 def _target_problem(target: Target) -> bool:
@@ -337,7 +345,16 @@ async def _read_capped(stream) -> bytes:
     return data
 
 
-async def _push(target: Target, client_key: ClientKey, payload: Secret, address: str) -> Outcome:
+async def _other_host_key(asyncssh, address: str, port: int, pinned) -> bool:
+    """After a connection that ended during the key exchange: does the target show another
+    key now? Both sides abort a failed key exchange at once, so asyncssh reports either
+    KeyExchangeFailed or ConnectionLost (measured in review: 5 of 60). Nothing was sent."""
+    scanned = await _scan_one(asyncssh, address, port)
+    canon = " ".join(pinned.export_public_key("openssh").decode("ascii").split()[:2])
+    return scanned is not None and scanned.host_key != canon
+
+
+async def _push(target: Target, client_key: ClientKey, payload: Secret, addresses: list[str]) -> Outcome:
     asyncssh = _asyncssh()
     try:
         pinned = asyncssh.import_public_key(target.host_key)
@@ -350,16 +367,24 @@ async def _push(target: Target, client_key: ClientKey, payload: Secret, address:
     sent = False
     try:
         async with asyncio.timeout(PUSH_DEADLINE):
-            try:
-                conn = await asyncssh.connect(address, target.port, username=target.user,
-                                              **_options(asyncssh, client_key.key, pinned))
-            except asyncssh.HostKeyNotVerifiable:
-                return Outcome(RED, "host_key")
-            except asyncssh.KeyExchangeFailed:
-                return Outcome(RED, "host_key")     # the target has no key of the pinned type (any more)
-            except asyncssh.PermissionDenied:
-                return Outcome(RED, "auth")
-            except (OSError, asyncssh.Error, TimeoutError, ValueError):
+            conn = None
+            for address in addresses:
+                try:
+                    conn = await asyncssh.connect(address, target.port, username=target.user,
+                                                  **_options(asyncssh, client_key.key, pinned))
+                    break
+                except asyncssh.HostKeyNotVerifiable:
+                    return Outcome(RED, "host_key")
+                except asyncssh.KeyExchangeFailed:
+                    return Outcome(RED, "host_key")     # the target has no key of the pinned type (any more)
+                except asyncssh.PermissionDenied:
+                    return Outcome(RED, "auth")
+                except (asyncssh.ConnectionLost, asyncssh.DisconnectError):
+                    if await _other_host_key(asyncssh, address, target.port, pinned):
+                        return Outcome(RED, "host_key")
+                except (OSError, asyncssh.Error, TimeoutError, ValueError):
+                    pass                                # the next address, if any
+            if conn is None:
                 return Outcome(YELLOW, "unreachable")
             async with conn:
                 try:
@@ -386,11 +411,11 @@ async def _push(target: Target, client_key: ClientKey, payload: Secret, address:
 
 def push(target: Target, client_key: ClientKey, payload: Secret) -> Outcome:
     """One push, blocking; call it from a worker thread (no running event loop)."""
-    address = resolve(target.host, target.port, CONNECT_TIMEOUT) if not _target_problem(target) else target.host
-    if address is None:
+    addresses = resolve(target.host, target.port, CONNECT_TIMEOUT) if not _target_problem(target) else [target.host]
+    if not addresses:
         outcome = Outcome(YELLOW, "unreachable")
     else:
-        outcome = asyncio.run(_push(target, client_key, payload, address))
+        outcome = asyncio.run(_push(target, client_key, payload, addresses))
     log.info("push to target %r: %s (%s)", target.name, outcome.color, outcome.kind)
     return outcome
 
@@ -401,15 +426,17 @@ class Scanned:
     fingerprint: str              # SHA256:…
 
 
-async def _scan(host: str, port: int) -> Scanned | None:
-    asyncssh = _asyncssh()
+async def _scan_one(asyncssh, address: str, port: int) -> Scanned | None:
     try:
         async with asyncio.timeout(CONNECT_TIMEOUT + 1):
-            key = await asyncssh.get_server_host_key(host, port, config=None,
-                                                     server_host_key_algs=list(SCAN_ALGS),
-                                                     options=asyncssh.SSHClientConnectionOptions(
-                                                         x509_trusted_certs=None, x509_trusted_cert_paths=None,
-                                                         config=None))
+            # no client key at all (without client_keys=None asyncssh opens ~/.ssh/id_* – HOME is
+            # /data in the image – and fails on a broken one, measured in review), no agent, no
+            # ssh config, no X.509 trust files
+            key = await asyncssh.get_server_host_key(
+                address, port, server_host_key_algs=list(SCAN_ALGS),
+                options=asyncssh.SSHClientConnectionOptions(
+                    client_keys=None, agent_path=None, config=None, known_hosts=None,
+                    x509_trusted_certs=None, x509_trusted_cert_paths=None))
     except (OSError, asyncssh.Error, TimeoutError, ValueError):
         return None
     if key is None:
@@ -418,9 +445,18 @@ async def _scan(host: str, port: int) -> Scanned | None:
     return Scanned(f"{canon[0]} {canon[1]}", key.get_fingerprint("sha256"))
 
 
+async def _scan(addresses: list[str], port: int) -> Scanned | None:
+    asyncssh = _asyncssh()
+    for address in addresses:
+        scanned = await _scan_one(asyncssh, address, port)
+        if scanned is not None:
+            return scanned
+    return None
+
+
 def scan_host_key(host: str, port: int) -> Scanned | None:
     """The host key a target shows now, for the person to confirm; None if unreachable."""
-    if not 1 <= port <= 65535:
+    if not isinstance(port, int) or not 1 <= port <= 65535 or not host:
         return None
-    address = resolve(host, port, CONNECT_TIMEOUT)
-    return asyncio.run(_scan(address, port)) if address else None
+    addresses = resolve(host, port, CONNECT_TIMEOUT)
+    return asyncio.run(_scan(addresses, port)) if addresses else None

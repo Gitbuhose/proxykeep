@@ -377,9 +377,11 @@ def rsa_only(monkeypatch):
 
 def test_host_key_of_another_type_is_red(rsa_only, payload):
     """The target now has only an RSA key, the pin is Ed25519: a changed host key (red),
-    not "unreachable" (asyncssh says KeyExchangeFailed)."""
-    o = sshpush.push(rsa_only.target(rsa_only.host_ed), rsa_only.client_key(), payload)
-    assert (o.color, o.kind, o.sent) == ("red", "host_key", False)
+    not "unreachable". asyncssh says KeyExchangeFailed or, when the server's close comes
+    first, ConnectionLost (5 of 60 in review): every one of 20 tries must be red."""
+    for _ in range(20):
+        o = sshpush.push(rsa_only.target(rsa_only.host_ed), rsa_only.client_key(), payload)
+        assert (o.color, o.kind, o.sent) == ("red", "host_key", False)
     assert rsa_only.sessions == 0
 
 
@@ -472,9 +474,39 @@ def test_slow_resolver_stays_within_the_connect_deadline(monkeypatch, payload):
 
 
 def test_resolve_keeps_addresses():
-    assert sshpush.resolve("198.51.100.45", 22, 1) == "198.51.100.45"
-    assert sshpush.resolve("2001:db8::45", 22, 1) == "2001:db8::45"
-    assert sshpush.resolve("localhost", 22, 5) in ("127.0.0.1", "::1")
+    assert sshpush.resolve("198.51.100.45", 22, 1) == ["198.51.100.45"]
+    assert sshpush.resolve("2001:db8::45", 22, 1) == ["2001:db8::45"]
+    assert sshpush.resolve("fe80::1%lo", 22, 1) == ["fe80::1%lo"]        # the scope stays
+    assert set(sshpush.resolve("localhost", 22, 5)) <= {"127.0.0.1", "::1"}
+
+
+def test_resolve_puts_ipv4_first(monkeypatch):
+    def fake(host, port, type=0):  # noqa: A002
+        return [(socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("2001:db8::45", port, 0, 0)),
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("198.51.100.45", port)),
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("198.51.100.45", port))]
+    monkeypatch.setattr(sshpush.socket, "getaddrinfo", fake)
+    assert sshpush.resolve("ck.example.org", 22, 1) == ["198.51.100.45", "2001:db8::45"]
+
+
+def test_push_tries_the_next_address(rec, payload, monkeypatch):
+    """The first address has no SSH server (refused): the second one is used."""
+    def fake(host, port, type=0):  # noqa: A002
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.2", port)),
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", port))]
+    monkeypatch.setattr(sshpush.socket, "getaddrinfo", fake)
+    t = rec.target()
+    t = sshpush.Target(t.name, "ck.example.org", t.port, t.user, t.host_key)
+    assert sshpush.push(t, rec.client_key(), payload).kind == "ok"
+    assert sshpush.scan_host_key("ck.example.org", rec.port).fingerprint == rec.host_ed.get_fingerprint("sha256")
+
+
+def test_scan_ignores_client_keys_in_home(rec, monkeypatch, tmp_path):
+    """HOME is /data in the image: a broken ~/.ssh/id_ed25519 there must not matter."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    (tmp_path / ".ssh").mkdir()
+    (tmp_path / ".ssh" / "id_ed25519").write_text("garbage")
+    assert sshpush.scan_host_key("127.0.0.1", rec.port) is not None
 
 
 @pytest.mark.parametrize(("host", "port", "user"), [
@@ -528,10 +560,24 @@ def _bundle(*parts):
     lambda: _bundle(pem(leaf()), "-----begin CERTIFICATE-----\nAA==\n-----end CERTIFICATE-----", key_pem("ec")),
     lambda: _bundle(pem(leaf()), "some text", key_pem("ec")),                                      # between blocks
     lambda: _bundle(pem(leaf()), key_pem("ec"), "trailing"),
+    lambda: _bundle(pem(leaf()), "\x0b\x1c", key_pem("ec")),                                     # odd white space
     lambda: _bundle(pem(leaf()), "-----BEGIN CERTIFICATE-----\nAA==", key_pem("ec")),              # not closed
 ])
 def test_limits_form(make):
     assert sshpush.limits_problem(make()).key == "ssh_form"
+
+
+def test_limits_checks_the_key_block_that_is_sent(rsa_small):
+    """A certificate block whose body holds a valid key text, then a weak key: the weak one
+    is the one counted and sent, so it is the one checked."""
+    good = key_pem("ec").strip()
+    fake = "-----BEGIN CERTIFICATE-----\n" + good + "\n-----END CERTIFICATE-----"
+    assert sshpush.limits_problem(_bundle(pem(leaf()), fake, _key(rsa_small).reveal())).key == "ssh_key"
+
+
+@pytest.fixture(scope="module")
+def rsa_small():
+    return rsa.generate_private_key(65537, 1024)
 
 
 def test_limits_key_anywhere_is_fine():
