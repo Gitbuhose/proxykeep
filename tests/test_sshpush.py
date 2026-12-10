@@ -656,6 +656,9 @@ def test_connect_budget_covers_all_addresses(monkeypatch, payload):
         start = time.monotonic()
         o = sshpush.push(t, sshpush.ClientKey(key, "", ""), payload)
         assert o.kind == "unreachable" and time.monotonic() - start < 2.5
+        start = time.monotonic()
+        assert sshpush.scan_host_key("ck.example.org", ports[0]) is None
+        assert time.monotonic() - start < 2.5
     finally:
         for s in silent:
             s.close()

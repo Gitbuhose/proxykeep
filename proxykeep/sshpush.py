@@ -466,11 +466,16 @@ async def _scan_one(asyncssh, address: str, port: int, algs: list[str] | None = 
 
 
 async def _scan(addresses: list[str], port: int) -> Scanned | None:
+    """The first address that shows a key; all addresses together within CONNECT_BUDGET."""
     asyncssh = _asyncssh()
-    for address in addresses:
-        scanned = await _scan_one(asyncssh, address, port)
-        if scanned is not None:
-            return scanned
+    try:
+        async with asyncio.timeout(CONNECT_BUDGET):
+            for address in addresses:
+                scanned = await _scan_one(asyncssh, address, port)
+                if scanned is not None:
+                    return scanned
+    except TimeoutError:
+        pass
     return None
 
 
