@@ -1,5 +1,5 @@
 {% extends "base.html" %}
-{% from "_macros.html" import source_errors, days, problems, hints, action_msg with context %}
+{% from "_macros.html" import source_errors, days, problems, hints, action_msg, push_summary, target_boxes with context %}
 {% block title %}{{ t('certs.title') }}{% endblock %}
 {% block content %}
 <h1 class="h3 mb-2">{{ t('certs.title') }}</h1>
@@ -11,6 +11,7 @@
   {{ action_msg(action) }}
   {% if action.kind == 'delete' and action.status == 'ok' %}<div class="small mt-1">{{ t('delete.files_left', id=action.npm_cert_id) }}</div>{% endif %}
 </div>
+{% if pushed %}{{ push_summary(pushed) }}{% endif %}
 {% endif %}
 {% if checked and checked.problems %}
 <div class="alert alert-danger py-2" role="alert" id="upload-problems">
@@ -48,6 +49,7 @@
       </div>
       {% endfor %}
       <div class="small text-danger mb-2" data-pk-pem-msg hidden></div>
+      {{ target_boxes(targets, ticked, ssh_key) }}
       <button class="btn btn-sm btn-primary" type="submit">{{ t('upload.submit') }}</button>
       <div class="form-text">{{ t('upload.after') }}</div>
     </form>

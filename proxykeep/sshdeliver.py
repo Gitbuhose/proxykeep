@@ -1,0 +1,175 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Pushing a certificate to SSH targets in the background (stage 3b), and its log.
+
+`start` writes one `ssh_push` row and a `pending` row per target before anything leaves
+ProxyKeep; `run` then pushes to the targets one after another, writes each result, and
+records an `ok`/`unchanged` answer with the target (`sshtargets.record_answer`). The key
+lives only in the Secret handed to `run`, in the memory of that job; nothing of it is
+stored. `recover` marks rows that a process left `pending` or `running` when it ended:
+those targets did not get the certificate from that push ("not delivered", yellow).
+
+There is no automatic retry: a yellow target needs the files again (form "push to SSH
+targets"), and the key is gone once the job ends.
+"""
+
+from __future__ import annotations
+
+import logging
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import UTC, datetime
+
+from sqlalchemy import Connection, Engine, insert, select, update
+
+from proxykeep import sshpush, sshtargets
+from proxykeep.db.tables import ssh_push, ssh_push_target
+from proxykeep.secret import Secret
+
+log = logging.getLogger("proxykeep.sshdeliver")
+
+RUNNING, DONE, PENDING = "running", "done", "pending"
+NOT_DELIVERED = "not_delivered"
+
+
+@dataclass(frozen=True)
+class Result:
+    id: int
+    target_id: int
+    target_name: str
+    address: str
+    status: str
+    color: str | None
+    kind: str | None
+    line: str | None
+    exit_status: int | None
+    finished_at: datetime | None
+
+
+@dataclass(frozen=True)
+class Push:
+    id: int
+    cert_action_id: int | None
+    name: str
+    sha256: str
+    not_after: datetime
+    actor: str
+    started_at: datetime
+    finished_at: datetime | None
+    status: str
+    results: tuple[Result, ...] = ()
+
+    @property
+    def running(self) -> bool:
+        return self.status == RUNNING
+
+    def tally(self, color: str) -> int:
+        return sum(1 for r in self.results if r.color == color)
+
+
+def _now() -> datetime:
+    return datetime.now(UTC).replace(tzinfo=None)
+
+
+def _utc(value: datetime | None) -> datetime | None:
+    return value.replace(tzinfo=UTC) if value is not None and value.tzinfo is None else value
+
+
+def start(engine: Engine, *, cert_action_id: int | None, name: str, sha256: str, not_after: datetime, actor: str,
+          targets: list[sshtargets.Row]) -> int:
+    """The log rows, written before the first connection."""
+    now = _now()
+    with engine.begin() as conn:
+        push_id = conn.execute(insert(ssh_push).values(
+            cert_action_id=cert_action_id, name=name[:255], sha256=sha256, not_after=not_after.astimezone(UTC)
+            .replace(tzinfo=None), actor=actor[:64], started_at=now, finished_at=None,
+            status=RUNNING)).inserted_primary_key[0]
+        for t in targets:
+            conn.execute(insert(ssh_push_target).values(
+                push_id=push_id, target_id=t.id, target_name=t.name, address=t.address[:300], status=PENDING))
+    return push_id
+
+
+def run(engine: Engine, push_id: int, payload: Secret, client_key: sshpush.ClientKey,
+        push: Callable[[sshpush.Target, sshpush.ClientKey, Secret], sshpush.Outcome] = sshpush.push) -> None:
+    """Push to every pending target of the push, one after another. Meant for a worker
+    thread; an unexpected error ends the push with the remaining targets not delivered."""
+    try:
+        with engine.connect() as conn:
+            rows = conn.execute(select(ssh_push_target).where(ssh_push_target.c.push_id == push_id,
+                                                              ssh_push_target.c.status == PENDING)
+                                .order_by(ssh_push_target.c.id)).all()
+        for row in rows:
+            with engine.begin() as conn:
+                target = sshtargets.get(conn, row.target_id)
+                conn.execute(update(ssh_push_target).where(ssh_push_target.c.id == row.id)
+                             .values(status=RUNNING, started_at=_now()))
+            if target is None:                                  # removed meanwhile
+                _finish_row(engine, row.id, sshpush.YELLOW, NOT_DELIVERED, None, None)
+                continue
+            try:
+                outcome = push(target.target(), client_key, payload)
+            except Exception:  # noqa: BLE001 - one target must not stop the others; never the key in a message
+                log.exception("push to target %r failed unexpectedly", target.name)
+                outcome = sshpush.Outcome(sshpush.YELLOW, "lost")
+            _finish_row(engine, row.id, outcome.color, outcome.kind, outcome.line or None, outcome.exit_status)
+            if outcome.color == sshpush.GREEN and outcome.not_after and outcome.sha256:
+                sshtargets.record_answer(engine, target.id, outcome.not_after, outcome.sha256)
+    finally:
+        del payload
+        _close(engine, push_id)
+
+
+def _finish_row(engine: Engine, row_id: int, color: str, kind: str, line: str | None,
+                exit_status: int | None) -> None:
+    with engine.begin() as conn:
+        conn.execute(update(ssh_push_target).where(ssh_push_target.c.id == row_id).values(
+            status=DONE, color=color, kind=kind, line=line[:255] if line else None, exit_status=exit_status,
+            finished_at=_now()))
+
+
+def _close(engine: Engine, push_id: int) -> None:
+    """End the push; targets not reached are 'not delivered'."""
+    now = _now()
+    with engine.begin() as conn:
+        conn.execute(update(ssh_push_target).where(ssh_push_target.c.push_id == push_id,
+                                                   ssh_push_target.c.status != DONE)
+                     .values(status=DONE, color=sshpush.YELLOW, kind=NOT_DELIVERED, finished_at=now))
+        conn.execute(update(ssh_push).where(ssh_push.c.id == push_id, ssh_push.c.status == RUNNING)
+                     .values(status=DONE, finished_at=now))
+
+
+def recover(engine: Engine) -> int:
+    """At start: pushes a process left running. Their key is gone with that process."""
+    with engine.connect() as conn:
+        ids = conn.execute(select(ssh_push.c.id).where(ssh_push.c.status == RUNNING)).scalars().all()
+    for push_id in ids:
+        _close(engine, push_id)
+    return len(ids)
+
+
+def _result(r) -> Result:
+    return Result(r.id, r.target_id, r.target_name, r.address, r.status, r.color, r.kind, r.line, r.exit_status,
+                  _utc(r.finished_at))
+
+
+def _push(conn: Connection, r) -> Push:
+    results = conn.execute(select(ssh_push_target).where(ssh_push_target.c.push_id == r.id)
+                           .order_by(ssh_push_target.c.id)).all()
+    return Push(r.id, r.cert_action_id, r.name, r.sha256, _utc(r.not_after), r.actor, _utc(r.started_at),
+                _utc(r.finished_at), r.status, tuple(_result(x) for x in results))
+
+
+def get(conn: Connection, push_id: int) -> Push | None:
+    r = conn.execute(select(ssh_push).where(ssh_push.c.id == push_id)).first()
+    return _push(conn, r) if r else None
+
+
+def for_upload(conn: Connection, cert_action_id: int) -> Push | None:
+    r = conn.execute(select(ssh_push).where(ssh_push.c.cert_action_id == cert_action_id)
+                     .order_by(ssh_push.c.id.desc())).first()
+    return _push(conn, r) if r else None
+
+
+def recent(conn: Connection, limit: int = 10) -> list[Push]:
+    rows = conn.execute(select(ssh_push).order_by(ssh_push.c.id.desc()).limit(limit)).all()
+    return [_push(conn, r) for r in rows]

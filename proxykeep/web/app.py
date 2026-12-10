@@ -46,6 +46,7 @@ from proxykeep import (
     hostcreate,
     inventory,
     runs,
+    sshdeliver,
     sshpush,
     sshtargets,
     switch,
@@ -79,6 +80,8 @@ BODY_TIMEOUT = 15.0              # seconds for a whole request body (an upload i
 BODY_SLOTS = 64                  # bodies still incomplete after 1 s, read at the same time (no signed session)
 UPLOAD_FIELDS = ("csrf_token", "name", "certificate", "chain", "key")
 ID_RE = re.compile(r"[1-9][0-9]{0,9}")
+PUSH_FIELDS = ("csrf_token", "certificate", "chain", "key")
+SSH_BOX_RE = re.compile(r"ssh_([1-9][0-9]{0,8})")
 DATE_PARAMS = {"date", "current", "until"}
 ISO_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}([+-]\d{2}:\d{2})?$")
 
@@ -101,6 +104,7 @@ class State:
     npm_transport: httpx.BaseTransport | None = None
     dns_transport: httpx.BaseTransport | None = None
     scan: Callable[[str, int], sshpush.Scanned | None] = sshpush.scan_host_key
+    push: Callable[[sshpush.Target, sshpush.ClientKey, Secret], sshpush.Outcome] = sshpush.push
 
 
 def _spawn_thread(work: Callable[[], object]) -> None:
@@ -125,6 +129,10 @@ def _startup(settings: Settings, engine: Engine | None) -> tuple[Engine, str | N
             log.warning("ADMIN_PASSWORD_HASH is set for %r, but these accounts can still sign in: %s "
                         "(remove them from the database if they are no longer wanted)",
                         settings.admin_user, ", ".join(others))
+    left = sshdeliver.recover(engine)
+    if left:
+        log.warning("%d push(es) to SSH targets were cut off by the last stop; their open targets are marked "
+                    "'not delivered'", left)
     with engine.connect() as conn:
         need_setup = not auth.has_account(conn)
     code = None
@@ -160,7 +168,8 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
                trust: certcheck.TrustStore | None = None, spawn: Callable | None = None,
                probe: Callable[[str, int, str], str] | None = None,
                sleep: Callable[[float], None] | None = None,
-               scan: Callable[[str, int], sshpush.Scanned | None] | None = None) -> FastAPI:
+               scan: Callable[[str, int], sshpush.Scanned | None] | None = None,
+               push: Callable[[sshpush.Target, sshpush.ClientKey, Secret], sshpush.Outcome] | None = None) -> FastAPI:
     engine, code = _startup(settings, engine)
     secret = auth.load_app_secret(settings.app_secret, settings.data_dir)
     if trust is None:
@@ -174,7 +183,8 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
         throttle=auth.Throttle(), translator=Translator(), setup_code=code,
         tokens=npm_provider.TokenCache(), resolver=resolver or Resolver(),
         trust=trust, spawn=spawn or _spawn_thread, probe=probe or tlsprobe.served_sha256, sleep=sleep or time.sleep,
-        npm_transport=npm_transport, dns_transport=dns_transport, scan=scan or sshpush.scan_host_key)
+        npm_transport=npm_transport, dns_transport=dns_transport, scan=scan or sshpush.scan_host_key,
+        push=push or sshpush.push)
     zone = ZoneInfo(settings.tz)
 
     @asynccontextmanager
@@ -195,7 +205,8 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
     # own message up to UPLOAD_MAX_BODY; twice that is refused here, and without a signed
     # session everything above FORM_MAX_BODY). Only TrustedHostMiddleware, Starlette's
     # ServerErrorMiddleware and SecurityHeaders (see _App) sit outside it.
-    app.add_middleware(BodyLimit, default=FORM_MAX_BODY, per_path={"/certificates/upload": 2 * UPLOAD_MAX_BODY},
+    app.add_middleware(BodyLimit, default=FORM_MAX_BODY, per_path={"/certificates/upload": 2 * UPLOAD_MAX_BODY,
+                                                                "/targets/push": 2 * UPLOAD_MAX_BODY},
                        timeout=BODY_TIMEOUT, slots=BODY_SLOTS, signed=signed_session)
     if settings.allowed_hosts:
         # against DNS rebinding: a foreign name pointed at ProxyKeep's address gets 400. Loopback and
@@ -497,17 +508,25 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
 
     def certificates_view(request: Request, sess, *, action=None, form: dict | None = None,
                           checked: upload.Checked | None = None, error: str | None = None,
-                          status: int = 200) -> HTMLResponse:
+                          ticked: set[int] | None = None, status: int = 200) -> HTMLResponse:
         inv = load(with_dns=False)
         deletable = {cid: upload.delete_problem(v, inv.main_cert_id) is None for cid, v in inv.certs.items()}
+        targets, key = ssh_form_state()
+        pushed = None
+        if action is not None and getattr(action, "kind", None) == certactions.UPLOAD:
+            with engine.connect() as conn:
+                pushed = sshdeliver.for_upload(conn, action.id)
         return render(request, "certificates.html", {
             "inv": inv, "deletable": deletable, "action": action, "form": form or {}, "checked": checked,
-            "error": error, "open_upload": form is not None}, sess=sess, status=status)
+            "error": error, "open_upload": form is not None, "targets": targets, "ssh_key": key, "pushed": pushed,
+            "ticked": ticked if ticked is not None else {r.id for r in targets if r.push_default}},
+            sess=sess, status=status)
 
-    async def read_upload_form(request: Request) -> dict[str, str] | Response:
-        """The upload form, read by hand instead of through Form(): only URL-encoded bodies
-        (Starlette may write multipart file parts to a temporary file), at most
-        UPLOAD_MAX_BODY bytes, parsed in memory, each field once."""
+    async def read_upload_form(request: Request, fields: tuple[str, ...] = UPLOAD_FIELDS) -> dict[str, str] | Response:
+        """A form with a private key (upload, push to SSH targets), read by hand instead of
+        through Form(): only URL-encoded bodies (Starlette may write multipart file parts to a
+        temporary file), at most UPLOAD_MAX_BODY bytes, parsed in memory, each field once.
+        Besides `fields`, boxes `ssh_<target id>` for SSH targets."""
         lang = lang_of(request)
         ctype = (request.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
         if ctype != "application/x-www-form-urlencoded":
@@ -526,11 +545,13 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
                 return too_big
         try:
             pairs = parse_qsl(bytes(body).decode("utf-8"), keep_blank_values=True, strict_parsing=False,
-                              max_num_fields=len(UPLOAD_FIELDS) + 1)
+                              max_num_fields=len(fields) + sshtargets.MAX_TARGETS + 1)
         except (UnicodeDecodeError, ValueError):
             pairs = None
         names = [k for k, _ in pairs] if pairs is not None else []
-        if pairs is None or len(set(names)) != len(names) or set(names) - set(UPLOAD_FIELDS):
+        extra = {n for n in names if SSH_BOX_RE.fullmatch(n)}
+        if (pairs is None or len(set(names)) != len(names) or set(names) - set(fields) - extra
+                or len(extra) > sshtargets.MAX_TARGETS):
             return PlainTextResponse(state.translator.t(lang, "error.invalid_form"), status_code=400)
         return dict(pairs)
 
@@ -564,15 +585,20 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
         inv = load(with_dns=False)
         if not inv.npm_ok:
             return certificates_view(request, sess, form=form, error="upload.err.npm", status=502)
+        ticked = ticked_ids(data)
         checked = upload.check(data.get("name", ""), data.get("certificate", ""), data.get("chain", ""), key,
                                state.trust, inv)
+        targets, client, payload = ssh_plan(checked, ticked)
         if not checked.ok:
-            return certificates_view(request, sess, form=form, checked=checked, status=400)
+            return certificates_view(request, sess, form=form, checked=checked, ticked=ticked, status=400)
         result = upload.run(engine, open_npm, checked, sess[1].name, known=set(inv.certs))
         if not result.ok:
             with engine.connect() as conn:
                 action = certactions.get(conn, result.action_id)
-            return certificates_view(request, sess, form=form, checked=checked, action=action, status=502)
+            return certificates_view(request, sess, form=form, checked=checked, action=action, ticked=ticked,
+                                     status=502)
+        if targets:
+            launch_push(checked, targets, client, payload, sess[1].name, cert_action_id=result.action_id)
         if inv.main_cert_id is not None:
             return redirect(f"/switch?from={inv.main_cert_id}&to={result.npm_id}&upload={result.action_id}")
         return redirect(f"/certificates?action={result.action_id}")
@@ -820,8 +846,13 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
                      notice: str | None = None, status: int = 200) -> HTMLResponse:
         with engine.connect() as conn:
             rows = sshtargets.all_rows(conn)
+            pushes = sshdeliver.recent(conn)
         key, key_error = client_key()
-        return render(request, "targets.html", {
+        main = None
+        if rows and settings.npm_configured:
+            inv = load(with_dns=False)
+            main = inv.main_cert if inv.npm_ok else None
+        return render(request, "targets.html", {"pushes": pushes, "main": main,
             "rows": rows, "form": form or sshtargets.Form(), "checked": checked, "error": error, "notice": notice,
             "key": key, "key_error": key_error, "key_file": settings.ssh_key_file,
             "max_targets": sshtargets.MAX_TARGETS}, sess=sess, status=status)
@@ -875,6 +906,109 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
         log.info("SSH target %r added by %s (%r, host key %s)", checked.name, sess[1].name,
                  f"{checked.username}@{checked.host}:{checked.port}", checked.fingerprint)
         return redirect("/targets?done=added")
+
+    # --- pushing to SSH targets (stage 3b) --------------------------------------------------
+
+    def ssh_form_state() -> tuple[list[sshtargets.Row], sshpush.ClientKey | None]:
+        with engine.connect() as conn:
+            rows = sshtargets.all_rows(conn)
+        return rows, (client_key()[0] if rows else None)
+
+    def ticked_ids(data: dict[str, str]) -> set[int]:
+        """The boxes `ssh_<id>` of a form (popped from `data`)."""
+        out = set()
+        for name in [n for n in data if SSH_BOX_RE.fullmatch(n)]:
+            if data.pop(name) == "1":
+                out.add(int(SSH_BOX_RE.fullmatch(name).group(1)))
+        return out
+
+    def ssh_plan(checked: upload.Checked, ticked: set[int]):
+        """The targets to push to, the client key and the bundle; problems go into
+        `checked.problems` (so nothing is sent and nothing uploaded)."""
+        if not ticked:
+            return [], None, None
+        with engine.connect() as conn:
+            rows = [r for r in sshtargets.all_rows(conn) if r.id in ticked]
+        if len(rows) != len(ticked):
+            checked.problems.append(certcheck.Problem("ssh_gone"))
+            return [], None, None
+        key, code = client_key()
+        if key is None:
+            checked.problems.append(certcheck.Problem("ssh_no_key", {"code": code}))
+            return [], None, None
+        if not checked.ok or checked.key is None:
+            return [], None, None
+        payload = sshpush.bundle(checked.certificate_pem, checked.chain_pem, checked.key)
+        problem = sshpush.limits_problem(payload)
+        if problem:
+            checked.problems.append(problem)
+            return [], None, None
+        return rows, key, payload
+
+    def launch_push(checked: upload.Checked, targets: list[sshtargets.Row], client: sshpush.ClientKey,
+                    payload: Secret, actor: str, cert_action_id: int | None) -> int:
+        push_id = sshdeliver.start(engine, cert_action_id=cert_action_id, name=checked.name,
+                                   sha256=checked.info.sha256.replace(":", "").lower(),
+                                   not_after=checked.info.not_after, actor=actor, targets=targets)
+        log.info("push %d of %r to %d SSH target(s) started by %s", push_id, checked.name, len(targets), actor)
+        state.spawn(lambda: sshdeliver.run(engine, push_id, payload, client, push=state.push))
+        return push_id
+
+    def push_form_view(request: Request, sess, *, form: dict | None = None, checked=None, ticked=None,
+                       error: str | None = None, status: int = 200) -> HTMLResponse:
+        targets, key = ssh_form_state()
+        _key, key_error = client_key()
+        return render(request, "target_push.html", {
+            "targets": targets, "key": key, "key_error": key_error, "form": form or {}, "checked": checked,
+            "error": error, "ticked": ticked if ticked is not None else {r.id for r in targets if r.push_default}},
+            sess=sess, status=status)
+
+    @app.get("/targets/push", response_class=HTMLResponse)
+    def push_form(request: Request, target: str = ""):
+        sess = current(request)
+        if sess is None:
+            return redirect("/login")
+        one = as_id(target)
+        return push_form_view(request, sess, ticked={one} if one else None)
+
+    @app.post("/targets/push", response_class=HTMLResponse)
+    async def push_post(request: Request):
+        sess = current(request)
+        if sess is None:
+            return redirect("/login")
+        if not same_origin(request):
+            return forbidden(request)
+        data = await read_upload_form(request, PUSH_FIELDS)
+        if isinstance(data, Response):
+            return data
+        key = Secret(data.pop("key", ""))
+        if not state.csrf.check(auth.session_binding(sess[0]), "/targets/push", data.get("csrf_token", "")):
+            return forbidden(request)
+        return await run_in_threadpool(push_work, request, sess, data, key)
+
+    def push_work(request: Request, sess, data: dict[str, str], key: Secret) -> Response:
+        form = {"certificate": upload.public_text(data.get("certificate", "")[:upload.MAX_FIELD]),
+                "chain": upload.public_text(data.get("chain", "")[:upload.MAX_FIELD])}
+        ticked = ticked_ids(data)
+        checked = upload.check("", data.get("certificate", ""), data.get("chain", ""), key, state.trust)
+        if not ticked:
+            checked.problems.append(certcheck.Problem("ssh_none"))
+        targets, client, payload = ssh_plan(checked, ticked)
+        if not checked.ok:
+            return push_form_view(request, sess, form=form, checked=checked, ticked=ticked, status=400)
+        push_id = launch_push(checked, targets, client, payload, sess[1].name, cert_action_id=None)
+        return redirect(f"/pushes/{push_id}")
+
+    @app.get("/pushes/{push_id}", response_class=HTMLResponse)
+    def push_page(request: Request, push_id: str):
+        sess = current(request)
+        if sess is None:
+            return redirect("/login")
+        with engine.connect() as conn:
+            pushed = sshdeliver.get(conn, as_id(push_id)) if id_text(push_id) else None
+        if pushed is None:
+            return not_found(request)
+        return render(request, "push.html", {"pushed": pushed}, sess=sess)
 
     @app.get("/targets/{target_id}", response_class=HTMLResponse)
     def target_get(request: Request, target_id: str):
@@ -1013,9 +1147,11 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
             plan = switch.build(inv, from_id, to_id, own_names(request), state.trust)
         with engine.connect() as conn:
             busy = runs.lock_busy(conn)
+            pushed = sshdeliver.for_upload(conn, action.id) if action is not None else None
         return render(request, "switch.html", {
             "inv": inv, "plan": plan, "from_id": from_id, "to_id": to_id, "busy": busy, "error": error,
-            "chosen": chosen, "probe": settings.probe_target, "uploaded": action}, sess=sess, status=status)
+            "chosen": chosen, "probe": settings.probe_target, "uploaded": action, "pushed": pushed},
+            sess=sess, status=status)
 
     @app.get("/switch", response_class=HTMLResponse)
     def switch_get(request: Request):
