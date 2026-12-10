@@ -106,7 +106,10 @@ def test_unreachable_target_is_an_error(site):
 
 @pytest.mark.parametrize(("field", "value"), [
     ("name", ""), ("name", "x" * 65), ("host", "not a host"), ("host", "-bad.example.org"), ("host", "1.2.3"),
-    ("port", "0"), ("port", "65536"), ("port", "ssh"), ("username", "-root"), ("username", "a b"),
+    ("port", "0"), ("port", "65536"), ("port", "ssh"), ("port", "+22"), ("port", "2_2"), ("port", "\u0662\u0662"),
+    ("username", "-root"), ("username", "a b"),
+    ("host", "fe80::1%a b"), ("host", "fe80::1%\u00e9"), ("host", "fe80::1%a\ninfo x"), ("host", "198.51.100.45%eth0"),
+    ("host", "2001:db8::45%eth0"), ("host", "ck.example.org%eth0"), ("host", "b\u00fcro.example.org"),
     ("username", "x" * 33), ("host_key", "ssh-ed25519 broken"),
 ])
 def test_form_checks(site, field, value):
@@ -118,7 +121,7 @@ def test_form_checks(site, field, value):
 
 @pytest.mark.parametrize(("host", "stored"), [
     ("CK.Example.org.", "ck.example.org"), ("ck", "ck"), ("[2001:db8::45]", "2001:db8::45"),
-    ("2001:0db8::0045", "2001:db8::45"), ("198.51.100.45", "198.51.100.45"),
+    ("2001:0db8::0045", "2001:db8::45"), ("198.51.100.45", "198.51.100.45"), ("fe80::1%eth0", "fe80::1%eth0"),
 ])
 def test_host_forms(site, host, stored):
     c, _scan = site
@@ -314,3 +317,113 @@ def test_loose_key_file_is_warned(settings_factory, tmp_path):
     assert 'id="key-loose"' in c.get("/targets").text
     os.chmod(path, 0o600)
     assert 'id="key-loose"' not in c.get("/targets").text
+
+
+# --- review findings (PR #36) ----------------------------------------------------------------------
+
+@pytest.mark.parametrize(("first", "second"), [("\u00c4rger", "\u00e4rger"), ("\u00c4rger", "\u00c4rger"),
+                                               ("Cafe\u0301", "caf\u00e9")])
+def test_names_unique_beyond_ascii(site, first, second):
+    """SQLite's lower() folds ASCII only; names are compared in Python (NFC, case folded)."""
+    c, _scan = site
+    assert c.post("/targets/new", data=form(c, name=first, host_key=HOST_LINE)).status_code == 303
+    assert c.post("/targets/new", data=form(c, name=second, host_key=HOST_LINE)).status_code == 400
+    assert len(rows(c)) == 1
+
+
+def test_name_cleaned(site):
+    c, _scan = site
+    c.post("/targets/new", data=form(c, name="  ck\u200b\x07 lxc\u202e ", host_key=HOST_LINE))
+    assert rows(c)[0].name == "ck lxc"
+    c.post("/targets/new", data=form(c, name="Cafe\u0301", host_key=HOST_LINE))
+    assert "Caf\u00e9" in [r.name for r in rows(c)]                     # stored as NFC
+
+
+def test_add_rechecks_the_limit_under_the_lock(engine, monkeypatch):
+    from proxykeep.db import migrate
+    migrate.migrate(engine)
+    monkeypatch.setattr(sshtargets, "MAX_TARGETS", 1)
+    one = sshtargets.Checked(name="a", host="198.51.100.45", username="root")
+    two = sshtargets.Checked(name="b", host="198.51.100.45", username="root")
+    assert sshtargets.add(engine, one, HOST_LINE, True) is not None
+    assert sshtargets.add(engine, two, HOST_LINE, True) is None
+
+
+def test_confirmation_is_bound_to_address_and_key(site):
+    c, _scan = site
+    fields = confirm_fields(c.post("/targets/new", data=form(c)).text)
+    for change in ({"host": "198.51.100.46"}, {"port": "2222"}):
+        r = c.post("/targets/new", data={**fields, **change})
+        assert r.status_code == 409 and rows(c) == []
+    assert c.post("/targets/new", data=fields).status_code == 303
+
+
+def test_scanned_weak_key_is_refused_before_confirmation(site):
+    c, scan = site
+    weak = asyncssh.generate_private_key("ssh-rsa", key_size=1024)
+    scan.answer = sshpush.Scanned(" ".join(weak.export_public_key().decode().split()[:2]),
+                                  weak.get_fingerprint("sha256"))
+    r = c.post("/targets/new", data=form(c))
+    assert r.status_code == 502 and "targets-error" in r.text and "confirmed" not in r.text
+
+
+def test_fifo_as_key_file_does_not_hang(settings_factory, tmp_path):
+    import threading
+    path = tmp_path / "fifo"
+    os.mkfifo(path)
+    c = make_client(settings_factory(SSH_KEY_FILE=str(path)), scan=Scanner())
+    setup_account(c)
+    got = []
+    worker = threading.Thread(target=lambda: got.append(c.get("/targets")), daemon=True)
+    worker.start()
+    worker.join(3)
+    if worker.is_alive():                                    # free the hanging open() before failing
+        os.close(os.open(path, os.O_WRONLY | os.O_NONBLOCK))
+    assert got and got[0].status_code == 200 and "SSH_KEY_FILE" in got[0].text
+
+
+def test_edit_and_delete_need_origin_token_and_sign_in(site):
+    c, _scan = site
+    c.post("/targets/new", data=form(c, host_key=HOST_LINE))
+    row = rows(c)[0]
+    page = c.get(f"/targets/{row.id}").text
+    edit = {"csrf_token": token(page, f"/targets/{row.id}"), "name": "x", "username": "root"}
+    delete = {"csrf_token": token(page, f"/targets/{row.id}/delete"), "sure": "1"}
+    evil = {"Origin": "http://evil.example.org"}
+    assert c.post(f"/targets/{row.id}", data=edit, headers=evil).status_code == 403
+    assert c.post(f"/targets/{row.id}/delete", data=delete, headers=evil).status_code == 403
+    assert c.post(f"/targets/{row.id}/delete", data={**delete, "csrf_token": "x"}).status_code == 403
+    cookies = dict(c.cookies)
+    c.cookies.clear()
+    for r in (c.get(f"/targets/{row.id}"), c.post(f"/targets/{row.id}", data=edit),
+              c.post(f"/targets/{row.id}/delete", data=delete)):
+        assert r.status_code == 303 and r.headers["location"] == "/login"
+    c.cookies.update(cookies)
+    assert rows(c)[0].name == "ck"
+
+
+@pytest.mark.parametrize("path", ["/targets/abc", "/targets/1.0", "/targets/%201", "/targets/+1", "/targets/01"])
+def test_odd_ids_are_404(site, path):
+    c, _scan = site
+    c.post("/targets/new", data=form(c, host_key=HOST_LINE))
+    assert c.get(path).status_code == 404
+
+
+def test_markup_in_values_is_escaped(site):
+    c, scan = site
+    c.post("/targets/new", data=form(c, name='<b id="x">ck</b>', host_key=HOST_LINE))
+    page = c.get("/targets").text
+    assert '<b id="x">' not in page and "&lt;b id=&#34;x&#34;&gt;ck&lt;/b&gt;" in page
+    r = c.post("/targets/new", data=form(c, name='"><script>alert(1)</script>'))
+    assert r.status_code == 200 and "<script>alert(1)</script>" not in r.text
+
+
+def test_failed_edit_keeps_the_box(site):
+    c, _scan = site
+    c.post("/targets/new", data=form(c, host_key=HOST_LINE))
+    row = rows(c)[0]
+    page = c.get(f"/targets/{row.id}").text
+    r = c.post(f"/targets/{row.id}", data={"csrf_token": token(page, f"/targets/{row.id}"), "name": "",
+                                           "username": "root"})
+    assert r.status_code == 400 and 'id="e-default" name="push_default" value="1" checked' not in r.text
+

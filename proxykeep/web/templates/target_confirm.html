@@ -21,7 +21,7 @@
   <input type="hidden" name="port" value="{{ form.port }}">
   <input type="hidden" name="username" value="{{ form.username }}">
   <input type="hidden" name="host_key" value="{{ scanned.host_key }}">
-  <input type="hidden" name="confirmed" value="{{ scanned.host_key }}">
+  <input type="hidden" name="confirmed" value="{{ pin }}">
   {% if form.push_default %}<input type="hidden" name="push_default" value="1">{% endif %}
   <button class="btn btn-primary btn-sm" type="submit">{{ t('targets.confirm.button') }}</button>
   <a class="btn btn-outline-secondary btn-sm" href="/targets">{{ t('targets.cancel') }}</a>

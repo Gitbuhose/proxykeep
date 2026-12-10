@@ -663,12 +663,13 @@
   "targets.err.user": "The user may contain letters, digits and . _ - (at most 32, not starting with . or -).",
   "targets.err.host_key": "The host key is not a public SSH key (Ed25519, ECDSA or RSA), one line.",
   "targets.err.many": "At most {max} targets.",
-  "targets.err.scan": "The target did not answer on that port (no SSH server reached within 5 s).",
+  "targets.err.scan": "The target did not answer on that port (no SSH server reached within about 10 s).",
   "targets.err.confirm": "The confirmed key does not match the form; start again.",
   "connection.ssh": "SSH targets",
   "connection.ssh_key": "Client key",
   "connection.ssh_ok": "Ed25519, {fingerprint}",
   "connection.ssh_off": "off (SSH_KEY_FILE not set)",
   "connection.ssh_bad": "not usable – see SSH targets",
-  "targets.key.loose": "Group or others may read SSH_KEY_FILE ({file}): give it to user 10001 alone (chown 10001, chmod 600)."
+  "targets.key.loose": "Group or others may read SSH_KEY_FILE ({file}): give it to user 10001 alone (chown 10001, chmod 600).",
+  "targets.err.scan_key": "The target shows a host key ProxyKeep does not take (RSA below 2048 bits or another type)."
 }

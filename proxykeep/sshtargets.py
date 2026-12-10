@@ -17,6 +17,7 @@ from __future__ import annotations
 import ipaddress
 import re
 import threading
+import unicodedata
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 
@@ -31,6 +32,8 @@ MAX_TARGETS = 50
 DEFAULT_PORT = 22
 DEFAULT_USER = "root"
 LABEL_RE = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+ZONE_RE = re.compile(r"[A-Za-z0-9._-]{1,15}")             # an IPv6 zone: an interface name
+PORT_RE = re.compile(r"[0-9]{1,5}")
 SSH_USER_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]{0,31}")
 ACTIVE = ssh_target.c.removed_at.is_(None)
 NAME_LOCK = threading.Lock()          # name check and write in one step
@@ -113,18 +116,32 @@ class Checked:
 
 
 def clean_name(text: str) -> str:
+    text = unicodedata.normalize("NFC", text)
     return " ".join("".join(c if c.isprintable() else " " for c in text).split())
+
+
+def name_key(name: str) -> str:
+    """Names are compared like this: NFC, case folded – the same on SQLite (whose lower()
+    folds ASCII only) and MySQL."""
+    return unicodedata.normalize("NFC", name).casefold()
 
 
 def clean_host(text: str) -> str | None:
     """A host name (also a single label) or an IP address, in lower case; None if neither."""
     text = text.strip().strip("[]").lower().rstrip(".")
-    if not text or len(text) > 253:
+    if not text or len(text) > 253 or not text.isascii():
         return None
+    address, _, zone = text.partition("%")
     try:
-        return ipaddress.ip_address(text).compressed
+        ip = ipaddress.ip_address(address)
     except ValueError:
-        pass
+        ip = None
+    if ip is not None:
+        if not zone:
+            return ip.compressed
+        # a zone only for a link-local IPv6 address, and only an interface name
+        return f"{ip.compressed}%{zone}" if ip.version == 6 and ip.is_link_local and ZONE_RE.fullmatch(zone) \
+            else None
     labels = text.split(".")
     if all(LABEL_RE.fullmatch(label) for label in labels) and not text.replace(".", "").isdigit():
         return text
@@ -132,9 +149,15 @@ def clean_host(text: str) -> str | None:
 
 
 def _taken(conn: Connection, name: str, own_id: int | None) -> bool:
-    """Another target not removed has this name (compared without case, as MySQL does)."""
-    q = select(ssh_target.c.id).where(func.lower(ssh_target.c.name) == name.lower(), ACTIVE)
-    return any(i != own_id for i in conn.execute(q).scalars())
+    """Another target not removed has this name (see name_key; compared in Python, at most
+    MAX_TARGETS rows)."""
+    key = name_key(name)
+    rows = conn.execute(select(ssh_target.c.id, ssh_target.c.name).where(ACTIVE)).all()
+    return any(r.id != own_id and name_key(r.name) == key for r in rows)
+
+
+def _count(conn: Connection) -> int:
+    return conn.execute(select(func.count()).select_from(ssh_target).where(ACTIVE)).scalar()
 
 
 def check_name(name: str, conn: Connection, own_id: int | None = None) -> tuple[str, list[Problem]]:
@@ -162,10 +185,8 @@ def check(form: Form, conn: Connection) -> Checked:
         out.problems.append(Problem("targets.err.host"))
     else:
         out.host = host
-    try:
-        port = int(form.port.strip())
-    except ValueError:
-        port = 0
+    raw_port = form.port.strip()
+    port = int(raw_port) if PORT_RE.fullmatch(raw_port) else 0
     if not 1 <= port <= 65535:
         out.problems.append(Problem("targets.err.port"))
     else:
@@ -178,8 +199,7 @@ def check(form: Form, conn: Connection) -> Checked:
             out.problems.append(Problem("targets.err.host_key"))
         else:
             out.host_key, out.fingerprint = parsed
-    count = conn.execute(select(func.count()).select_from(ssh_target).where(ACTIVE)).scalar()
-    if count >= MAX_TARGETS:
+    if _count(conn) >= MAX_TARGETS:
         out.problems.append(Problem("targets.err.many", {"max": MAX_TARGETS}))
     return out
 
@@ -187,10 +207,11 @@ def check(form: Form, conn: Connection) -> Checked:
 # --- changes -------------------------------------------------------------------------------------
 
 def add(engine: Engine, checked: Checked, host_key: str, push_default: bool) -> int | None:
-    """Insert a target with its confirmed host key; None if the name was taken meanwhile."""
+    """Insert a target with its confirmed host key; None if the name was taken or the limit
+    reached meanwhile."""
     now = datetime.now(UTC).replace(tzinfo=None)
     with NAME_LOCK, engine.begin() as conn:
-        if _taken(conn, checked.name, None):
+        if _taken(conn, checked.name, None) or _count(conn) >= MAX_TARGETS:
             return None
         return conn.execute(insert(ssh_target).values(
             name=checked.name, host=checked.host, port=checked.port, username=checked.username,

@@ -78,6 +78,7 @@ FORM_MAX_BODY = 64 * 1024        # every other form: a few short fields
 BODY_TIMEOUT = 15.0              # seconds for a whole request body (an upload in the LAN takes milliseconds)
 BODY_SLOTS = 64                  # bodies still incomplete after 1 s, read at the same time (no signed session)
 UPLOAD_FIELDS = ("csrf_token", "name", "certificate", "chain", "key")
+ID_RE = re.compile(r"[1-9][0-9]{0,9}")
 DATE_PARAMS = {"date", "current", "until"}
 ISO_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}([+-]\d{2}:\d{2})?$")
 
@@ -811,6 +812,9 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
     def not_found(request: Request) -> PlainTextResponse:
         return PlainTextResponse(state.translator.t(lang_of(request), "error.not_found"), status_code=404)
 
+    def pin_form(host: str, port: int, host_key: str) -> str:
+        return f"pin|{host}|{port}|{host_key}"
+
     def targets_view(request: Request, sess, *, form: sshtargets.Form | None = None,
                      checked: sshtargets.Checked | None = None, error: str | None = None,
                      notice: str | None = None, status: int = 200) -> HTMLResponse:
@@ -846,44 +850,55 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
             checked = sshtargets.check(form, conn)
         if not checked.ok:
             return targets_view(request, sess, form=form, checked=checked, status=400)
+        binding = auth.session_binding(sess[0])
         if checked.host_key is None:
             # no key pasted: show the key the target presents now and ask for confirmation
             scanned = state.scan(checked.host, checked.port)
             if scanned is None:
                 return targets_view(request, sess, form=form, error="targets.err.scan", status=502)
+            if sshpush.parse_host_key(scanned.host_key) is None:
+                return targets_view(request, sess, form=form, error="targets.err.scan_key", status=502)
             return render(request, "target_confirm.html", {
-                "form": form, "checked": checked, "scanned": scanned}, sess=sess)
-        if confirmed and confirmed != checked.host_key:
+                "form": form, "checked": checked, "scanned": scanned,
+                "pin": state.csrf.make(binding, pin_form(checked.host, checked.port, scanned.host_key))}, sess=sess)
+        if confirmed and not state.csrf.check(binding, pin_form(checked.host, checked.port, checked.host_key),
+                                              confirmed):
+            # the confirmation belongs to the address and key that were shown, nothing else
             return targets_view(request, sess, form=form, error="targets.err.confirm", status=409)
         new_id = sshtargets.add(engine, checked, checked.host_key, form.push_default)
         if new_id is None:
-            return targets_view(request, sess, form=form, error="targets.err.name_taken", status=409)
-        log.info("SSH target %r added by %s (%s, host key %s)", checked.name, sess[1].name,
+            with engine.connect() as conn:
+                again = sshtargets.check(form, conn)
+            error = again.problems[0].key if again.problems else "targets.err.confirm"
+            return targets_view(request, sess, form=form, error=error, status=409)
+        log.info("SSH target %r added by %s (%r, host key %s)", checked.name, sess[1].name,
                  f"{checked.username}@{checked.host}:{checked.port}", checked.fingerprint)
         return redirect("/targets?done=added")
 
     @app.get("/targets/{target_id}", response_class=HTMLResponse)
-    def target_get(request: Request, target_id: int):
+    def target_get(request: Request, target_id: str):
         sess = current(request)
         if sess is None:
             return redirect("/login")
         with engine.connect() as conn:
-            row = sshtargets.get(conn, target_id) if as_id(target_id) else None
+            row = sshtargets.get(conn, as_id(target_id)) if id_text(target_id) else None
         if row is None:
             return not_found(request)
         return render(request, "target_edit.html", {"row": row, "problems": []}, sess=sess)
 
     @app.post("/targets/{target_id}", response_class=HTMLResponse)
-    def target_edit(request: Request, target_id: int, csrf_token: str = Form(""), name: str = Form(""),
+    def target_edit(request: Request, target_id: str, csrf_token: str = Form(""), name: str = Form(""),
                     username: str = Form(""), push_default: str = Form("")):
         sess = current(request)
         if sess is None:
             return redirect("/login")
+        if not id_text(target_id):
+            return not_found(request)
         if not same_origin(request) or not state.csrf.check(auth.session_binding(sess[0]), f"/targets/{target_id}",
                                                             csrf_token):
             return forbidden(request)
         with engine.connect() as conn:
-            row = sshtargets.get(conn, target_id) if as_id(target_id) else None
+            row = sshtargets.get(conn, as_id(target_id))
             if row is None:
                 return not_found(request)
             clean, problems = sshtargets.check_name(name[:300], conn, own_id=row.id)
@@ -893,19 +908,22 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
             problems = [certcheck.Problem("targets.err.name_taken", {"name": clean})]
         if problems:
             return render(request, "target_edit.html", {"row": row, "problems": problems, "name": name[:300],
-                                                         "username": username[:100]}, sess=sess, status=400)
+                                                         "username": username[:100],
+                                                         "push_default": push_default == "1"}, sess=sess, status=400)
         return redirect("/targets?done=saved")
 
     @app.post("/targets/{target_id}/delete", response_class=HTMLResponse)
-    def target_delete(request: Request, target_id: int, csrf_token: str = Form(""), sure: str = Form("")):
+    def target_delete(request: Request, target_id: str, csrf_token: str = Form(""), sure: str = Form("")):
         sess = current(request)
         if sess is None:
             return redirect("/login")
+        if not id_text(target_id):
+            return not_found(request)
         if not same_origin(request) or not state.csrf.check(auth.session_binding(sess[0]),
                                                             f"/targets/{target_id}/delete", csrf_token):
             return forbidden(request)
         with engine.connect() as conn:
-            row = sshtargets.get(conn, target_id) if as_id(target_id) else None
+            row = sshtargets.get(conn, as_id(target_id))
         if row is None:
             return not_found(request)
         if sure != "1":
@@ -947,6 +965,10 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
         if host.startswith("["):
             return {host[1:host.find("]")]} if "]" in host else set()
         return {host.rsplit(":", 1)[0]} if host else set()
+
+    def id_text(value: str) -> bool:
+        """An id in a path exactly as the pages write it (no "1.0", " 1", "+1")."""
+        return bool(ID_RE.fullmatch(value)) and as_id(value) is not None
 
     def as_id(value: object) -> int | None:
         try:

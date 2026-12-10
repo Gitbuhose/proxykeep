@@ -34,6 +34,7 @@ import logging
 import os
 import re
 import socket
+import stat
 import threading
 import warnings
 from dataclasses import dataclass
@@ -181,11 +182,20 @@ def load_client_key(path: str | None) -> ClientKey:
         raise ClientKeyError("missing")
     asyncssh = _asyncssh()
     try:
-        with open(path, "rb") as fh:
-            data = fh.read(64 * 1024)
-            loose = bool(os.fstat(fh.fileno()).st_mode & 0o077)
+        # O_NONBLOCK: a FIFO in place of the file must not hang the page (measured in review)
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0))
     except OSError:
         raise ClientKeyError("unreadable") from None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ClientKeyError("unreadable")
+        loose = bool(st.st_mode & 0o077)
+        data = os.read(fd, 64 * 1024)
+    except OSError:
+        raise ClientKeyError("unreadable") from None
+    finally:
+        os.close(fd)
     try:
         key = asyncssh.import_private_key(data)
     except asyncssh.KeyImportError as exc:

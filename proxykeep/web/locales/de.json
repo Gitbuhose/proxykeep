@@ -663,12 +663,13 @@
   "targets.err.user": "Der Benutzer darf Buchstaben, Ziffern und . _ - enthalten (höchstens 32, nicht mit . oder - beginnend).",
   "targets.err.host_key": "Der Host-Key ist kein öffentlicher SSH-Schlüssel (Ed25519, ECDSA oder RSA) in einer Zeile.",
   "targets.err.many": "Höchstens {max} Ziele.",
-  "targets.err.scan": "Das Ziel hat auf dem Port nicht geantwortet (kein SSH-Server innerhalb von 5 s erreicht).",
+  "targets.err.scan": "Das Ziel hat auf dem Port nicht geantwortet (kein SSH-Server in etwa 10 s erreicht).",
   "targets.err.confirm": "Der bestätigte Schlüssel passt nicht zum Formular; bitte neu beginnen.",
   "connection.ssh": "SSH-Ziele",
   "connection.ssh_key": "Client-Schlüssel",
   "connection.ssh_ok": "Ed25519, {fingerprint}",
   "connection.ssh_off": "aus (SSH_KEY_FILE nicht gesetzt)",
   "connection.ssh_bad": "nicht nutzbar – siehe SSH-Ziele",
-  "targets.key.loose": "Gruppe oder andere dürfen SSH_KEY_FILE ({file}) lesen: nur Benutzer 10001 geben (chown 10001, chmod 600)."
+  "targets.key.loose": "Gruppe oder andere dürfen SSH_KEY_FILE ({file}) lesen: nur Benutzer 10001 geben (chown 10001, chmod 600).",
+  "targets.err.scan_key": "Das Ziel zeigt einen Host-Key, den ProxyKeep nicht annimmt (RSA unter 2048 Bit oder ein anderer Typ)."
 }
