@@ -179,7 +179,7 @@ and SBOM from the workflow; cosign signatures as an option. The image runs as us
 
 Tables: `schema_version`, `account`, `setting` (stage 0); `run`, `run_host`, `run_lock`
 (stage 2a, migration 0002); `cert_action` (stage 2b, migration 0003); `change_action`
-(stage 3, migration 0004). Proxy
+(stage 3, migration 0004); `ssh_target` (stage 3b, migration 0005). Proxy
 hosts, certificates and rewrites are **never mirrored**; they are always read live.
 
 | | Example | For |
@@ -668,10 +668,18 @@ upload ProxyKeep can push the chain and the key to targets registered for this, 
   stores it only after it is confirmed (or it is pasted in). Later a different host key is
   an error, never a prompt. Targets live in the database (no secrets in them). The target
   list shows a target whose last confirmed certificate is older than NPM's main
-  certificate.
+  certificate. Address, port and host key stay fixed; for a new one the target is removed
+  and added again, so a changed key is always noticed. A removed target keeps its row
+  (`removed_at`), so the database user still needs no `DELETE`; names are unique among
+  targets not removed (NFC, case folded, compared in Python under a lock, so SQLite and
+  MySQL agree; the limit of 50 is checked under the same lock). The scan of a new target
+  runs in the request (resolving and connecting, about 10 s at most); the confirmation is
+  bound to address, port and key by an HMAC of the form key. Hosts: names, addresses, and
+  a zone only for link-local IPv6 (`fe80::1%eth0`).
 - **Client key:** one key for all targets, Ed25519 without passphrase, from `SSH_KEY_FILE`
-  (readable for UID 10001); the public key is shown on the connection page for the
-  receiver's `authorized_keys`.
+  (readable for UID 10001, read on use and only if it is a regular file); the public key and
+  the `authorized_keys` line are shown on the page "SSH targets", the fingerprint on the
+  connection page and in `proxykeep check`.
 - **Limits checked before sending** (decided 2026-12-10): at most 64 KiB, 9 PEM blocks and
   8 certificates; RSA from 2048 to 4096 bits or EC on P-256/P-384. A pair outside them is
   not sent, so the key does not leave ProxyKeep for a certain refusal. Whether the names

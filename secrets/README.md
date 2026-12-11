@@ -10,6 +10,7 @@ content. Git ignores everything here except this README.
 | `db_password` | `compose.mysql.yaml`, or your own MySQL | `DATABASE_PASSWORD_FILE` |
 | `db_root_password` | `compose.mysql.yaml` only | (MySQL container) |
 | `tls_cert`, `tls_key` | HTTPS for ProxyKeep (lines in `compose.yaml`) | `TLS_CERT_FILE`, `TLS_KEY_FILE` |
+| `ssh_key` | SSH targets (lines in `compose.yaml`) | `SSH_KEY_FILE` |
 
 ```sh
 chmod 700 secrets
@@ -29,3 +30,12 @@ A trailing line break is ignored. An empty file counts as "not set".
 The TLS key is a private key: give it to the container user only,
 `chown 10001 secrets/tls_key && chmod 600 secrets/tls_key` (the certificate may stay 644).
 It must not carry a password.
+
+The SSH key for [SSH targets](../README.md#ssh-targets) is a private key as well, Ed25519
+without passphrase, for the container user only:
+
+```sh
+ssh-keygen -t ed25519 -N '' -C proxykeep -f secrets/ssh_key
+sudo chown 10001 secrets/ssh_key && chmod 600 secrets/ssh_key
+rm secrets/ssh_key.pub      # ProxyKeep shows the public key on its page "SSH targets"
+```

@@ -1,0 +1,29 @@
+{% extends "base.html" %}
+{% block title %}{{ t('targets.confirm.title') }}{% endblock %}
+{% block content %}
+<h1 class="h3 mb-2">{{ t('targets.confirm.title') }}</h1>
+<p class="small mb-3">{{ t('targets.confirm.intro', address=checked.username ~ '@' ~ checked.host ~ ':' ~ checked.port) }}</p>
+<div class="card mb-3">
+  <div class="card-body">
+    <dl class="row small mb-0">
+      <dt class="col-sm-3">{{ t('targets.name') }}</dt><dd class="col-sm-9 text-break">{{ checked.name }}</dd>
+      <dt class="col-sm-3">{{ t('targets.key_type') }}</dt><dd class="col-sm-9 font-monospace">{{ scanned.host_key.split(' ')[0] }}</dd>
+      <dt class="col-sm-3">{{ t('targets.fingerprint') }}</dt><dd class="col-sm-9 font-monospace text-break" id="scanned-fp">{{ scanned.fingerprint }}</dd>
+    </dl>
+  </div>
+</div>
+<p class="small">{{ t('targets.confirm.check') }}</p>
+<pre class="pk-pre small">ssh-keygen -lf /etc/ssh/{{ {'ssh-ed25519': 'ssh_host_ed25519_key.pub', 'ssh-rsa': 'ssh_host_rsa_key.pub'}.get(scanned.host_key.split(' ')[0], 'ssh_host_ecdsa_key.pub') }}</pre>
+<form method="post" action="/targets/new" class="d-flex gap-2">
+  <input type="hidden" name="csrf_token" value="{{ csrf_for('/targets/new') }}">
+  <input type="hidden" name="name" value="{{ form.name }}">
+  <input type="hidden" name="host" value="{{ form.host }}">
+  <input type="hidden" name="port" value="{{ form.port }}">
+  <input type="hidden" name="username" value="{{ form.username }}">
+  <input type="hidden" name="host_key" value="{{ scanned.host_key }}">
+  <input type="hidden" name="confirmed" value="{{ pin }}">
+  {% if form.push_default %}<input type="hidden" name="push_default" value="1">{% endif %}
+  <button class="btn btn-primary btn-sm" type="submit">{{ t('targets.confirm.button') }}</button>
+  <a class="btn btn-outline-secondary btn-sm" href="/targets">{{ t('targets.cancel') }}</a>
+</form>
+{% endblock %}

@@ -112,3 +112,23 @@ def test_upload_and_delete_with_select_insert_update(limited, tmp_path):
     assert r.status_code == 303 and npm.deleted == [101, 25]
     assert "Certificate #25 deleted." in c.get(r.headers["location"]).text
     assert c.get("/runs").status_code == 200 and c.get("/").status_code == 200
+
+
+def test_ssh_targets_with_select_insert_update(limited, tmp_path):
+    """Adding, editing and removing a target needs no DELETE either."""
+    from sshhelp import asyncssh
+    url, pw = limited
+    s = config.load({"DATA_DIR": str(tmp_path), "DATABASE_URL": url, "DATABASE_PASSWORD": pw, "DB_MIGRATE": "off",
+                     "DNS_PROVIDER": "none"})
+    c = make_client(s)
+    assert setup_account(c).status_code == 303
+    key = " ".join(asyncssh.generate_private_key("ssh-ed25519").export_public_key().decode().split()[:2])
+    page = c.get("/targets").text
+    data = {"csrf_token": token(page, "/targets/new"), "name": "ck", "host": "198.51.100.45", "port": "22",
+            "username": "root", "host_key": key, "push_default": "1"}
+    assert c.post("/targets/new", data=data).status_code == 303
+    page = c.get("/targets/1").text
+    assert c.post("/targets/1", data={"csrf_token": token(page, "/targets/1"), "name": "ck2",
+                                      "username": "root"}).status_code == 303
+    r = c.post("/targets/1/delete", data={"csrf_token": token(page, "/targets/1/delete"), "sure": "1"})
+    assert r.status_code == 303 and c.get("/targets/1").status_code == 404

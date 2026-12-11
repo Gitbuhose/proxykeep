@@ -17,8 +17,8 @@
     <a class="navbar-brand pk-brand" href="/"><img src="/static/logo.svg" alt="" width="28" height="28"><span>Proxy<b>Keep</b></span></a>
     {% if user %}
     <ul class="navbar-nav me-auto flex-wrap pk-nav">
-      {% for href, key in [('/', 'nav.overview'), ('/hosts', 'nav.hosts'), ('/certificates', 'nav.certificates'), ('/dns', 'nav.dns'), ('/switch', 'nav.switch'), ('/runs', 'nav.runs'), ('/connection', 'nav.connection')] %}
-      <li class="nav-item"><a class="nav-link{% if path == href or (href == '/runs' and path.startswith('/runs/')) %} active{% endif %}" href="{{ href }}">{{ t(key) }}</a></li>
+      {% for href, key in [('/', 'nav.overview'), ('/hosts', 'nav.hosts'), ('/certificates', 'nav.certificates'), ('/dns', 'nav.dns'), ('/switch', 'nav.switch'), ('/runs', 'nav.runs'), ('/targets', 'nav.targets'), ('/connection', 'nav.connection')] %}
+      <li class="nav-item"><a class="nav-link{% if path == href or (href == '/runs' and path.startswith('/runs/')) or (href == '/targets' and path.startswith('/targets/')) %} active{% endif %}" href="{{ href }}">{{ t(key) }}</a></li>
       {% endfor %}
     </ul>
     {% endif %}
