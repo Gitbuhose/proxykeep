@@ -659,7 +659,9 @@ upload ProxyKeep can push the chain and the key to targets registered for this, 
   a minute), it is closed at the next start or when its log is read – targets not started
   show "not delivered", one in flight "interrupted" (result unknown, it may have been
   installed); both need the form below. Closing by age and not at every start keeps a
-  second container on the same database from closing a push still running there. Each
+  second container on the same database from closing a push still running there; a push
+  whose job runs in the same process is never closed that way (a clock step or a paused
+  container must not end it on the page while it still sends). Each
   push is a job of its own (pushes are rare); a push to many targets holds the key for as
   long as it runs.
 - **Pushing without NPM** (decided 2026-12-10): a form "push to SSH targets" takes chain

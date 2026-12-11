@@ -51,6 +51,19 @@ def _add_target(c, rec, name="ck", default=True) -> int:
         return [r.id for r in sshtargets.all_rows(conn) if r.name == name][0]
 
 
+@pytest.fixture(autouse=True)
+def fresh_process():
+    """The pushes running "in this process" belong to one test only."""
+    sshdeliver._ACTIVE.clear()
+    yield
+    sshdeliver._ACTIVE.clear()
+
+
+def other_process():
+    """What a new process sees: no job of the old one runs here."""
+    sshdeliver._ACTIVE.clear()
+
+
 @pytest.fixture
 def site(settings_factory, tmp_path, rec):
     npm = scenario.npm()
@@ -288,6 +301,7 @@ def test_running_push_refreshes_and_is_closed_once_stale(settings_factory, tmp_p
     push_form(c, [target])
     p = pushes(c)[0]
     assert p.running and 'http-equiv="refresh"' in c.get(f"/pushes/{p.id}").text
+    other_process()
     make_client(settings, npm_transport=npm.transport(), trust=trust())    # a second start: still running
     assert pushes(c)[0].running
     monkeypatch.setattr(sshdeliver, "stale_after", lambda n: td(seconds=-1))
@@ -297,15 +311,52 @@ def test_running_push_refreshes_and_is_closed_once_stale(settings_factory, tmp_p
     assert rec.sessions == 0
 
 
-def test_stale_push_closed_when_read(site, monkeypatch):
+@pytest.mark.parametrize("page", ["push", "targets", "switch", "certificates"])
+def test_stale_push_closed_when_read(site, monkeypatch, page):
+    from datetime import timedelta as td
+    c, _npm, _rec, target = site
+    c.app.state.pk.spawn = lambda w: None
+    r = upload(c, ticks=[target])
+    p = pushes(c)[0]
+    other_process()
+    monkeypatch.setattr(sshdeliver, "stale_after", lambda n: td(seconds=-1))
+    path = {"push": f"/pushes/{p.id}", "targets": "/targets", "switch": r.headers["location"],
+            "certificates": f"/certificates?action={p.cert_action_id}"}[page]
+    assert c.get(path).status_code == 200
+    assert not pushes(c)[0].running
+
+
+def test_push_running_here_is_never_closed_as_stale(site, monkeypatch):
+    """A clock step or a paused container must not close a job that still runs here."""
     from datetime import timedelta as td
     c, _npm, _rec, target = site
     c.app.state.pk.spawn = lambda w: None
     push_form(c, [target])
     monkeypatch.setattr(sshdeliver, "stale_after", lambda n: td(seconds=-1))
-    p = pushes(c)[0]
-    assert 'http-equiv="refresh"' not in c.get(f"/pushes/{p.id}").text
-    assert not pushes(c)[0].running
+    assert 'http-equiv="refresh"' in c.get(f"/pushes/{pushes(c)[0].id}").text
+    assert pushes(c)[0].running
+
+
+def test_bound_counts_the_targets_of_the_push(engine):
+    """A push to three targets is not stale after the time of one."""
+    from datetime import UTC, datetime
+    from datetime import timedelta as td
+
+    from proxykeep.db import migrate
+    migrate.migrate(engine)
+    for name in ("a", "b", "c"):
+        sshtargets.add(engine, sshtargets.Checked(name=name, host="198.51.100.45", username="root"),
+                       "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKoHxP+He/yQZJTsrFneV7H44UGDg725Aof2B4tNYjgh", True)
+    with engine.connect() as conn:
+        rows = sshtargets.all_rows(conn)
+    push_id = sshdeliver.start(engine, cert_action_id=None, name="x", sha256="ab" * 32,
+                               not_after=datetime.now(UTC) + td(days=90), actor="admin", targets=rows)
+    other_process()
+    start = datetime.now(UTC)
+    assert sshdeliver.close_stale(engine, now=start + sshdeliver.stale_after(1) + td(seconds=1)) == 0
+    assert sshdeliver.close_stale(engine, now=start + sshdeliver.stale_after(3) + td(seconds=1)) == 1
+    with engine.connect() as conn:
+        assert not sshdeliver.get(conn, push_id).running
 
 
 def test_target_in_flight_is_interrupted_not_undelivered(engine):
@@ -327,6 +378,7 @@ def test_target_in_flight_is_interrupted_not_undelivered(engine):
         first = conn.execute(ssh_push_target.select().where(ssh_push_target.c.push_id == push_id)
                              .order_by(ssh_push_target.c.id)).first()
         conn.execute(ssh_push_target.update().where(ssh_push_target.c.id == first.id).values(status="running"))
+    other_process()
     assert sshdeliver.close_stale(engine) == 0                                  # not stale yet
     assert sshdeliver.close_stale(engine, now=datetime.now(UTC).replace(tzinfo=None) + td(hours=1)) == 1
     with engine.connect() as conn:
@@ -535,3 +587,16 @@ def test_npm_failure_with_ticks_sends_nothing(site):
     npm.upload_fail = 400
     r = upload(c, ticks=[target])
     assert r.status_code == 502 and pushes(c) == [] and rec.sessions == 0
+
+
+def test_failing_close_after_a_failed_start_still_answers(site, monkeypatch):
+    """If the database is why the start failed, closing fails too: the upload still answers."""
+    c, _npm, _rec, target = site
+
+    def broken(*a, **kw):
+        raise RuntimeError("no database")
+
+    c.app.state.pk.spawn = broken
+    monkeypatch.setattr(sshdeliver, "close_now", broken)
+    assert upload(c, ticks=[target]).status_code == 303
+

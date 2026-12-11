@@ -10,8 +10,9 @@ stored, and it is released when the job ends.
 
 A push a process left unfinished (stopped, crashed) is closed by `close_stale` once it is
 older than any push of its size can take (`stale_after`) – at the next start and whenever
-the log is read. Waiting for that bound, not closing every running push at start, keeps a
-second container on the same database from closing a push that is still running there.
+the log is read; a push whose job runs in this process is never closed that way. Waiting
+for that bound, not closing every running push at start, keeps a second container on the
+same database from closing a push that is still running there.
 Targets not started then are "not delivered"; a target that was in flight is "interrupted"
 – its result is unknown, the certificate may have been installed. Both are yellow.
 
@@ -22,6 +23,7 @@ targets"), and the key is gone once the job ends.
 from __future__ import annotations
 
 import logging
+import threading
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -35,6 +37,8 @@ from proxykeep.secret import Secret
 log = logging.getLogger("proxykeep.sshdeliver")
 
 RUNNING, DONE, PENDING = "running", "done", "pending"
+_ACTIVE: set[int] = set()       # pushes whose job runs in this process: never closed as stale here
+_ACTIVE_LOCK = threading.Lock()
 NOT_DELIVERED = "not_delivered"
 INTERRUPTED = "interrupted"     # in flight when the process ended: result unknown
 MISMATCH = "mismatch"            # ok/unchanged, but for another certificate (SHA-256 of the leaf)
@@ -95,6 +99,8 @@ def start(engine: Engine, *, cert_action_id: int | None, name: str, sha256: str,
         for t in targets:
             conn.execute(insert(ssh_push_target).values(
                 push_id=push_id, target_id=t.id, target_name=t.name, address=t.address[:300], status=PENDING))
+    with _ACTIVE_LOCK:
+        _ACTIVE.add(push_id)
     return push_id
 
 
@@ -131,7 +137,11 @@ def run(engine: Engine, push_id: int, payload: Secret, client_key: sshpush.Clien
                 # too: ProxyKeep's own value, not the receiver's
                 sshtargets.record_answer(engine, target.id, sent_not_after, sent_sha)
     finally:
-        _close(engine, push_id)
+        try:
+            _close(engine, push_id)
+        finally:
+            with _ACTIVE_LOCK:
+                _ACTIVE.discard(push_id)
 
 
 def _finish_row(engine: Engine, row_id: int, color: str, kind: str, line: str | None,
@@ -156,6 +166,8 @@ def _close(engine: Engine, push_id: int) -> None:
 
 def close_now(engine: Engine, push_id: int) -> None:
     """Close a push whose job never started."""
+    with _ACTIVE_LOCK:
+        _ACTIVE.discard(push_id)
     _close(engine, push_id)
 
 
@@ -167,15 +179,18 @@ def stale_after(targets: int) -> timedelta:
 
 
 def close_stale(engine: Engine, now: datetime | None = None) -> int:
-    """Close running pushes older than they can be (the process that ran them ended)."""
-    now = now or _now()
+    """Close running pushes older than they can be (the process that ran them ended).
+    Pushes whose job runs in this process are never closed here, whatever the clock says."""
+    now = now.astimezone(UTC).replace(tzinfo=None) if now is not None and now.tzinfo else (now or _now())
+    with _ACTIVE_LOCK:
+        mine = set(_ACTIVE)
     closed = 0
     with engine.connect() as conn:
         running = conn.execute(select(ssh_push.c.id, ssh_push.c.started_at).where(ssh_push.c.status == RUNNING)).all()
         sizes = {r.id: conn.execute(select(func.count()).select_from(ssh_push_target)
                                     .where(ssh_push_target.c.push_id == r.id)).scalar() for r in running}
     for r in running:
-        if now - r.started_at > stale_after(sizes[r.id]):
+        if r.id not in mine and now - r.started_at > stale_after(sizes[r.id]):
             _close(engine, r.id)
             closed += 1
     return closed

@@ -131,8 +131,8 @@ def _startup(settings: Settings, engine: Engine | None) -> tuple[Engine, str | N
                         settings.admin_user, ", ".join(others))
     left = sshdeliver.close_stale(engine)
     if left:
-        log.warning("%d push(es) to SSH targets were cut off by a stop; their open targets are marked "
-                    "'not delivered' or 'interrupted'", left)
+        log.warning("%d push(es) to SSH targets older than any push can take were closed (their process "
+                    "ended); open targets are marked 'not delivered' or 'interrupted'", left)
     with engine.connect() as conn:
         need_setup = not auth.has_account(conn)
     code = None
@@ -960,7 +960,10 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
         except Exception:  # noqa: BLE001 - never the key in a message
             log.exception("push of %r to SSH targets could not be started", checked.name)
             if push_id is not None:
-                sshdeliver.close_now(engine, push_id)
+                try:
+                    sshdeliver.close_now(engine, push_id)
+                except Exception:  # noqa: BLE001 - the database may be the cause; close_stale cleans up later
+                    log.exception("push %d could not be closed; it is closed once stale", push_id)
         return push_id
 
     def push_form_view(request: Request, sess, *, form: dict | None = None, checked=None, ticked=None,
