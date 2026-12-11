@@ -721,5 +721,6 @@
   "targets.pushes": "Recent pushes",
   "targets.older": "older than NPM's main certificate (until {date})",
   "targets.send": "Send",
-  "push.targets_only": "Send to"
+  "push.targets_only": "Send to",
+  "push.kind.mismatch": "the target confirms another certificate than the one sent (SHA-256 differs)"
 }

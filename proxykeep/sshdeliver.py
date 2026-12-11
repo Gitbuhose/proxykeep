@@ -3,7 +3,8 @@
 
 `start` writes one `ssh_push` row and a `pending` row per target before anything leaves
 ProxyKeep; `run` then pushes to the targets one after another, writes each result, and
-records an `ok`/`unchanged` answer with the target (`sshtargets.record_answer`). The key
+records an `ok`/`unchanged` answer with the target (`sshtargets.record_answer`) – only if
+the SHA-256 it names is the one of the certificate sent; otherwise the result is red. The key
 lives only in the Secret handed to `run`, in the memory of that job; nothing of it is
 stored. `recover` marks rows that a process left `pending` or `running` when it ended:
 those targets did not get the certificate from that push ("not delivered", yellow).
@@ -29,6 +30,7 @@ log = logging.getLogger("proxykeep.sshdeliver")
 
 RUNNING, DONE, PENDING = "running", "done", "pending"
 NOT_DELIVERED = "not_delivered"
+MISMATCH = "mismatch"            # ok/unchanged, but for another certificate (SHA-256 of the leaf)
 
 
 @dataclass(frozen=True)
@@ -95,6 +97,7 @@ def run(engine: Engine, push_id: int, payload: Secret, client_key: sshpush.Clien
     thread; an unexpected error ends the push with the remaining targets not delivered."""
     try:
         with engine.connect() as conn:
+            sent_sha = conn.execute(select(ssh_push.c.sha256).where(ssh_push.c.id == push_id)).scalar()
             rows = conn.execute(select(ssh_push_target).where(ssh_push_target.c.push_id == push_id,
                                                               ssh_push_target.c.status == PENDING)
                                 .order_by(ssh_push_target.c.id)).all()
@@ -111,6 +114,9 @@ def run(engine: Engine, push_id: int, payload: Secret, client_key: sshpush.Clien
             except Exception:  # noqa: BLE001 - one target must not stop the others; never the key in a message
                 log.exception("push to target %r failed unexpectedly", target.name)
                 outcome = sshpush.Outcome(sshpush.YELLOW, "lost")
+            if outcome.color == sshpush.GREEN and outcome.sha256 != sent_sha:
+                # the target confirms another certificate than the one sent: a person must look
+                outcome = sshpush.Outcome(sshpush.RED, MISMATCH, outcome.line, outcome.exit_status)
             _finish_row(engine, row.id, outcome.color, outcome.kind, outcome.line or None, outcome.exit_status)
             if outcome.color == sshpush.GREEN and outcome.not_after and outcome.sha256:
                 sshtargets.record_answer(engine, target.id, outcome.not_after, outcome.sha256)

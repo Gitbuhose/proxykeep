@@ -709,7 +709,9 @@ upload ProxyKeep can push the chain and the key to targets registered for this, 
   shorter-lived than the installed one), writes atomically and reloads.
 - Answer: exactly one line on stdout, and the exit code. ProxyKeep shows the line (cut to
   200 characters, control characters removed), keeps `<not-after>` and `<sha256>` of an
-  `ok`/`unchanged`, and never stores the key.
+  `ok`/`unchanged`, and never stores the key. The `<sha256>` must be the one of the leaf
+  that was sent; an `ok`/`unchanged` for another certificate is red ("mismatch") and not
+  kept.
 
 | Exit | Line | ProxyKeep shows |
 |---|---|---|

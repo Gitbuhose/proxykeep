@@ -13,7 +13,7 @@ from datetime import timedelta
 
 import pytest
 from sqlalchemy import text
-from sshhelp import OK_LINE, asyncssh
+from sshhelp import answer_for, asyncssh, real_answer
 
 from proxykeep import sshdeliver, sshtargets
 from proxykeep.db.tables import ssh_push_target
@@ -59,6 +59,7 @@ def site(settings_factory, tmp_path, rec):
                     spawn=lambda w: w(), probe=FakeProbe(npm), sleep=lambda s: None)
     setup_account(c)
     target = _add_target(c, rec)
+    rec.answer = real_answer
     return c, npm, rec, target
 
 
@@ -110,11 +111,12 @@ def test_upload_then_push(site, caplog):
     assert KEY_LINE not in caplog.text
     with c.app.state.pk.engine.connect() as conn:
         row = sshtargets.get(conn, target)
-    assert row.last_sha256 == "ab" * 32 and row.last_not_after.year == 2027
+    assert row.last_sha256 == p.sha256 and row.last_not_after == p.not_after
     page = c.get(r.headers["location"]).text                          # the switch page
     assert "push-summary" in page and f"/pushes/{p.id}" in page
     detail = c.get(f"/pushes/{p.id}").text
-    assert "ck" in detail and OK_LINE.decode().strip() in detail and 'http-equiv="refresh"' not in detail
+    assert "ck" in detail and f"ok {p.not_after:%Y-%m-%dT%H:%M:%SZ} {p.sha256}" in detail
+    assert 'http-equiv="refresh"' not in detail
 
 
 def test_upload_without_ticks_pushes_nothing(site):
@@ -327,7 +329,7 @@ def test_targets_page_marks_targets_older_than_npm(site):
     assert f'data-pk-older="{target}"' in page                          # nothing confirmed yet
     from datetime import datetime
     far = datetime(2099, 1, 1)
-    rec.answer = lambda command, data: (0, f"ok {far:%Y-%m-%dT%H:%M:%SZ} {'ab' * 32}\n".encode())
+    rec.answer = lambda command, data: (0, answer_for(data, not_after=far))
     push_form(c, [target])
     page = c.get("/targets").text
     assert f'data-pk-older="{target}"' not in page and "pushes-table" in page
@@ -351,3 +353,24 @@ def test_push_form_takes_a_body_like_the_upload(site):
     c, _npm, rec, target = site
     r = push_form(c, [target], chain=chain_pem() + "\n" * (100 * 1024))
     assert r.status_code == 400 and "push-problems" in r.text
+
+
+@pytest.mark.parametrize("word", ["ok", "unchanged"])
+def test_answer_for_another_certificate_is_red(site, word):
+    """The receiver confirms a certificate, but not the one sent: red, and not recorded."""
+    c, _npm, rec, target = site
+    rec.answer = lambda command, data: (0, f"{word} 2027-06-25T12:00:00Z {'ab' * 32}\n".encode())
+    push_form(c, [target])
+    [res] = pushes(c)[0].results
+    assert (res.color, res.kind) == ("red", "mismatch")
+    with c.app.state.pk.engine.connect() as conn:
+        assert sshtargets.get(conn, target).last_sha256 is None
+    assert "SHA-256" in c.get(f"/pushes/{pushes(c)[0].id}").text
+
+
+def test_unchanged_for_the_same_certificate_is_green(site):
+    c, _npm, rec, target = site
+    rec.answer = lambda command, data: (0, answer_for(data, word="unchanged"))
+    push_form(c, [target])
+    assert pushes(c)[0].results[0].kind == "unchanged"
+

@@ -107,3 +107,17 @@ class Receiver:
     def client_key(self, key=None) -> sshpush.ClientKey:
         key = key or self.client
         return sshpush.ClientKey(key, "", key.get_fingerprint("sha256"))
+
+
+def answer_for(data: bytes, word: str = "ok", not_after=None) -> bytes:
+    """The line a real receiver gives for the bundle it got: expiry and SHA-256 (DER) of the
+    first certificate."""
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes
+    cert = x509.load_pem_x509_certificate(data)
+    when = not_after or cert.not_valid_after_utc
+    return f"{word} {when:%Y-%m-%dT%H:%M:%SZ} {cert.fingerprint(hashes.SHA256()).hex()}\n".encode()
+
+
+def real_answer(command, data):
+    return 0, answer_for(data)

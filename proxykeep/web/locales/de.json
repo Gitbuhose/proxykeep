@@ -721,5 +721,6 @@
   "targets.pushes": "Letzte Verteilungen",
   "targets.older": "älter als NPMs Hauptzertifikat (bis {date})",
   "targets.send": "Senden",
-  "push.targets_only": "Senden an"
+  "push.targets_only": "Senden an",
+  "push.kind.mismatch": "Das Ziel bestätigt ein anderes Zertifikat als das gesendete (SHA-256 weicht ab)"
 }
