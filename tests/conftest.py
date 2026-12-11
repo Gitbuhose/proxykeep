@@ -19,13 +19,16 @@ from sqlalchemy import text
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "tools"))
 
+import sshhelp  # noqa: E402 - pytest puts tests/ on sys.path
+
 from proxykeep import config  # noqa: E402
 from proxykeep.db.engine import make_engine  # noqa: E402
 
 MYSQL_URL = os.environ.get("PROXYKEEP_TEST_MYSQL_URL")
 MYSQL_PASSWORD = os.environ.get("PROXYKEEP_TEST_MYSQL_PASSWORD")
 # every table any migration creates, children before parents (foreign keys)
-ALL_TABLES = ("change_action", "cert_action", "run_host", "run_lock", "run", "account", "setting", "schema_version")
+ALL_TABLES = ("change_action", "cert_action", "run_host", "run_lock", "run", "account", "setting",
+              "schema_version")
 ORIGIN = "http://testserver"
 
 
@@ -85,3 +88,13 @@ def settings_factory(tmp_path, db):
     def make(**env):
         return make_settings(tmp_path, db, **env)
     return make
+
+
+@pytest.fixture
+def rec(monkeypatch):
+    for name in ("SSH_AUTH_SOCK", "HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy"):
+        monkeypatch.delenv(name, raising=False)
+    r = sshhelp.Receiver()
+    yield r
+    r.stop()
+

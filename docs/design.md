@@ -639,7 +639,7 @@ advanced config and is covered by the unit tests only.
 
 ## Stage 3b: more targets over SSH (draft 2026-12-08, decided 2026-12-10)
 
-_Decided with the maintainer, not built yet._ Some services outside NPM need the same
+_Decided with the maintainer, being built (core: `proxykeep/sshpush.py`)._ Some services outside NPM need the same
 certificate (for example a service that must stay reachable while NPM restarts). After an
 upload ProxyKeep can push the chain and the key to targets registered for this, over SSH.
 
@@ -719,10 +719,28 @@ once the job ends.
 - **Library:** asyncssh (pure Python; needs only `cryptography` and `typing_extensions`,
   both already in the image). Only public-key authentication, no agent, no
   `~/.ssh/config` (asyncssh reads it unless told not to), no `known_hosts` file, no
-  forwarding; host key checked against the pinned key only – asyncssh then offers only
-  that key's algorithms, so a target pinned to RSA works although the server prefers
-  Ed25519, and the other way round (measured). Scanning offers Ed25519 first: without a
-  list asyncssh takes RSA when a server has both (measured).
+  forwarding; host key checked against the pinned key only, offered with that key's
+  algorithms only (RSA never with SHA-1), so a target pinned to RSA works although the
+  server prefers Ed25519, and the other way round (measured). A target that no longer has
+  a key of the pinned type is red like a changed key (asyncssh: key exchange failed). No
+  X.509 trust files: without `x509_trusted_certs=None` asyncssh reads
+  `~/.ssh/ca-bundle.crt` (HOME is `/data` in the image) and, with pyOpenSSL, accepted a
+  host certificate of such a CA instead of the pinned key (measured in the review; the
+  pinned algorithms stop it as well). Host keys: Ed25519, ECDSA, RSA from 2048 bits.
+  Scanning offers Ed25519 first: without a list asyncssh takes RSA when a server has both
+  (measured).
+- **Connecting** tries every address of the name (IPv4 first, at most 4), 5 s each and
+  10 s for all together, so at least 65 s of the 75 s stay for the receiver. After a
+  connection lost during the key exchange a scan decides: the pinned key's type first (the
+  pinned key there: a passing drop, yellow), then any type and the pinned type once more
+  (still none of the pinned type: red). A target that drops three times within seconds can
+  still show red once; nothing is sent then, and the next push corrects it.
+- **Name resolution** runs in a thread of its own within the 5 s: asyncssh resolves
+  outside its connect deadline, and `asyncio.run` waits for that lookup at the end
+  (measured in the review: a resolver hanging 12 s held a push 12 s).
+- **The `false` guard** relies on the target's login shell running the command it is
+  given; a target whose shell ignores it and reads stdin (some appliance CLIs) must have
+  the forced command.
 - **Measured 2026-12-10** against OpenSSH with a receiver of this contract as forced command
   (`restrict`, `from=`, `PermitRootLogin forced-commands-only`): new pair `ok`, same pair
   `unchanged`, a shorter-lived pair and a pair for other names `refused` (red), a longer-lived
