@@ -207,7 +207,7 @@ def test_key_never_logged_or_returned(rec, payload, caplog):
     packet as hex and ASCII): asyncssh stays at WARNING, so nothing of the key shows."""
     from proxykeep import logsetup
     root, ssh_logger = logging.getLogger(), logging.getLogger("asyncssh")
-    before = root.level, ssh_logger.level
+    before, handlers = (root.level, ssh_logger.level), list(root.handlers)
     caplog.set_level(logging.DEBUG)
     logsetup.setup("DEBUG")
     asyncssh.set_debug_level(3)
@@ -217,6 +217,7 @@ def test_key_never_logged_or_returned(rec, payload, caplog):
         asyncssh.set_debug_level(1)
         root.setLevel(before[0])
         ssh_logger.setLevel(before[1])
+        root.handlers[:] = handlers          # logsetup's handler writes to this test's captured stdout
     key_lines = payload.reveal().split("PRIVATE KEY-----")[1].split("-----END")[0].split()
     text = caplog.text
     assert "PRIVATE KEY" not in text
@@ -358,9 +359,14 @@ def test_asyncssh_held_at_warning():
     """asyncssh's INFO lines name every connection, channel and sign-in; ProxyKeep logs one
     line per push itself."""
     from proxykeep import logsetup
+    root, handlers, level = logging.getLogger(), list(logging.getLogger().handlers), logging.getLogger().level
     logging.getLogger("asyncssh").setLevel(logging.NOTSET)
-    logsetup.setup()
-    assert logging.getLogger("asyncssh").level == logging.WARNING
+    try:
+        logsetup.setup()
+        assert logging.getLogger("asyncssh").level == logging.WARNING
+    finally:
+        root.handlers[:] = handlers
+        root.setLevel(level)
 
 
 # --- review findings (PR #35) ----------------------------------------------------------------------
@@ -519,7 +525,8 @@ def test_bad_target_values_are_an_outcome(payload, host, port, user):
     o = sshpush.push(sshpush.Target("x", host, port, user, f"{line[0]} {line[1]}"), sshpush.ClientKey(key, "", ""),
                      payload)
     assert o.sent is False and o.color in ("red", "yellow")
-    assert sshpush.scan_host_key(host, port) is None
+    if host != "127.0.0.1" or not 1 <= port <= 65535:       # the scan uses no user: only host and port count
+        assert sshpush.scan_host_key(host, port) is None
 
 
 def test_stderr_flood_does_not_block(rec, payload, monkeypatch):
