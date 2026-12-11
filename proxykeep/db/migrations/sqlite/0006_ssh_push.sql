@@ -4,7 +4,8 @@
 -- or from the form "push to SSH targets" (NULL). It names the certificate (name, SHA-256 of
 -- the leaf, expiry), never the key. `ssh_push_target` holds one row per target with its
 -- result: colour, kind, the receiver's line (cleaned, at most 200 characters) and exit code.
--- Rows left `pending`/`running` when the process ended are marked at the next start.
+-- A push left `running` by a process that ended is closed once it is older than any push
+-- of its size can take: targets not started become `not_delivered`, one in flight `interrupted`.
 -- Times are UTC. Nothing is ever deleted.
 
 CREATE TABLE IF NOT EXISTS ssh_push (

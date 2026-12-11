@@ -129,10 +129,10 @@ def _startup(settings: Settings, engine: Engine | None) -> tuple[Engine, str | N
             log.warning("ADMIN_PASSWORD_HASH is set for %r, but these accounts can still sign in: %s "
                         "(remove them from the database if they are no longer wanted)",
                         settings.admin_user, ", ".join(others))
-    left = sshdeliver.recover(engine)
+    left = sshdeliver.close_stale(engine)
     if left:
-        log.warning("%d push(es) to SSH targets were cut off by the last stop; their open targets are marked "
-                    "'not delivered'", left)
+        log.warning("%d push(es) to SSH targets were cut off by a stop; their open targets are marked "
+                    "'not delivered' or 'interrupted'", left)
     with engine.connect() as conn:
         need_setup = not auth.has_account(conn)
     code = None
@@ -514,6 +514,7 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
         targets, key = ssh_form_state()
         pushed = None
         if action is not None and getattr(action, "kind", None) == certactions.UPLOAD:
+            sshdeliver.close_stale(engine)
             with engine.connect() as conn:
                 pushed = sshdeliver.for_upload(conn, action.id)
         return render(request, "certificates.html", {
@@ -843,6 +844,7 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
     def targets_view(request: Request, sess, *, form: sshtargets.Form | None = None,
                      checked: sshtargets.Checked | None = None, error: str | None = None,
                      notice: str | None = None, status: int = 200) -> HTMLResponse:
+        sshdeliver.close_stale(engine)
         with engine.connect() as conn:
             rows = sshtargets.all_rows(conn)
             pushes = sshdeliver.recent(conn)
@@ -945,12 +947,20 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
         return rows, key, payload
 
     def launch_push(checked: upload.Checked, targets: list[sshtargets.Row], client: sshpush.ClientKey,
-                    payload: Secret, actor: str, cert_action_id: int | None) -> int:
-        push_id = sshdeliver.start(engine, cert_action_id=cert_action_id, name=checked.name,
-                                   sha256=checked.info.sha256.replace(":", "").lower(),
-                                   not_after=checked.info.not_after, actor=actor, targets=targets)
-        log.info("push %d of %r to %d SSH target(s) started by %s", push_id, checked.name, len(targets), actor)
-        state.spawn(lambda: sshdeliver.run(engine, push_id, payload, client, push=state.push))
+                    payload: Secret, actor: str, cert_action_id: int | None) -> int | None:
+        """Start the background push; None if it could not be started (logged, the push
+        closed). After an upload NPM has the certificate already, so this must not raise."""
+        push_id = None
+        try:
+            push_id = sshdeliver.start(engine, cert_action_id=cert_action_id, name=checked.name,
+                                       sha256=checked.info.sha256.replace(":", "").lower(),
+                                       not_after=checked.info.not_after, actor=actor, targets=targets)
+            log.info("push %d of %r to %d SSH target(s) started by %s", push_id, checked.name, len(targets), actor)
+            state.spawn(lambda: sshdeliver.run(engine, push_id, payload, client, push=state.push))
+        except Exception:  # noqa: BLE001 - never the key in a message
+            log.exception("push of %r to SSH targets could not be started", checked.name)
+            if push_id is not None:
+                sshdeliver.close_now(engine, push_id)
         return push_id
 
     def push_form_view(request: Request, sess, *, form: dict | None = None, checked=None, ticked=None,
@@ -996,6 +1006,8 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
         if not checked.ok:
             return push_form_view(request, sess, form=form, checked=checked, ticked=ticked, status=400)
         push_id = launch_push(checked, targets, client, payload, sess[1].name, cert_action_id=None)
+        if push_id is None:
+            return push_form_view(request, sess, form=form, ticked=ticked, error="push.err.start", status=500)
         return redirect(f"/pushes/{push_id}")
 
     @app.get("/pushes/{push_id}", response_class=HTMLResponse)
@@ -1003,6 +1015,7 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
         sess = current(request)
         if sess is None:
             return redirect("/login")
+        sshdeliver.close_stale(engine)
         with engine.connect() as conn:
             pushed = sshdeliver.get(conn, as_id(push_id)) if id_text(push_id) else None
         if pushed is None:
@@ -1144,6 +1157,8 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
             if to_id is None:
                 to_id = switch.proposal(inv, from_id, state.trust)
             plan = switch.build(inv, from_id, to_id, own_names(request), state.trust)
+        if action is not None:
+            sshdeliver.close_stale(engine)
         with engine.connect() as conn:
             busy = runs.lock_busy(conn)
             pushed = sshdeliver.for_upload(conn, action.id) if action is not None else None

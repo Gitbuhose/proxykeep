@@ -712,7 +712,7 @@
   "push.kind.auth": "Das Ziel nimmt ProxyKeeps Schlüssel nicht an (nichts gesendet)",
   "push.kind.session": "Angemeldet, aber das Ziel öffnet keine Sitzung (nichts gesendet)",
   "push.kind.target": "Adresse, Port oder Benutzer des Ziels sind nicht nutzbar (nichts gesendet)",
-  "push.kind.not_delivered": "nicht zugestellt (ProxyKeep beendet oder Ziel entfernt)",
+  "push.kind.not_delivered": "nicht zugestellt (ProxyKeep vor diesem Ziel beendet, oder Ziel entfernt)",
   "push.form.title": "An SSH-Ziele senden",
   "push.form.intro": "Schickt ein Zertifikat mit Schlüssel an SSH-Ziele, ohne es erneut in NPM hochzuladen – nach einem gelben Ergebnis, nach einem Neustart oder für ein neues Ziel.",
   "push.form.no_targets": "Noch keine SSH-Ziele.",
@@ -722,5 +722,7 @@
   "targets.older": "älter als NPMs Hauptzertifikat (bis {date})",
   "targets.send": "Senden",
   "push.targets_only": "Senden an",
-  "push.kind.mismatch": "Das Ziel bestätigt ein anderes Zertifikat als das gesendete (SHA-256 weicht ab)"
+  "push.kind.mismatch": "Das Ziel bestätigt ein anderes Zertifikat als das gesendete (SHA-256 weicht ab)",
+  "push.kind.interrupted": "beim Senden unterbrochen (ProxyKeep beendet) – Ergebnis unklar, das Ziel hat es evtl. installiert",
+  "push.err.start": "Das Verteilen ließ sich nicht starten; siehe Log von ProxyKeep."
 }

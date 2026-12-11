@@ -712,7 +712,7 @@
   "push.kind.auth": "the target does not accept ProxyKeep's key (nothing sent)",
   "push.kind.session": "signed in, but the target opened no session (nothing sent)",
   "push.kind.target": "address, port or user of the target cannot be used (nothing sent)",
-  "push.kind.not_delivered": "not delivered (ProxyKeep stopped, or the target was removed)",
+  "push.kind.not_delivered": "not delivered (ProxyKeep stopped before this target, or the target was removed)",
   "push.form.title": "Push to SSH targets",
   "push.form.intro": "Sends a certificate and its key to SSH targets without uploading it to NPM again – after a yellow result, after a restart, or for a new target.",
   "push.form.no_targets": "No SSH targets yet.",
@@ -722,5 +722,7 @@
   "targets.older": "older than NPM's main certificate (until {date})",
   "targets.send": "Send",
   "push.targets_only": "Send to",
-  "push.kind.mismatch": "the target confirms another certificate than the one sent (SHA-256 differs)"
+  "push.kind.mismatch": "the target confirms another certificate than the one sent (SHA-256 differs)",
+  "push.kind.interrupted": "interrupted while sending (ProxyKeep stopped) – result unknown, the target may have installed it",
+  "push.err.start": "The push could not be started; see the log of ProxyKeep."
 }

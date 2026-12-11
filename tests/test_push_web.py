@@ -187,7 +187,7 @@ def test_upload_form_fields_stay_strict(site, extra):
     assert len(npm.certs) == before
 
 
-def test_red_and_yellow_results_are_shown(site):
+def test_red_and_yellow_results_are_shown(site, caplog):
     c, _npm, rec, target = site
     rec.answer = lambda command, data: (1, b"refused: the names do not cover ck.example.org\n")
     upload(c, ticks=[target])
@@ -195,6 +195,7 @@ def test_red_and_yellow_results_are_shown(site):
     assert (p.results[0].color, p.results[0].kind) == ("red", "refused")
     page = c.get(f"/pushes/{p.id}").text
     assert "the names do not cover ck.example.org" in page and "/targets/push" in page
+    assert KEY_LINE not in caplog.text
     with c.app.state.pk.engine.connect() as conn:
         assert sshtargets.get(conn, target).last_sha256 is None           # only ok/unchanged are recorded
 
@@ -273,9 +274,11 @@ def test_unknown_push_is_404(site, path):
 
 # --- background, recovery ---------------------------------------------------------------------------
 
-def test_running_push_refreshes_and_is_recovered_after_a_stop(settings_factory, tmp_path, rec):
-    """The job never runs (as if the process stopped): the page refreshes itself; the next
-    start marks the target 'not delivered'."""
+def test_running_push_refreshes_and_is_closed_once_stale(settings_factory, tmp_path, rec, monkeypatch):
+    """The job never runs (as if the process stopped): the page refreshes itself. A new start
+    on the same database leaves a push that may still run elsewhere alone; once it is older
+    than any push of its size can take, a start (or reading the log) closes it."""
+    from datetime import timedelta as td
     npm = scenario.npm()
     settings = settings_factory(**ENV, SSH_KEY_FILE=_client_key(tmp_path, rec.client))
     c = make_client(settings, npm_transport=npm.transport(), trust=trust(), spawn=lambda w: None,
@@ -285,10 +288,74 @@ def test_running_push_refreshes_and_is_recovered_after_a_stop(settings_factory, 
     push_form(c, [target])
     p = pushes(c)[0]
     assert p.running and 'http-equiv="refresh"' in c.get(f"/pushes/{p.id}").text
-    make_client(settings, npm_transport=npm.transport(), trust=trust())    # a new start on the same database
+    make_client(settings, npm_transport=npm.transport(), trust=trust())    # a second start: still running
+    assert pushes(c)[0].running
+    monkeypatch.setattr(sshdeliver, "stale_after", lambda n: td(seconds=-1))
+    make_client(settings, npm_transport=npm.transport(), trust=trust())    # a start after the bound
     p = pushes(c)[0]
     assert not p.running and (p.results[0].color, p.results[0].kind) == ("yellow", "not_delivered")
     assert rec.sessions == 0
+
+
+def test_stale_push_closed_when_read(site, monkeypatch):
+    from datetime import timedelta as td
+    c, _npm, _rec, target = site
+    c.app.state.pk.spawn = lambda w: None
+    push_form(c, [target])
+    monkeypatch.setattr(sshdeliver, "stale_after", lambda n: td(seconds=-1))
+    p = pushes(c)[0]
+    assert 'http-equiv="refresh"' not in c.get(f"/pushes/{p.id}").text
+    assert not pushes(c)[0].running
+
+
+def test_target_in_flight_is_interrupted_not_undelivered(engine):
+    """A process ends while one target is in flight: that one may have installed the
+    certificate ('interrupted'), the next one did not ('not delivered')."""
+    from datetime import UTC, datetime
+    from datetime import timedelta as td
+
+    from proxykeep.db import migrate
+    migrate.migrate(engine)
+    for name in ("a", "b"):
+        sshtargets.add(engine, sshtargets.Checked(name=name, host="198.51.100.45", username="root"),
+                       "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKoHxP+He/yQZJTsrFneV7H44UGDg725Aof2B4tNYjgh", True)
+    with engine.connect() as conn:
+        rows = sshtargets.all_rows(conn)
+    push_id = sshdeliver.start(engine, cert_action_id=None, name="x", sha256="ab" * 32,
+                               not_after=datetime.now(UTC) + td(days=90), actor="admin", targets=rows)
+    with engine.begin() as conn:
+        first = conn.execute(ssh_push_target.select().where(ssh_push_target.c.push_id == push_id)
+                             .order_by(ssh_push_target.c.id)).first()
+        conn.execute(ssh_push_target.update().where(ssh_push_target.c.id == first.id).values(status="running"))
+    assert sshdeliver.close_stale(engine) == 0                                  # not stale yet
+    assert sshdeliver.close_stale(engine, now=datetime.now(UTC).replace(tzinfo=None) + td(hours=1)) == 1
+    with engine.connect() as conn:
+        kinds = [r.kind for r in sshdeliver.get(conn, push_id).results]
+    assert kinds == ["interrupted", "not_delivered"]
+
+
+def test_stale_bound_covers_the_push_deadlines():
+    from proxykeep import sshpush
+    assert sshdeliver.stale_after(1).total_seconds() > sshpush.PUSH_DEADLINE + sshpush.CONNECT_BUDGET
+    assert sshdeliver.stale_after(3) > 3 * (sshdeliver.stale_after(1) - timedelta(seconds=60))
+
+
+def test_push_that_cannot_start_is_closed(site):
+    """After an upload NPM has the certificate: a failure to start the push must not turn
+    the upload into an error page, and the push must not stay running."""
+    c, npm, _rec, target = site
+
+    def broken(work):
+        raise RuntimeError("no thread")
+
+    c.app.state.pk.spawn = broken
+    r = upload(c, ticks=[target])
+    assert r.status_code == 303
+    p = pushes(c)[0]
+    assert not p.running and p.results[0].kind == "not_delivered"
+    r = push_form(c, [target])
+    assert r.status_code == 303 and pushes(c)[0].results[0].kind == "not_delivered"
+    assert "not delivered" in c.get(r.headers["location"]).text
 
 
 def test_target_removed_before_its_turn(site):
@@ -303,7 +370,7 @@ def test_target_removed_before_its_turn(site):
     assert p.results[0].kind == "not_delivered" and rec.sessions == 0
 
 
-def test_unexpected_error_in_one_target_does_not_stop_the_others(site, rec):
+def test_unexpected_error_in_one_target_does_not_stop_the_others(site, rec, caplog):
     c, _npm, _rec, target = site
     second = _add_target(c, rec, name="second")
     calls = []
@@ -319,20 +386,30 @@ def test_unexpected_error_in_one_target_does_not_stop_the_others(site, rec):
     push_form(c, [target, second])
     res = {r.target_name: (r.color, r.kind) for r in pushes(c)[0].results}
     assert res == {"ck": ("yellow", "lost"), "second": ("green", "ok")} and calls == ["ck", "second"]
+    assert KEY_LINE not in caplog.text and "boom" in caplog.text
 
 
 # --- targets page ---------------------------------------------------------------------------------
 
 def test_targets_page_marks_targets_older_than_npm(site):
+    """The pushed certificate (150 days) outlives NPM's main certificate of the scenario."""
     c, npm, rec, target = site
     page = c.get("/targets").text
     assert f'data-pk-older="{target}"' in page                          # nothing confirmed yet
-    from datetime import datetime
-    far = datetime(2099, 1, 1)
-    rec.answer = lambda command, data: (0, answer_for(data, not_after=far))
     push_form(c, [target])
     page = c.get("/targets").text
     assert f'data-pk-older="{target}"' not in page and "pushes-table" in page
+
+
+def test_expiry_recorded_is_the_sent_one(site):
+    """The receiver names the right SHA-256 but another expiry: ProxyKeep records its own."""
+    from datetime import datetime
+    c, _npm, rec, target = site
+    rec.answer = lambda command, data: (0, answer_for(data, not_after=datetime(2099, 1, 1)))
+    push_form(c, [target])
+    p = pushes(c)[0]
+    with c.app.state.pk.engine.connect() as conn:
+        assert sshtargets.get(conn, target).last_not_after == p.not_after
 
 
 def test_push_rows_need_no_delete(site):
@@ -374,3 +451,87 @@ def test_unchanged_for_the_same_certificate_is_green(site):
     push_form(c, [target])
     assert pushes(c)[0].results[0].kind == "unchanged"
 
+
+# --- review findings (PR #37) ----------------------------------------------------------------------
+
+def test_unticked_target_gets_nothing(site, settings_factory):
+    """Two targets, one ticked: the other receiver sees no session – upload and push form."""
+    import sshhelp
+    c, _npm, rec, target = site
+    other = sshhelp.Receiver()
+    try:
+        line = " ".join(other.host_ed.export_public_key().decode().split()[:2])
+        page = c.get("/targets").text
+        assert c.post("/targets/new", data={"csrf_token": token(page, "/targets/new"), "name": "other",
+                                            "host": "127.0.0.1", "port": str(other.port), "username": "root",
+                                            "host_key": line, "push_default": "1"}).status_code == 303
+        assert upload(c, ticks=[target]).status_code == 303
+        assert push_form(c, [target]).status_code == 303
+        assert other.sessions == 0 and rec.sessions == 2
+        assert all(len(p.results) == 1 for p in pushes(c))
+    finally:
+        other.stop()
+
+
+def test_untrusted_text_is_escaped_on_push_pages(site):
+    c, _npm, rec, target = site
+    page = c.get(f"/targets/{target}").text
+    c.post(f"/targets/{target}", data={"csrf_token": token(page, f"/targets/{target}"), "name": '<img src=x>',
+                                       "username": "root"})
+    rec.answer = lambda command, data: (1, b"refused: <script>alert(1)</script> & more\n")
+    push_form(c, [target])
+    p = pushes(c)[0]
+    for path in (f"/pushes/{p.id}", "/targets"):
+        html = c.get(path).text
+        assert "<script>alert(1)</script>" not in html and "<img src=x>" not in html
+    assert "&lt;script&gt;alert(1)&lt;/script&gt; &amp; more" in c.get(f"/pushes/{p.id}").text
+
+
+def test_summary_counts_by_colour(site, rec):
+    """One green, two red, one yellow: each counted in its place."""
+    import sshhelp
+    c, _npm, _rec, target = site
+    red = _add_target(c, rec, name="red")
+    red2 = _add_target(c, rec, name="red2")
+    gone = sshhelp.Receiver()
+    line = " ".join(gone.host_ed.export_public_key().decode().split()[:2])
+    port = gone.port
+    gone.stop()
+    page = c.get("/targets").text
+    c.post("/targets/new", data={"csrf_token": token(page, "/targets/new"), "name": "yellow", "host": "127.0.0.1",
+                                 "port": str(port), "username": "root", "host_key": line})
+    with c.app.state.pk.engine.connect() as conn:
+        yellow = [r.id for r in sshtargets.all_rows(conn) if r.name == "yellow"][0]
+    calls = []
+
+    def answer(command, data):
+        calls.append(1)
+        return (0, answer_for(data)) if len(calls) == 1 else (1, b"refused: no\n")
+    rec.answer = answer
+    upload(c, ticks=[target, red, red2, yellow])
+    p = pushes(c)[0]
+    assert {r.target_name: r.color for r in p.results} == {"ck": "green", "red": "red", "red2": "red",
+                                                           "yellow": "yellow"}
+    calls.clear()
+    rec.answer = answer
+    push_form(c, [red])                                     # a second push: one green, nothing else
+    tr = c.app.state.pk.translator
+    assert tr.t("en", "push.summary.done", green=1, red=2, yellow=1) in c.get(f"/pushes/{p.id}").text
+    certs = c.get(f"/certificates?action={p.cert_action_id}").text     # the summary box
+    assert tr.t("en", "push.summary.done", green=1, red=2, yellow=1) in certs and "alert-danger" in certs
+    q = pushes(c)[0]
+    assert tr.t("en", "push.summary.done", green=1, red=0, yellow=0) in c.get(f"/pushes/{q.id}").text
+
+
+def test_certificates_page_shows_the_push_of_an_upload(site):
+    c, _npm, _rec, target = site
+    upload(c, ticks=[target])
+    p = pushes(c)[0]
+    assert f"/pushes/{p.id}" in c.get(f"/certificates?action={p.cert_action_id}").text
+
+
+def test_npm_failure_with_ticks_sends_nothing(site):
+    c, npm, rec, target = site
+    npm.upload_fail = 400
+    r = upload(c, ticks=[target])
+    assert r.status_code == 502 and pushes(c) == [] and rec.sessions == 0

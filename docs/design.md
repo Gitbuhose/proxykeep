@@ -654,8 +654,14 @@ upload ProxyKeep can push the chain and the key to targets registered for this, 
   gives up leaves the result unknown. The upload answers once NPM has the certificate; the
   push to the ticked targets runs in the background like a switch, one target after
   another, and shows its result per target with the upload's log row. The key lives only
-  in that job's memory and is dropped when it ends. A restart in between loses it: the
-  targets not reached yet show "not delivered" and need the form below.
+  in that job's memory and is released when it ends. A stop in between loses it: once
+  the push is older than any push of its size can take (per target 75 s + 10 s + 5 s, plus
+  a minute), it is closed at the next start or when its log is read – targets not started
+  show "not delivered", one in flight "interrupted" (result unknown, it may have been
+  installed); both need the form below. Closing by age and not at every start keeps a
+  second container on the same database from closing a push still running there. Each
+  push is a job of its own (pushes are rare); a push to many targets holds the key for as
+  long as it runs.
 - **Pushing without NPM** (decided 2026-12-10): a form "push to SSH targets" takes chain
   and key again and runs the same checks as the upload (key fits, chain consistent, the
   limits below), but creates nothing in NPM – uploading again would leave a second, equal
