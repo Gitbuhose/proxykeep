@@ -127,3 +127,34 @@ ssh_target = Table(
     Column("updated_at", DateTime, nullable=False),
     Column("removed_at", DateTime, nullable=True),           # removed targets keep their row
 )
+
+# stage 3b: pushes to SSH targets
+ssh_push = Table(
+    "ssh_push", metadata,
+    Column("id", Integer, primary_key=True),
+    Column("cert_action_id", Integer, nullable=True),        # the upload it followed, or NULL (form)
+    Column("name", String(255), nullable=False),
+    Column("sha256", String(64), nullable=False),            # leaf certificate, lower-case hex
+    Column("not_after", DateTime, nullable=False),
+    Column("actor", String(64), nullable=False),
+    Column("started_at", DateTime, nullable=False),
+    Column("finished_at", DateTime, nullable=True),
+    Column("status", String(10), nullable=False),            # running, done
+)
+
+ssh_push_target = Table(
+    "ssh_push_target", metadata,
+    Column("id", Integer, primary_key=True),
+    Column("push_id", Integer, ForeignKey("ssh_push.id"), nullable=False),
+    Column("target_id", Integer, nullable=False),
+    Column("target_name", String(64), nullable=False),
+    Column("address", String(300), nullable=False),
+    Column("status", String(10), nullable=False),            # pending, running, done
+    Column("color", String(10), nullable=True),              # green, red, yellow
+    Column("kind", String(20), nullable=True),               # sshpush.Outcome.kind, or not_delivered
+    Column("line", String(255), nullable=True),              # the receiver's line, cleaned
+    Column("exit_status", Integer, nullable=True),
+    Column("started_at", DateTime, nullable=True),
+    Column("finished_at", DateTime, nullable=True),
+)
+

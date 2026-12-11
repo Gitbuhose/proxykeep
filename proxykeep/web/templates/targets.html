@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% from "_macros.html" import push_badge with context %}
 {% block title %}{{ t('targets.title') }}{% endblock %}
 {% block content %}
 <h1 class="h3 mb-2">{{ t('targets.title') }}</h1>
@@ -42,8 +43,9 @@
       <td class="font-monospace small text-break">{{ r.address }}</td>
       <td class="font-monospace small text-break" title="{{ r.key_type }}">{{ r.fingerprint }}</td>
       <td>{{ t('targets.yes') if r.push_default else t('targets.no') }}</td>
-      <td class="small">{% if r.last_not_after %}{{ t('targets.last_value', date=fmt_date(r.last_not_after), sha=r.last_sha256[:12], at=fmt_dt(r.last_at)) }}{% else %}<span class="text-body-secondary">{{ t('targets.last_none') }}</span>{% endif %}</td>
-      <td class="text-end"><a class="btn btn-sm btn-outline-secondary" href="/targets/{{ r.id }}">{{ t('targets.edit') }}</a></td>
+      <td class="small">{% if r.last_not_after %}{{ t('targets.last_value', date=fmt_date(r.last_not_after), sha=r.last_sha256[:12], at=fmt_dt(r.last_at)) }}{% else %}<span class="text-body-secondary">{{ t('targets.last_none') }}</span>{% endif %}
+        {% if main and main.not_after and (not r.last_not_after or r.last_not_after < main.not_after) %}<div><span class="badge pk-lvl-warn" data-pk-older="{{ r.id }}">{{ t('targets.older', date=fmt_date(main.not_after)) }}</span></div>{% endif %}</td>
+      <td class="text-end text-nowrap"><a class="btn btn-sm btn-outline-primary" href="/targets/push?target={{ r.id }}">{{ t('targets.send') }}</a> <a class="btn btn-sm btn-outline-secondary" href="/targets/{{ r.id }}">{{ t('targets.edit') }}</a></td>
     </tr>
   {% endfor %}
   </tbody>
@@ -52,6 +54,26 @@
 {% else %}
 <p class="text-body-secondary small mb-4">{{ t('targets.empty') }}</p>
 {% endif %}
+
+{% if pushes %}
+<h2 class="h5">{{ t('targets.pushes') }}</h2>
+<div class="table-responsive mb-4">
+<table class="table table-sm align-middle" id="pushes-table">
+  <thead><tr><th>{{ t('push.started') }}</th><th>{{ t('push.cert') }}</th><th>{{ t('push.result') }}</th><th></th></tr></thead>
+  <tbody>
+  {% for p in pushes %}
+    <tr>
+      <td class="small text-nowrap">{{ fmt_dt(p.started_at) }}</td>
+      <td class="small text-break">{{ p.name }} · {{ t('certs.until', date=fmt_date(p.not_after)) }}</td>
+      <td class="small">{% for r in p.results %}{{ push_badge(r) }} {% endfor %}</td>
+      <td class="text-end"><a href="/pushes/{{ p.id }}" class="small">{{ t('push.details') }}</a></td>
+    </tr>
+  {% endfor %}
+  </tbody>
+</table>
+</div>
+{% endif %}
+<p class="mb-4"><a class="btn btn-sm btn-outline-primary" href="/targets/push">{{ t('push.form.title') }}</a></p>
 
 <h2 class="h5">{{ t('targets.add') }}</h2>
 <form method="post" action="/targets/new" autocomplete="off" class="card" id="target-new">

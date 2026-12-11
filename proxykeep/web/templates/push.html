@@ -1,0 +1,33 @@
+{% extends "base.html" %}
+{% from "_macros.html" import push_badge with context %}
+{% block head %}{% if pushed.running %}<meta http-equiv="refresh" content="3">{% endif %}{% endblock %}
+{% block title %}{{ t('push.title', id=pushed.id) }}{% endblock %}
+{% block content %}
+<h1 class="h3 mb-2">{{ t('push.title', id=pushed.id) }}</h1>
+<dl class="row small mb-3">
+  <dt class="col-sm-3">{{ t('push.cert') }}</dt><dd class="col-sm-9 text-break">{{ pushed.name }} · {{ t('certs.until', date=fmt_date(pushed.not_after)) }} · <span class="font-monospace">{{ pushed.sha256[:16] }}…</span></dd>
+  <dt class="col-sm-3">{{ t('push.started') }}</dt><dd class="col-sm-9">{{ fmt_dt(pushed.started_at) }} · {{ pushed.actor }}{% if pushed.cert_action_id %} · {{ t('push.after_upload') }}{% endif %}</dd>
+  <dt class="col-sm-3">{{ t('push.status') }}</dt><dd class="col-sm-9" id="push-status">{% if pushed.running %}{{ t('push.state.running') }}{% else %}{{ t('push.summary.done', green=pushed.tally('green'), red=pushed.tally('red'), yellow=pushed.tally('yellow')) }}{% endif %}</dd>
+</dl>
+<div class="table-responsive">
+<table class="table table-sm align-middle" id="push-results">
+  <thead><tr><th>{{ t('targets.name') }}</th><th>{{ t('targets.address') }}</th><th>{{ t('push.result') }}</th><th>{{ t('push.answer') }}</th></tr></thead>
+  <tbody>
+  {% for r in pushed.results %}
+    <tr>
+      <td class="text-break">{{ r.target_name }}</td>
+      <td class="font-monospace small text-break">{{ r.address }}</td>
+      <td class="text-nowrap">{{ push_badge(r) }}</td>
+      <td class="small">
+        {% if r.kind %}<div>{{ t('push.kind.' ~ r.kind) }}</div>{% endif %}
+        {% if r.line %}<div class="font-monospace text-break text-body-secondary">{{ r.line }}</div>{% endif %}
+      </td>
+    </tr>
+  {% endfor %}
+  </tbody>
+</table>
+</div>
+{% if not pushed.running and (pushed.tally('yellow') or pushed.tally('red')) %}
+<p class="small"><a href="/targets/push">{{ t('push.again') }}</a></p>
+{% endif %}
+{% endblock %}

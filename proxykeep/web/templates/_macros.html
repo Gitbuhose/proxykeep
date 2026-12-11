@@ -106,3 +106,33 @@
   {% else %}{{ t('change.kind.' ~ c.kind) }}: {{ change_msg(c) }}{% endif %}
 </div>
 {%- endmacro %}
+
+{% macro push_badge(r) -%}
+{% if r.status != 'done' %}<span class="badge pk-state-unknown">{{ t('push.state.' ~ r.status) }}</span>{% else %}<span class="badge pk-lvl-{{ {'green': 'ok', 'yellow': 'warn', 'red': 'danger'}.get(r.color, 'muted') }}">{{ t('push.color.' ~ r.color) }}</span>{% endif %}
+{%- endmacro %}
+
+{% macro push_summary(p) -%}
+<div class="alert {{ 'alert-info' if p.running else ('alert-success' if p.tally('green') == p.results|length else ('alert-danger' if p.tally('red') else 'alert-warning')) }} py-2" role="status" id="push-summary">
+  {% if p.running %}{{ t('push.summary.running', n=p.results|length) }}{% else %}{{ t('push.summary.done', green=p.tally('green'), red=p.tally('red'), yellow=p.tally('yellow')) }}{% endif %}
+  <a href="/pushes/{{ p.id }}">{{ t('push.details') }}</a>
+</div>
+{%- endmacro %}
+
+{% macro target_boxes(targets, ticked, key, standalone=False) -%}
+{% if targets %}
+<fieldset class="mb-2" id="ssh-boxes">
+  <legend class="form-label small mb-1">{{ t('push.targets_only' if standalone else 'push.targets') }}</legend>
+  {% if key %}
+  {% for r in targets %}
+  <div class="form-check">
+    <input class="form-check-input" type="checkbox" id="ssh-{{ r.id }}" name="ssh_{{ r.id }}" value="1"{% if r.id in ticked %} checked{% endif %}>
+    <label class="form-check-label small" for="ssh-{{ r.id }}">{{ r.name }} <span class="text-body-secondary font-monospace">{{ r.address }}</span></label>
+  </div>
+  {% endfor %}
+  {% if not standalone %}<div class="form-text">{{ t('push.targets_help') }}</div>{% endif %}
+  {% else %}
+  <div class="small text-warning-emphasis">{{ t('push.no_key') }} <a href="/targets#client-key">{{ t('nav.targets') }}</a></div>
+  {% endif %}
+</fieldset>
+{% endif %}
+{%- endmacro %}

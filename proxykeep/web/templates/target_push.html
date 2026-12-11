@@ -1,0 +1,38 @@
+{% extends "base.html" %}
+{% from "_macros.html" import problems, hints, target_boxes with context %}
+{% block title %}{{ t('push.form.title') }}{% endblock %}
+{% block content %}
+<h1 class="h3 mb-2">{{ t('push.form.title') }}</h1>
+<p class="text-body-secondary small mb-3">{{ t('push.form.intro') }}</p>
+{% if error %}<div class="alert alert-danger py-2" role="alert">{{ t(error) }}</div>{% endif %}
+{% if checked and checked.problems %}
+<div class="alert alert-danger py-2" role="alert" id="push-problems">
+  <div class="fw-semibold">{{ t('upload.check_failed') }}</div>
+  {{ problems(checked.problems) }}
+</div>
+{% endif %}
+{% if not targets %}
+<p class="small">{{ t('push.form.no_targets') }} <a href="/targets">{{ t('nav.targets') }}</a></p>
+{% else %}
+<form method="post" action="/targets/push" autocomplete="off" class="card" data-pk-upload
+      data-msg-large="{{ t('upload.js.large') }}" data-msg-binary="{{ t('upload.js.binary') }}" data-msg-read="{{ t('upload.js.read') }}">
+  <input type="hidden" name="csrf_token" value="{{ csrf_for('/targets/push') }}">
+  <div class="card-body">
+    {% for fld, rows in [('certificate', 5), ('chain', 5), ('key', 4)] %}
+    <div class="mb-2">
+      <label class="form-label small mb-1" for="pu-{{ fld }}">{{ t('upload.' ~ fld) }}</label>
+      <textarea class="form-control form-control-sm font-monospace pk-pem" id="pu-{{ fld }}" name="{{ fld }}" rows="{{ rows }}" spellcheck="false" autocomplete="off" data-pk-pem="{{ fld }}">{% if fld != 'key' %}{{ form[fld] or '' }}{% endif %}</textarea>
+      <div class="d-flex flex-wrap gap-2 align-items-center mt-1">
+        <label class="small text-body-secondary mb-0" for="pu-{{ fld }}-file">{{ t('upload.file') }}</label>
+        <input class="form-control form-control-sm pk-file" type="file" id="pu-{{ fld }}-file" data-pk-pem-file="{{ fld }}" accept=".pem,.crt,.cer,.key,.txt">
+      </div>
+    </div>
+    {% endfor %}
+    <div class="small text-danger mb-2" data-pk-pem-msg hidden></div>
+    {{ target_boxes(targets, ticked, key, standalone=True) }}
+    <button class="btn btn-sm btn-primary" type="submit"{% if not key %} disabled{% endif %}>{{ t('push.form.submit') }}</button>
+    <div class="form-text">{{ t('push.form.after') }}</div>
+  </div>
+</form>
+{% endif %}
+{% endblock %}

@@ -1,5 +1,5 @@
 {% extends "base.html" %}
-{% from "_macros.html" import source_errors, days, problems, marks, hints with context %}
+{% from "_macros.html" import source_errors, days, problems, marks, hints, push_summary with context %}
 {% block title %}{{ t('switch.title') }}{% endblock %}
 {% block content %}
 <h1 class="h3 mb-2">{{ t('switch.title') }}</h1>
@@ -11,6 +11,7 @@
   {{ t('upload.done', id=uploaded.npm_cert_id, name=uploaded.name) }}
   {% if uploaded.params.hints %}{{ hints(uploaded.params.hints) }}{% endif %}
 </div>
+{% if pushed %}{{ push_summary(pushed) }}{% endif %}
 {% endif %}
 {% if busy is not none %}
 <div class="alert alert-info py-2" role="status">{{ t('switch.busy') }}{% if busy %} <a href="/runs/{{ busy }}">{{ t('switch.busy_link', id=busy) }}</a>{% endif %}</div>

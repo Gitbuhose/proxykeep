@@ -132,3 +132,31 @@ def test_ssh_targets_with_select_insert_update(limited, tmp_path):
                                       "username": "root"}).status_code == 303
     r = c.post("/targets/1/delete", data={"csrf_token": token(page, "/targets/1/delete"), "sure": "1"})
     assert r.status_code == 303 and c.get("/targets/1").status_code == 404
+
+
+def test_push_to_ssh_targets_with_select_insert_update(limited, tmp_path, rec):
+    """Pushing, its log and the recovery after a stop need no DELETE either."""
+    import os
+
+    from certgen import chain_pem, key_pem, leaf, pem
+    url, pw = limited
+    key = tmp_path / "ssh_key"
+    key.write_bytes(rec.client.export_private_key())
+    os.chmod(key, 0o600)
+    env = {"DATA_DIR": str(tmp_path), "DATABASE_URL": url, "DATABASE_PASSWORD": pw, "DB_MIGRATE": "off",
+           "DNS_PROVIDER": "none", "SSH_KEY_FILE": str(key)}
+    c = make_client(config.load(env), trust=trust(), spawn=lambda w: None)
+    assert setup_account(c).status_code == 303
+    line = " ".join(rec.host_ed.export_public_key().decode().split()[:2])
+    page = c.get("/targets").text
+    assert c.post("/targets/new", data={"csrf_token": token(page, "/targets/new"), "name": "ck", "host": "127.0.0.1",
+                                        "port": str(rec.port), "username": "root", "host_key": line,
+                                        "push_default": "1"}).status_code == 303
+    for spawn in (lambda w: None, lambda w: w()):          # one left running (recovered at the next start), one run
+        c.app.state.pk.spawn = spawn
+        page = c.get("/targets/push").text
+        r = c.post("/targets/push", data={"csrf_token": token(page, "/targets/push"), "certificate": pem(leaf()),
+                                          "chain": chain_pem(), "key": key_pem(), "ssh_1": "1"})
+        assert r.status_code == 303
+    make_client(config.load(env), trust=trust())           # recovery at start
+    assert "pushes-table" in c.get("/targets").text

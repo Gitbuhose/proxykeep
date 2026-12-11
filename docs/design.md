@@ -179,7 +179,8 @@ and SBOM from the workflow; cosign signatures as an option. The image runs as us
 
 Tables: `schema_version`, `account`, `setting` (stage 0); `run`, `run_host`, `run_lock`
 (stage 2a, migration 0002); `cert_action` (stage 2b, migration 0003); `change_action`
-(stage 3, migration 0004); `ssh_target` (stage 3b, migration 0005). Proxy
+(stage 3, migration 0004); `ssh_target` (stage 3b, migration 0005); `ssh_push`, `ssh_push_target` (stage 3b, migration
+0006). Proxy
 hosts, certificates and rewrites are **never mirrored**; they are always read live.
 
 | | Example | For |
@@ -637,9 +638,11 @@ for the new name, the rewrite is in AdGuard; a name of the redirection host the 
 see is refused with 400. The roll-back after a failed nginx test cannot be provoked without
 advanced config and is covered by the unit tests only.
 
-## Stage 3b: more targets over SSH (draft 2026-12-08, decided 2026-12-10)
+## Stage 3b: more targets over SSH (decided 2026-12-10, built)
 
-_Decided with the maintainer, being built (core: `proxykeep/sshpush.py`)._ Some services outside NPM need the same
+_Built: `proxykeep/sshpush.py` (connection and contract), `sshtargets.py` (targets),
+`sshdeliver.py` (background push and its log, tables `ssh_push`/`ssh_push_target`,
+migration 0006)._ Some services outside NPM need the same
 certificate (for example a service that must stay reachable while NPM restarts). After an
 upload ProxyKeep can push the chain and the key to targets registered for this, over SSH.
 
@@ -651,8 +654,16 @@ upload ProxyKeep can push the chain and the key to targets registered for this, 
   gives up leaves the result unknown. The upload answers once NPM has the certificate; the
   push to the ticked targets runs in the background like a switch, one target after
   another, and shows its result per target with the upload's log row. The key lives only
-  in that job's memory and is dropped when it ends. A restart in between loses it: the
-  targets not reached yet show "not delivered" and need the form below.
+  in that job's memory and is released when it ends. A stop in between loses it: once
+  the push is older than any push of its size can take (per target 75 s + 10 s + 5 s, plus
+  a minute), it is closed at the next start or when its log is read – targets not started
+  show "not delivered", one in flight "interrupted" (result unknown, it may have been
+  installed); both need the form below. Closing by age and not at every start keeps a
+  second container on the same database from closing a push still running there; a push
+  whose job runs in the same process is never closed that way (a clock step or a paused
+  container must not end it on the page while it still sends). Each
+  push is a job of its own (pushes are rare); a push to many targets holds the key for as
+  long as it runs.
 - **Pushing without NPM** (decided 2026-12-10): a form "push to SSH targets" takes chain
   and key again and runs the same checks as the upload (key fits, chain consistent, the
   limits below), but creates nothing in NPM – uploading again would leave a second, equal
@@ -706,7 +717,9 @@ upload ProxyKeep can push the chain and the key to targets registered for this, 
   shorter-lived than the installed one), writes atomically and reloads.
 - Answer: exactly one line on stdout, and the exit code. ProxyKeep shows the line (cut to
   200 characters, control characters removed), keeps `<not-after>` and `<sha256>` of an
-  `ok`/`unchanged`, and never stores the key.
+  `ok`/`unchanged`, and never stores the key. The `<sha256>` must be the one of the leaf
+  that was sent; an `ok`/`unchanged` for another certificate is red ("mismatch") and not
+  kept.
 
 | Exit | Line | ProxyKeep shows |
 |---|---|---|
@@ -827,7 +840,7 @@ the expiry.
 3. **Create host with DNS rewrite**, buttons in the comparison (create, switch, delete);
    built: creating a host with its rewrites, buttons in the comparison, undo.
    3b. **More targets over SSH:** push chain and key to registered hosts at upload time
-   or from a form of its own, in the background (decided above, 2026-12-10).
+   or from a form of its own, in the background; built.
 4. **ACME with EAB:** certificate via DNS-01 (`acme` library, DNS providers as building
    blocks, one commercial CA first), rolled out automatically on a timer. Long completion
    times (measured at a commercial CA: 25 min to hours) must work; drafted above.
