@@ -637,40 +637,99 @@ for the new name, the rewrite is in AdGuard; a name of the redirection host the 
 see is refused with 400. The roll-back after a failed nginx test cannot be provoked without
 advanced config and is covered by the unit tests only.
 
-## Stage 3b: more targets over SSH (draft 2026-12-08)
+## Stage 3b: more targets over SSH (draft 2026-12-08, decided 2026-12-10)
 
-_Draft, not built._ Some services outside NPM need the same certificate (for example a
-service that must stay reachable while NPM restarts). After an upload ProxyKeep can push
-the chain and the key to targets registered for this, over SSH.
+_Decided with the maintainer, not built yet._ Some services outside NPM need the same
+certificate (for example a service that must stay reachable while NPM restarts). After an
+upload ProxyKeep can push the chain and the key to targets registered for this, over SSH.
 
-- **When:** only at upload time – ProxyKeep holds the private key in memory only during
-  the upload request; a switch runs without it. The upload form lists the targets with a
-  box each; after NPM accepted the upload, ProxyKeep pushes to each ticked target and
-  records the result per target with the upload's log row. A failed target does not undo
-  the NPM upload; pushing again later needs the files again. With stage 4 the push follows
-  the issuance directly. Reading keys back from NPM: not wanted.
-- **Target:** name, address, port, user, pinned host key. The host key is pinned when the
-  target is added: ProxyKeep connects once, shows the fingerprint (SHA-256) and stores it
-  only after it is confirmed (or it is pasted in). Later a different host key is an error,
-  never a prompt. Targets live in the database (no secrets in them).
+- **When:** at upload time, and from a form of its own. ProxyKeep never holds the private
+  key longer than one push job; a switch runs without it, and reading keys back from NPM
+  is not wanted. With stage 4 the push follows the issuance directly.
+- **A background job, not the upload request** (decided 2026-12-10): NPM's 40 s plus up to
+  75 s per target would keep the browser waiting for minutes, and a proxy or browser that
+  gives up leaves the result unknown. The upload answers once NPM has the certificate; the
+  push to the ticked targets runs in the background like a switch, one target after
+  another, and shows its result per target with the upload's log row. The key lives only
+  in that job's memory and is dropped when it ends. A restart in between loses it: the
+  targets not reached yet show "not delivered" and need the form below.
+- **Pushing without NPM** (decided 2026-12-10): a form "push to SSH targets" takes chain
+  and key again and runs the same checks as the upload (key fits, chain consistent, the
+  limits below), but creates nothing in NPM – uploading again would leave a second, equal
+  certificate there. It is the way after a yellow result, after a restart, and for a
+  target added later; a target's page links to it.
+- **Ticks** (decided 2026-12-10): every target has a switch "ticked at upload", on for a
+  new target, so the upload form starts with the usual targets ticked. With one wildcard
+  certificate nearly every target needs every upload, and a forgotten tick shows only when
+  the target's certificate expires; the ticks stay, for a test certificate.
+- **Target:** name, address, port, user, pinned host key, the "ticked at upload" switch,
+  and the last confirmed answer (`<not-after>`, `<sha256>`, time). The host key is pinned
+  when the target is added: ProxyKeep connects once, shows the fingerprint (SHA-256) and
+  stores it only after it is confirmed (or it is pasted in). Later a different host key is
+  an error, never a prompt. Targets live in the database (no secrets in them). The target
+  list shows a target whose last confirmed certificate is older than NPM's main
+  certificate.
 - **Client key:** one key for all targets, Ed25519 without passphrase, from `SSH_KEY_FILE`
   (readable for UID 10001); the public key is shown on the connection page for the
   receiver's `authorized_keys`.
-- **Contract with the receiver** (general, so that other receivers can implement it): the
-  receiver runs a forced command (`restrict`, `from=` the ProxyKeep address). ProxyKeep
-  writes to stdin: PEM, first the chain with the leaf first, then exactly one private key,
-  at most 64 KiB, then EOF. The receiver checks (key fits, chain consistent, valid, names
-  fit, not older than installed), writes atomically and reloads. Answer: one line; exit 0
-  `ok <not-after> <sha256>` or `unchanged <not-after> <sha256>`, 1 `refused: <reason>`,
-  2 configuration error. ProxyKeep shows the line (cut to 200 characters, control
-  characters removed), never stores the key.
+- **Limits checked before sending** (decided 2026-12-10): at most 64 KiB, 9 PEM blocks and
+  8 certificates; RSA from 2048 to 4096 bits or EC on P-256/P-384. A pair outside them is
+  not sent, so the key does not leave ProxyKeep for a certain refusal. Whether the names
+  fit the target and whether it is newer than the installed one is the receiver's check:
+  only the receiver knows its name and its current certificate.
+- **Deadlines** (decided 2026-12-10): connecting 5 s, the whole push 75 s per target. A
+  receiver may take 30 s to get the input and another 30 s to check and write (for
+  example while another delivery holds its lock); a shorter deadline would cut it off
+  while writing. Cutting off is not harmful for a receiver that writes temporary files and
+  renames them, but the result is unknown then (yellow); pushing again is cheap, as the
+  same pair is answered with `unchanged`.
+
+**Contract with the receiver** (general, so that other receivers can implement it):
+
+- The receiver runs a forced command (`restrict`, `from=` the address ProxyKeep connects
+  from – behind Docker's NAT that is the Docker host). ProxyKeep asks for the command
+  `false`: sshd runs the forced command instead; on a target without one, `false` reads
+  nothing and ends with exit 1 and no line, which is red ("answer not understood"), so the
+  key never reaches a shell (measured with OpenSSH: nothing written, writing to stdin
+  ends with a broken pipe).
+- ProxyKeep writes to stdin: PEM, first the chain with the leaf first, then exactly one
+  unencrypted private key, within the limits above, then EOF.
+- The receiver checks (form, key fits, chain consistent, valid now, names fit, not
+  shorter-lived than the installed one), writes atomically and reloads.
+- Answer: exactly one line on stdout, and the exit code. ProxyKeep shows the line (cut to
+  200 characters, control characters removed), keeps `<not-after>` and `<sha256>` of an
+  `ok`/`unchanged`, and never stores the key.
+
+| Exit | Line | ProxyKeep shows |
+|---|---|---|
+| 0 | `ok <not-after> <sha256>` | green: installed |
+| 0 | `unchanged <not-after> <sha256>` | green: already there |
+| 1 | `refused: <reason>` | red: a person must look (the line says why) |
+| 2 | `error: <reason>` | red: problem on the receiver's side |
+| 1 | `refused: no complete input within 30 s` | yellow: push again later |
+| 2 | `error: installing did not finish within 30 s ...` | yellow: push again later |
+| other | – (e.g. 255 from ssh) | yellow: transport, push again later |
+| – | ProxyKeep's own deadline, lost connection | yellow: result unknown, push again |
+
+`<not-after>` is `YYYY-MM-DDTHH:MM:SSZ` (UTC), `<sha256>` the lowercase hex SHA-256 of the
+leaf certificate in DER. An exit 0 with a line of another form is red ("answer not
+understood"). There is no automatic retry (as for NPM calls), also because the key is gone
+once the job ends.
+
 - **Library:** asyncssh (pure Python; needs only `cryptography` and `typing_extensions`,
   both already in the image). Only public-key authentication, no agent, no
-  `known_hosts` file, no forwarding; host key checked against the pinned key only.
-  Deadline per target like NPM calls (connect 5 s, whole push 30 s), targets one after
-  another.
-- **Tests:** an asyncssh server in the test suite as receiver (refusal, wrong host key,
-  deadline, oversized answer); the key must not appear in any log, row or answer.
+  `~/.ssh/config` (asyncssh reads it unless told not to), no `known_hosts` file, no
+  forwarding; host key checked against the pinned key only – asyncssh then offers only
+  that key's algorithms, so a target pinned to RSA works although the server prefers
+  Ed25519, and the other way round (measured). Scanning offers Ed25519 first: without a
+  list asyncssh takes RSA when a server has both (measured).
+- **Measured 2026-12-10** against OpenSSH with a receiver of this contract as forced command
+  (`restrict`, `from=`, `PermitRootLogin forced-commands-only`): new pair `ok`, same pair
+  `unchanged`, a shorter-lived pair and a pair for other names `refused` (red), a longer-lived
+  one `ok` again; files written 444/400.
+- **Tests:** an asyncssh server in the test suite as receiver (each line of the table,
+  wrong host key, deadline, oversized or missing answer); the key must not appear in any
+  log, row or answer.
 
 ## Stage 4: ACME with EAB (draft 2026-12-09)
 
@@ -742,7 +801,7 @@ the expiry.
 3. **Create host with DNS rewrite**, buttons in the comparison (create, switch, delete);
    built: creating a host with its rewrites, buttons in the comparison, undo.
    3b. **More targets over SSH:** push chain and key to registered hosts at upload time
-   (drafted above).
+   or from a form of its own, in the background (decided above, 2026-12-10).
 4. **ACME with EAB:** certificate via DNS-01 (`acme` library, DNS providers as building
    blocks, one commercial CA first), rolled out automatically on a timer. Long completion
    times (measured at a commercial CA: 25 min to hours) must work; drafted above.
