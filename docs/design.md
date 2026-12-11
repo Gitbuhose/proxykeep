@@ -179,7 +179,8 @@ and SBOM from the workflow; cosign signatures as an option. The image runs as us
 
 Tables: `schema_version`, `account`, `setting` (stage 0); `run`, `run_host`, `run_lock`
 (stage 2a, migration 0002); `cert_action` (stage 2b, migration 0003); `change_action`
-(stage 3, migration 0004); `ssh_target` (stage 3b, migration 0005). Proxy
+(stage 3, migration 0004); `ssh_target` (stage 3b, migration 0005); `ssh_push`, `ssh_push_target` (stage 3b, migration
+0006). Proxy
 hosts, certificates and rewrites are **never mirrored**; they are always read live.
 
 | | Example | For |
@@ -637,9 +638,11 @@ for the new name, the rewrite is in AdGuard; a name of the redirection host the 
 see is refused with 400. The roll-back after a failed nginx test cannot be provoked without
 advanced config and is covered by the unit tests only.
 
-## Stage 3b: more targets over SSH (draft 2026-12-08, decided 2026-12-10)
+## Stage 3b: more targets over SSH (decided 2026-12-10, built)
 
-_Decided with the maintainer, being built (core: `proxykeep/sshpush.py`)._ Some services outside NPM need the same
+_Built: `proxykeep/sshpush.py` (connection and contract), `sshtargets.py` (targets),
+`sshdeliver.py` (background push and its log, tables `ssh_push`/`ssh_push_target`,
+migration 0006)._ Some services outside NPM need the same
 certificate (for example a service that must stay reachable while NPM restarts). After an
 upload ProxyKeep can push the chain and the key to targets registered for this, over SSH.
 
@@ -827,7 +830,7 @@ the expiry.
 3. **Create host with DNS rewrite**, buttons in the comparison (create, switch, delete);
    built: creating a host with its rewrites, buttons in the comparison, undo.
    3b. **More targets over SSH:** push chain and key to registered hosts at upload time
-   or from a form of its own, in the background (decided above, 2026-12-10).
+   or from a form of its own, in the background; built.
 4. **ACME with EAB:** certificate via DNS-01 (`acme` library, DNS providers as building
    blocks, one commercial CA first), rolled out automatically on a timer. Long completion
    times (measured at a commercial CA: 25 min to hours) must work; drafted above.

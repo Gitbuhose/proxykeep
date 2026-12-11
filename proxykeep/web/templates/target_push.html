@@ -29,7 +29,7 @@
     </div>
     {% endfor %}
     <div class="small text-danger mb-2" data-pk-pem-msg hidden></div>
-    {{ target_boxes(targets, ticked, key) }}
+    {{ target_boxes(targets, ticked, key, standalone=True) }}
     <button class="btn btn-sm btn-primary" type="submit"{% if not key %} disabled{% endif %}>{{ t('push.form.submit') }}</button>
     <div class="form-text">{{ t('push.form.after') }}</div>
   </div>

@@ -343,3 +343,11 @@ def test_push_rows_need_no_delete(site):
     push_form(c, [target])
     with c.app.state.pk.engine.connect() as conn:
         assert conn.execute(ssh_push_target.select()).first().status == "done"
+
+
+def test_push_form_takes_a_body_like_the_upload(site):
+    """More than a plain form (64 KiB) is allowed for a signed-in session, as for an upload:
+    the check answers, not the body limit."""
+    c, _npm, rec, target = site
+    r = push_form(c, [target], chain=chain_pem() + "\n" * (100 * 1024))
+    assert r.status_code == 400 and "push-problems" in r.text

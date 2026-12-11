@@ -720,5 +720,6 @@
   "push.form.after": "Gleiche Prüfungen wie beim Upload (Schlüssel passt, Kette bis zu einer vertrauten CA, jetzt gültig); das Senden läuft im Hintergrund.",
   "targets.pushes": "Letzte Verteilungen",
   "targets.older": "älter als NPMs Hauptzertifikat (bis {date})",
-  "targets.send": "Senden"
+  "targets.send": "Senden",
+  "push.targets_only": "Senden an"
 }

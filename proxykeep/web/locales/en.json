@@ -720,5 +720,6 @@
   "push.form.after": "Same checks as an upload (key fits, chain to a trusted CA, valid now); the push runs in the background.",
   "targets.pushes": "Recent pushes",
   "targets.older": "older than NPM's main certificate (until {date})",
-  "targets.send": "Send"
+  "targets.send": "Send",
+  "push.targets_only": "Send to"
 }

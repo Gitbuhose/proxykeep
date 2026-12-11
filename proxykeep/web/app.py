@@ -549,9 +549,8 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
         except (UnicodeDecodeError, ValueError):
             pairs = None
         names = [k for k, _ in pairs] if pairs is not None else []
-        extra = {n for n in names if SSH_BOX_RE.fullmatch(n)}
-        if (pairs is None or len(set(names)) != len(names) or set(names) - set(fields) - extra
-                or len(extra) > sshtargets.MAX_TARGETS):
+        extra = {n for n in names if SSH_BOX_RE.fullmatch(n)}       # at most MAX_TARGETS by max_num_fields
+        if pairs is None or len(set(names)) != len(names) or set(names) - set(fields) - extra:
             return PlainTextResponse(state.translator.t(lang, "error.invalid_form"), status_code=400)
         return dict(pairs)
 

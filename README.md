@@ -129,9 +129,22 @@ a forced command (contract in `docs/design.md`, "Stage 3b").
   the host key the target presents and shows its fingerprint to confirm; or paste the
   key from `/etc/ssh/ssh_host_*_key.pub`. Afterwards any other host key is refused.
   Address, port and host key stay fixed; for a new one remove the target and add it again.
+- **Pushing:** the upload form lists the targets, ticked by default as set per target.
+  Once NPM has the certificate, chain and key go to the ticked targets in the background,
+  one after another; the switch page links to the result. A pair a target cannot take
+  (too large, RSA above 4096 bits, …) is refused before anything goes to NPM.
+- **Result per target:** green (`ok`, `unchanged`), red (refused, error on the target,
+  another host key, key not accepted – a person must look) or yellow (not reachable, no
+  answer within 75 s, connection lost, "try again later", ProxyKeep stopped meanwhile).
+  Nothing is retried automatically: the key is gone once the push ends. The page
+  "SSH targets" lists recent pushes and marks targets whose last confirmed certificate is
+  older than NPM's main certificate.
+- **Push again** ("Push to SSH targets", or "Send" at a target): certificate, chain and key
+  once more, the same checks as an upload, nothing goes to NPM.
 - ProxyKeep uses only that key and the pinned host key: no agent, no `~/.ssh/config`, no
   `known_hosts` file, no forwarding. It asks the target for the command `false`, so a
-  target without a forced command never feeds the key to a shell.
+  target without a forced command never feeds the key to a shell. The key is held in
+  memory for the push only – never in the database, a log or a file.
 
 ## Why
 
