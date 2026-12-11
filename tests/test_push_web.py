@@ -116,6 +116,7 @@ def test_upload_then_push(site, caplog):
     assert r.status_code == 303
     [p] = pushes(c)
     assert p.cert_action_id is not None and not p.running
+    assert p.id not in sshdeliver._ACTIVE                             # the finished job left the set
     [res] = p.results
     assert (res.color, res.kind, res.target_name) == ("green", "ok", "ck")
     assert rec.received[-1].decode().startswith(pem(leaf(days_left=150)).split("\n")[0])
