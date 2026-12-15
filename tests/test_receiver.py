@@ -244,6 +244,12 @@ def refusals():
     der = bytearray(leaf(self_signed=True).public_bytes(serialization.Encoding.DER))
     der[-1] ^= 1                                                      # the signature
     forged = x509.load_der_x509_certificate(bytes(der))
+    odd_key = ec.generate_private_key(ec.SECP256R1())                  # a names extension that is no DER
+    odd = (x509.CertificateBuilder().subject_name(root.subject).issuer_name(inter.subject)
+           .public_key(odd_key.public_key()).serial_number(9).not_valid_before(datetime.now(UTC))
+           .not_valid_after(datetime.now(UTC) + timedelta(days=9))
+           .add_extension(x509.UnrecognizedExtension(x509.ObjectIdentifier("2.5.29.17"), b"\x30\x05\x82"), False)
+           .sign(inter_key, hashes.SHA256()))
     broken = good.replace(good[200:204], "AAAA", 1)
     return {
         "empty": ("", "0 certificate(s) and 0 key(s)"),
@@ -258,7 +264,8 @@ def refusals():
                         "DH PARAMETERS"),
         "bad base64": (good + "-----BEGIN PRIVATE KEY-----\nAAA\n-----END PRIVATE KEY-----\n",
                        "PEM block 2 is damaged"),
-        "bad key": (good + "-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n", "or is damaged"),
+        "bad key": (good + "-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n",
+                    "one of the two is damaged"),
         "bad certificate": ("-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n" + key_pem(),
                             "certificate 1 cannot be read"),
         "changed certificate": (broken + chain_pem() + key_pem(), ""),
@@ -276,6 +283,7 @@ def refusals():
         "RSA 1024": (pem(small) + chain_pem() + made_key(small_key), "RSA key with 1024 bits"),
         "P-521": (pem(p521) + chain_pem() + made_key(p521_key), "key type not accepted"),
         "Ed25519": (pem(ed) + chain_pem() + made_key(ed_key), "key type not accepted"),
+        "broken names": (pem(odd) + chain_pem() + made_key(odd_key), ""),
         "leaf twice": (good * 2 + chain_pem() + key_pem(), "certificate 2 is there twice"),
         "intermediate twice": (good + chain_pem() * 2 + key_pem(), "certificate 3 is there twice"),
         "leaf at the end": (good + chain_pem() + good + key_pem(), "certificate 3 is there twice"),
@@ -543,26 +551,53 @@ def test_failure_while_preparing_changes_nothing(site):
     assert line.startswith(f"error: writing {site.dir}/full.pem failed (") and line.endswith("; nothing changed")
 
 
-@pytest.mark.parametrize("first", [False, True])
-def test_failed_rename_is_taken_back(site, first):
-    """The key is in place already when the next file cannot be replaced."""
-    if not first:
+def failing(site, name):
+    """The script with a rename that fails when `name` is to be replaced."""
+    path = site.conf.parent / f"receive-{name}"
+    text = SCRIPT.read_text()
+    old = "        self._rename(self.new, self.name)\n"
+    assert text.count(old) == 1
+    path.write_text(text.replace(old, old.replace("self.new,", f"self.new + 'x' * (self.name == '{name}'),")))
+    return [PYTHON, "-I", str(path), "--config", str(site.conf)]
+
+
+@pytest.mark.parametrize("name", ["key.pem", "chain.pem", "full.pem"])
+@pytest.mark.parametrize("state", ["first", "other key", "same key", "only modes"])
+def test_failed_rename_is_taken_back(site, state, name):
+    """Files, modes, previous versions and the reload marker: all as before."""
+    site.settings(chain=site.dir / "chain.pem", reload=site.reload)
+    if state != "first":
+        site.run(full(leaf(days_left=40, key="ec"), "ec"))
         site.run(full(leaf(days_left=50, key="ec"), "ec"))
-    before = site.content()
+    data = full(leaf(days_left=90)) if state in ("first", "other key") else full(leaf(days_left=90, key="ec"), "ec")
+    if state == "only modes":
+        data = "".join((site.dir / n).read_text() for n in ("full.pem", "key.pem"))
+        site.settings(chain=site.dir / "chain.pem", reload=site.reload, key_mode="640", cert_mode="444")
+    before, modes, reloads = site.content(), {n: mode(site.dir / n) for n in site.names()}, site.reloads
+    r = subprocess.run(failing(site, name), input=data.encode(), capture_output=True, timeout=20)
+    line = r.stdout.decode().strip()
+    assert line == f"error: writing {site.dir}/{name} failed (No such file or directory); nothing changed"
+    assert site.content() == before and modes == {n: mode(site.dir / n) for n in site.names()}
+    assert site.reloads == reloads
+    assert site.run(data)[1].startswith("ok ") and site.reloads == reloads + 1
+
+
+def test_previous_version_that_cannot_be_kept(site):
+    """The new files count."""
+    site.run(full(leaf(days_left=50)))
     (site.dir / "full.pem.prev").mkdir()
-    if first:                                                # nothing to keep: block the place itself
-        (site.dir / "full.pem.prev").rmdir()
-        script = SCRIPT.read_text().replace(
-            "_rename(self.new, self.name)\n", "_rename(self.new + 'x' * (self.name == 'full.pem'), self.name)\n")
-        path = site.conf.parent / "receive"
-        path.write_text(script)
-        cmd = [PYTHON, "-I", str(path), "--config", str(site.conf)]
-        line = subprocess.run(cmd, input=full(leaf()).encode(), capture_output=True, timeout=20).stdout.decode().strip()
-    else:
-        line = site.run(full(leaf(days_left=90)))[1]
-        (site.dir / "full.pem.prev").rmdir()
-    assert line.startswith(f"error: writing {site.dir}/full.pem failed (") and line.endswith("; nothing changed")
-    assert site.content() == before
+    assert site.run(full(leaf(days_left=90)))[0] == 0
+    assert site.names() == ["full.pem", "full.pem.prev", "key.pem", "key.pem.prev"]
+
+
+def test_late_alarm_does_not_interrupt_the_renames():
+    """A signal delivered after alarm(0): the handler must do nothing any more."""
+    module = runpy.run_path(str(SCRIPT), run_name="receiver")
+    module["deadline"]["on"] = True
+    with pytest.raises(module["Failed"], match="did not finish"):
+        module["out_of_time"](None, None)
+    module["stop_deadline"]()
+    module["out_of_time"](None, None)
 
 
 def test_previous_files_belong_together(site):
@@ -575,7 +610,23 @@ def test_previous_files_belong_together(site):
     assert prev == (pem(second) + chain_pem(), key_pem())
     site.settings(key_mode="640")
     assert site.run(full(third))[1].startswith("ok ")
-    assert (site.dir / "full.pem.prev").read_text() == prev[0] and mode(site.dir / "key.pem") == 0o640
+    site.settings(key_mode="640", cert=site.dir / "cert.pem")                        # a new file in the settings
+    assert site.run(full(third))[1].startswith("ok ")
+    assert ((site.dir / "full.pem.prev").read_text(), (site.dir / "key.pem.prev").read_text()) == prev
+    assert mode(site.dir / "key.pem") == 0o640 and not (site.dir / "cert.pem.prev").exists()
+
+
+def test_lock_covers_every_folder(site, tmp_path):
+    """Other settings may use the same key with another fullchain."""
+    (tmp_path / "keys").mkdir()
+    site.settings(key=tmp_path / "keys" / "k.pem")
+    cmd = [PYTHON, "-I", str(short_script(tmp_path, "WORK_TIMEOUT")), "--config", str(site.conf)]
+    for folder in (tmp_path / "keys", site.dir):
+        fd = os.open(folder, os.O_RDONLY)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        r = subprocess.run(cmd, input=full(leaf()).encode(), capture_output=True, timeout=20)
+        os.close(fd)
+        assert sshpush.interpret(r.returncode, r.stdout).kind == "retry" and site.names() == []
 
 
 def test_odd_reload_marker(site):

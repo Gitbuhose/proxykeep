@@ -49,6 +49,7 @@ from datetime import datetime, timedelta, timezone
 CONF = "/etc/proxykeep-receive.conf"
 TEMPLATE = """\
 # Settings of proxykeep-receive. Check them with: proxykeep-receive --check
+# A blank followed by # starts a comment, also behind a value and in reload.
 [receive]
 # Where the server certificate with its chain and the private key go (absolute paths, the
 # folders must exist).
@@ -317,7 +318,7 @@ def server_context(chain, key):
         # the callback: without one OpenSSL would ask for a password on a terminal
         context.load_cert_chain(f"/proc/self/fd/{ends[0]}", f"/proc/self/fd/{ends[1]}", password=lambda: b"")
     except OSError:             # ssl.SSLError is one; a damaged key in a pipe gives ESPIPE (measured)
-        raise Refused("the key does not belong to the server certificate, or is damaged") from None
+        raise Refused("the key does not belong to the server certificate, or one of the two is damaged") from None
     finally:
         for fd in ends:
             os.close(fd)
@@ -407,7 +408,7 @@ def check_pair(certs, key, names):
         raise Refused(f"OpenSSL does not accept the chain up to certificate {issuer + 1} "
                       f"({exc.verify_message})") from None
     except ssl.SSLError as exc:
-        raise Refused(f"OpenSSL does not accept the certificates ({exc.reason})") from None
+        raise Refused(f"OpenSSL does not accept the certificates ({exc.reason or 'no reason given'})") from None
     now = datetime.now(timezone.utc)
     for i, cert in enumerate(parsed, 1):
         if now >= cert.end:
@@ -430,6 +431,20 @@ def open_folder(path):
         raise Failed(f"{path}: {exc.strerror}") from None
 
 
+def lock_folders(settings):
+    """One delivery at a time, also with other settings for the same files: a lock on each
+    folder, in one order for everybody."""
+    paths = [p for p in (settings.key, settings.cert, settings.chain, settings.fullchain) if p]
+    locks = []
+    for folder in sorted({os.path.realpath(os.path.dirname(p)) for p in paths}):
+        locks.append(open_folder(folder))
+        try:
+            fcntl.flock(locks[-1], fcntl.LOCK_EX)
+        except OSError as exc:
+            raise Failed(f"{folder} cannot be locked: {exc.strerror}") from None
+    return locks
+
+
 class File:
     """One configured file. Its folder is opened once and every step goes through that handle.
     The temporary names are fixed: only one delivery runs at a time, so one left behind by an
@@ -441,7 +456,6 @@ class File:
         self.new, self.old, self.prev, _marker = map(os.path.basename, own_names(path))
         self.folder = open_folder(folder)
         self.before, self.stat = self._read()
-        self.keep = False                                    # whether install() keeps the file replaced
         self.uid = settings.uid if settings.uid is not None else self.stat.st_uid if self.stat else os.geteuid()
         self.gid = settings.gid if settings.gid is not None else self.stat.st_gid if self.stat else os.getegid()
 
@@ -490,20 +504,24 @@ class File:
 
     def prepare(self):
         self._write(self.new, self.data, self.uid, self.gid, self.mode)
-        if self.keep:
+        if self.before is not None:
             self._write(self.old, self.before, self.stat.st_uid, self.stat.st_gid, stat.S_IMODE(self.stat.st_mode))
 
-    def install(self):
-        if self.keep:
-            self._rename(self.old, self.prev)
+    def replace(self):
         self._rename(self.new, self.name)
 
-    def undo(self):
-        """Back to the old content after install(); a later file could not be replaced."""
-        if self.keep:
-            self._rename(self.prev, self.name)
-        elif self.before is None:
+    def put_back(self):
+        if self.before is None:
             self._remove(self.name)
+        else:
+            self._rename(self.old, self.name)
+
+    def keep_previous(self):
+        if self.before is not None:
+            try:
+                self._rename(self.old, self.prev)
+            except OSError:
+                pass                                         # the new files are in place, that counts
 
     def clean(self):
         for name in (self.new, self.old):
@@ -541,7 +559,8 @@ class Marker:
     pair runs it instead of answering `unchanged` while the service still has the old one."""
 
     def __init__(self, fullchain):
-        self.folder, self.name = fullchain.folder, os.path.basename(own_names(fullchain.path)[3])
+        self.path = own_names(fullchain.path)[3]
+        self.folder, self.name = fullchain.folder, os.path.basename(self.path)
 
     def there(self):
         try:
@@ -586,19 +605,31 @@ def reload(command):
 
 # --- the delivery --------------------------------------------------------------------------------
 
+deadline = {"on": False}
+
+
 def out_of_time(_signal, _frame):
-    raise Failed(f"installing did not finish within {WORK_TIMEOUT} s (another delivery is running, or a file blocks)")
+    if deadline["on"]:
+        raise Failed(f"installing did not finish within {WORK_TIMEOUT} s "
+                     "(another delivery is running, or a file blocks)")
+
+
+def stop_deadline():
+    """The flag first: a signal that came just before alarm(0) may run its handler after it
+    (measured under load with Python 3.9 and 3.11), in the middle of the renames."""
+    deadline["on"] = False
+    signal.alarm(0)
 
 
 def deliver(conf, force):
     data = read_input(sys.stdin.fileno())
     signal.signal(signal.SIGALRM, out_of_time)
+    deadline["on"] = True
     signal.alarm(WORK_TIMEOUT)
     settings = open_settings(conf)
     certs, key = split_pem(data)
     leaf = check_pair(certs, key, settings.names)
-    lock = open_folder(os.path.dirname(settings.fullchain))
-    fcntl.flock(lock, fcntl.LOCK_EX)                         # one delivery at a time
+    _locks = lock_folders(settings)                          # held until the process ends
     chain = [pem("CERTIFICATE", der) for der in certs]
     if settings.chain and not chain[1:]:
         raise Refused("no certificate after the first one, but the settings want a chain file")
@@ -615,7 +646,7 @@ def deliver(conf, force):
             raise Refused(f"expires on {leaf.end:%Y-%m-%d}, before the installed one ({before.end:%Y-%m-%d}); "
                           "by hand: proxykeep-receive --force")
         install(files, marker if settings.reload else None)
-    signal.alarm(0)
+    stop_deadline()
     due = bool(settings.reload) and (changed or marker.there())
     if due:
         reload(settings.reload)
@@ -624,29 +655,40 @@ def deliver(conf, force):
 
 
 def install(files, marker):
-    """Write everything beside its place first, then rename: key, parts, fullchain."""
+    """Write everything beside its place, then rename: key, parts, fullchain. If a rename fails
+    the files replaced before are put back; *.prev is touched only when all are in place."""
     # all or none, so the *.prev files belong together (a renewal may use the same key again);
-    # none when only modes or owners change
-    changed = not all(f.same_content() for f in files)
-    done, f = [], None
+    # none when only modes or owners change, or a file is new in the settings
+    changed = any(f.before is not None and not f.same_content() for f in files)
+    done, path = [], ""
     try:
         for f in files:
-            f.keep = changed and f.before is not None
+            path = f.path
             f.prepare()
+        stop_deadline()                                      # from here on it runs to its end
+        due = marker and marker.there()
         if marker:
+            path = marker.path
             marker.set()
-        signal.alarm(0)                                      # from here on it runs to its end
         for f in files:
-            f.install()
+            path = f.path
+            f.replace()
             done.append(f)
+        if changed:
+            for f in files:
+                f.keep_previous()
     except OSError as exc:
         state = "nothing changed"
-        for other in reversed(done):
-            try:
-                other.undo()
-            except OSError:
-                state = f"{other.path} is new, the rest is not: deliver again"
-        raise Failed(f"writing {f.path} failed ({exc.strerror}); {state}") from None
+        try:
+            for f in reversed(done):
+                state = f"{f.path} is new, the rest is not: deliver again"
+                f.put_back()
+                state = "nothing changed"
+            if marker and not due:
+                marker.clear()
+        except OSError:
+            pass
+        raise Failed(f"writing {path} failed ({exc.strerror}); {state}") from None
     finally:
         for f in files:
             f.clean()

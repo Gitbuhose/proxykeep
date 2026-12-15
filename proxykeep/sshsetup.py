@@ -32,7 +32,7 @@ from proxykeep.certcheck import Problem
 
 DEFAULT_RECEIVER = "/usr/local/sbin/proxykeep-receive"
 # the file receiver/proxykeep-receive of this version (tests compare it)
-RECEIVER_SHA256 = "3712ac741ed2b316a0b4e2d16a6670149c00d47ebb35319c9081e77b6145b5a3"
+RECEIVER_SHA256 = "50e6a39399064dcedd8b5eed092e53246573e9d0c2c96873ae81ff433f501ad1"
 RECEIVER_URL = "https://raw.githubusercontent.com/gitbuhose/proxykeep/{tag}/receiver/proxykeep-receive"
 MAX_RECEIVER = 255
 # printable ASCII; `"` would end the option in authorized_keys and `\` escape its end
