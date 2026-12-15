@@ -822,15 +822,21 @@ general.
 - One file in the repository (`receiver/proxykeep-receive`), Python 3.9+ standard library
   only. It runs on the target, not in the image. Installed from the release tag with
   `curl`; the target page shows the block, with the file's SHA-256 for that version
-  (`RECEIVER_SHA256`, compared by a test; between two releases the checksum stops it).
+  (`RECEIVER_SHA256`, compared by a test). A build between two releases shows the tag of the
+  last version: the download or the checksum stops it there.
 - **No `openssl` command line** (the draft had it): Python's `ssl` module does the X.509
   part. For each certificate and the next one the script makes a TLS connection in memory,
   with the pair as server and a client that trusts only the next certificate: OpenSSL then
   checks the signatures, that the issuer is a CA, that the key fits and that the
   certificate is one for servers, as a real client would. No text output to parse, no key
   handed to another process: OpenSSL reads the pair from two pipes (`/proc/self/fd/N`),
-  never from a disk. Dates and key type come from a few lines of DER reading, names from
-  `getpeercert()`. Measured with OpenSSL 1.1.1 and 3.x, Python 3.9 to 3.13.
+  never from a disk. A few lines of DER reading give dates, key type and the names of
+  issuer and subject: OpenSSL takes what it needs in any order, so the script itself
+  refuses a certificate that is there twice or whose name is not the issuer of the one
+  before (found in review). Cipher string and security level (2) are set, so the policy of
+  the target neither refuses nor allows more. A certificate **without any chain** proves
+  only that the key fits and that it is one for servers; ProxyKeep checks the trust before.
+  Measured with OpenSSL 1.1.1 and 3.x, Python 3.9 to 3.13.
 - Settings in `/etc/proxykeep-receive.conf` (INI, written by `--init`, checked by
   `--check`; refused if others may write it, as it names a command): where to write
   certificate and key (`fullchain`, `key`; optionally `cert` and `chain` separately),
@@ -838,8 +844,11 @@ general.
   those of the file replaced), `names` the certificate must cover (empty: only valid now),
   `reload` (a command, run without a shell, at most 30 s).
 - The contract is the one of stage 3b: the same limits, input complete within 30 s; checks,
-  waiting for another delivery (`flock` on the settings file) and writing within another
-  30 s; the same answer lines and exit codes.
+  waiting for another delivery (`flock` on the folder of `fullchain`) and writing within
+  another 30 s; the same answer lines and exit codes. With a reload of up to 30 s the worst
+  case (90 s) is longer than ProxyKeep waits (75 s): the result is yellow then, and pushing
+  again is green once the reload is through. ProxyKeep sends at once, so in practice it
+  takes a second plus the reload.
 - `unchanged` when every configured file holds the same certificates or key already, with
   the owner and mode wanted; so a changed setting is applied by pushing again. Nothing is
   written then and nothing reloaded – unless a reload is still due: a marker beside
@@ -851,9 +860,12 @@ general.
   hand skips the rule.
 - Writing: each folder is opened once and used through that handle; temporary files with
   fixed names in the same folder (only one delivery runs at a time, so a left-over is
-  replaced), `fsync`, then rename: key, `cert`, `chain`, `fullchain`. The files replaced are
-  kept once as `*.prev`. A link in place of a file is refused: the settings name the real
-  file.
+  replaced), `fsync`, then rename: key, `cert`, `chain`, `fullchain`. If one of them cannot
+  be replaced, those before it are put back. The files replaced are kept once as `*.prev`,
+  all or none, so they belong together; a change of owner or mode alone keeps the previous
+  version. A machine that dies between two renames leaves the new key beside the old
+  certificate until the next delivery. A link in place of a file is refused: the settings
+  name the real file.
 - Tests in this repository: the receiver run as a program (stdin, settings in a temporary
   folder), also with Python 3.9 in the CI, and end to end with ProxyKeep's push through a
   real sshd.

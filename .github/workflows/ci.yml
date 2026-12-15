@@ -77,6 +77,7 @@ jobs:
         run: |
           "$PROXYKEEP_TEST_RECEIVER_PYTHON" --version
           pytest -q -rs tests/test_receiver.py
+          sudo -E "$(command -v python)" -m pytest -q -rs -p no:cacheprovider tests/test_receiver.py -k owner
 
   test-mysql:
     runs-on: ubuntu-latest

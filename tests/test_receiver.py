@@ -10,6 +10,7 @@ import ipaddress
 import os
 import re
 import runpy
+import select
 import stat
 import subprocess
 import sys
@@ -157,22 +158,27 @@ def test_parts_owner_modes_and_one_previous_version(site):
     assert mode(site.dir / "cert.pem") == mode(site.dir / "full.pem") == 0o444
 
 
-@pytest.mark.skipif(os.geteuid() != 0, reason="needs root")
 def test_owner(site):
-    """Named in the settings, else the one of the file replaced; a change of the settings counts."""
-    site.settings(owner="10001", group="10002")
+    """Named in the settings, else the one of the file replaced; a change of the settings counts.
+    Without root only the group can be given away, to another group of this user (the CI runs
+    this test as root as well)."""
+    me = (os.geteuid(), os.getegid())
+    other = (10001, 10002) if me[0] == 0 else (me[0], next((g for g in os.getgroups() if g != me[1]), me[1]))
+
+    def owner(name):
+        st = (site.dir / name).stat()
+        return st.st_uid, st.st_gid
+    site.settings(owner=other[0], group=other[1])
     cert = leaf(days_left=50)
     site.run(full(cert))
-    for n in ("key.pem", "full.pem"):
-        st = (site.dir / n).stat()
-        assert (st.st_uid, st.st_gid) == (10001, 10002)
+    assert owner("key.pem") == owner("full.pem") == other
     site.settings()
     assert site.run(full(cert))[1].startswith("unchanged ")
     site.run(full(leaf(days_left=60)))
-    assert (site.dir / "key.pem").stat().st_uid == 10001
-    site.settings(owner="root", group="root")
+    assert owner("key.pem") == other
+    site.settings(owner=me[0], group=me[1])
     assert site.run(full(leaf(days_left=70)))[1].startswith("ok ")
-    assert (site.dir / "key.pem").stat().st_uid == 0 and (site.dir / "key.pem.prev").stat().st_uid == 10001
+    assert owner("key.pem") == me and owner("key.pem.prev") == other
 
 
 def test_changed_settings_are_applied_to_the_same_pair(site):
@@ -229,6 +235,15 @@ def refusals():
             .sign(fake_key, hashes.SHA256()))
     oldca, oldca_key = make(ca_cert=True, issuer=root, issuer_key=None, cn="old ca", start=-90, end=-1)
     below, below_key = make(issuer=oldca, issuer_key=oldca_key)
+    cross, _key = make(issuer=noca, issuer_key=noca_key, cn="cross")          # the intermediate's name and key,
+    cross = (x509.CertificateBuilder().subject_name(inter.subject).issuer_name(x509.Name([      # another root
+        x509.NameAttribute(NameOID.COMMON_NAME, "other root")])).public_key(inter_key.public_key()).serial_number(7)
+        .not_valid_before(inter.not_valid_before_utc).not_valid_after(inter.not_valid_after_utc)
+        .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
+        .sign(fake_key, hashes.SHA256()))
+    der = bytearray(leaf(self_signed=True).public_bytes(serialization.Encoding.DER))
+    der[-1] ^= 1                                                      # the signature
+    forged = x509.load_der_x509_certificate(bytes(der))
     broken = good.replace(good[200:204], "AAAA", 1)
     return {
         "empty": ("", "0 certificate(s) and 0 key(s)"),
@@ -251,7 +266,8 @@ def refusals():
         "chain order": (good + root_pem() + chain_pem() + key_pem(), "certificate 1 is not signed by the next one"),
         "foreign at the end": (good + chain_pem() + pem(noca) + key_pem(), "certificate 2 is not signed"),
         "same name, other key": (good + pem(fake) + key_pem(), "certificate 1 is not signed"),
-        "issuer is no CA": (pem(under) + pem(noca) + made_key(under_key), "certificate 1 is not signed"),
+        "issuer is no CA": (pem(under) + pem(noca) + made_key(under_key),
+                            "up to certificate 2 (invalid CA certificate)"),
         "CA first": (chain_pem() + root_pem() + key_pem(), "is a CA certificate"),
         "expired": (full(leaf(days_left=-1)), "certificate 1 expired on "),
         "expired CA": (pem(below) + pem(oldca) + made_key(below_key), "certificate 2 expired on "),
@@ -260,6 +276,11 @@ def refusals():
         "RSA 1024": (pem(small) + chain_pem() + made_key(small_key), "RSA key with 1024 bits"),
         "P-521": (pem(p521) + chain_pem() + made_key(p521_key), "key type not accepted"),
         "Ed25519": (pem(ed) + chain_pem() + made_key(ed_key), "key type not accepted"),
+        "leaf twice": (good * 2 + chain_pem() + key_pem(), "certificate 2 is there twice"),
+        "intermediate twice": (good + chain_pem() * 2 + key_pem(), "certificate 3 is there twice"),
+        "leaf at the end": (good + chain_pem() + good + key_pem(), "certificate 3 is there twice"),
+        "second way up": (good + chain_pem() + pem(cross) + key_pem(), "certificate 2 is not signed by the next one"),
+        "self-signed, changed": (pem(forged) + key_pem(), "certificate 1 is not signed"),
         "nine certificates": (good + chain_pem() * 8 + key_pem(), "more than 9 PEM blocks"),
         "large": (full(leaf()) + "\n" * 65536, "more than 64 KiB"),
         "large key": (good + "-----BEGIN PRIVATE KEY-----\n" + "AAAA" * 1024 + "\n-----END PRIVATE KEY-----\n",
@@ -367,12 +388,14 @@ def test_reload_that_leaves_a_process_behind(site):
 
 def test_reload_has_a_clean_environment(site, tmp_path):
     site.settings(reload=site.reload)
-    site.reload_does(f"env > {tmp_path}/env; cat > {tmp_path}/stdin")
+    site.reload_does(f"env > {tmp_path}/env; cat > {tmp_path}/stdin; umask > {tmp_path}/umask")
     site.run(full(leaf()))
     env = dict(line.split("=", 1) for line in (tmp_path / "env").read_text().splitlines())
     assert env["PATH"].startswith("/usr/local/sbin:")
     assert set(env) <= {"PATH", "HOME", "LC_ALL", "PWD", "OLDPWD", "SHLVL", "_"}             # the last four: the shell
     assert (tmp_path / "stdin").read_text() == ""
+    shell = subprocess.run(["sh", "-c", "umask"], capture_output=True, text=True, check=True).stdout
+    assert (tmp_path / "umask").read_text() == shell                                         # not a stricter one
 
 
 # --- problems on the target --------------------------------------------------------------------------
@@ -383,6 +406,8 @@ def test_reload_has_a_clean_environment(site, tmp_path):
     ("[receive]\nfullchain = a\nkey = /k\n", "a is no absolute"),
     ("[receive]\nfullchain = /x/k\nkey = /x/./k\n", "same path"),
     ("[receive]\nfullchain=/f\nkey=/k\nmode=1\n", "unknown: mode"),
+    ("[receive]\nfullchain=/x/k.prev\nkey=/x/k\n", "used for the other"),
+    ("[receive]\nfullchain=/f\nkey=/k\nowner=\u00b2\n", "owner ? does not exist"),
     ("[receive]\nfullchain=/f\nkey=/k\nowner=no-such-user\n", "owner no-such-user does not exist"),
     ("[receive]\nfullchain=/f\nkey=/k\nkey_mode=644\n", "key_mode 644"),
     ("[receive]\nfullchain=/f\nkey=/k\ncert_mode=666\n", "cert_mode 666"),
@@ -398,9 +423,86 @@ def test_settings_problems(site, text, want):
     assert site.run("", "--check")[0] == 2
 
 
-def test_settings_others_may_write_are_refused(site):
+def test_comment_behind_a_value(site):
+    site.settings(reload=f"{site.reload} 'a#b' # why", key_mode="640   # for the group")
+    site.reload_does(f'echo "$#$1" > {site.dir.parent}/args')
+    assert site.run(full(leaf()))[0] == 0
+    assert (site.dir.parent / "args").read_text() == "1a#b\n" and mode(site.dir / "key.pem") == 0o640
+
+
+def test_large_and_long(site):
+    """A pair larger than a small pipe, an installed file larger than any certificate, and an
+    answer cut to what ProxyKeep shows."""
+    _root, inter, inter_key = ca()
+    many = [f"host-{i:03}.a-rather-long-name.example.org" for i in range(250)]
+    cert, key = make(rsa.generate_private_key(65537, 4096), issuer=inter, issuer_key=inter_key, names=many)
+    data = pem(cert) + chain_pem() + made_key(key)
+    assert len(data) > 12000
+    site.settings(names="b.example.org")
+    code, line = site.run(data)
+    assert code == 1 and len(line) == 200 and "does not cover b.example.org" in line
+    site.settings()
+    assert site.run(data)[0] == 0
+    (site.dir / "full.pem").write_bytes(b"x" * (MODULE["MAX_FILE"] + 1))
+    assert "too large" in site.run(data)[1]
+
+
+def test_small_pipes(site, tmp_path):
+    """As for a user over the kernel's pipe limit: 4 KiB, and the pair has more."""
+    path = tmp_path / "receive"
+    text = SCRIPT.read_text()
+    assert text.count("out, into = os.pipe()\n") == 1
+    path.write_text(text.replace(
+        "out, into = os.pipe()\n", "out, into = os.pipe()\n        fcntl.fcntl(out, 1031, 4096)\n"))
+    _root, inter, inter_key = ca()
+    cert, key = make(issuer=inter, issuer_key=inter_key, names=[f"host-{i:03}.example.org" for i in range(300)])
+    cmd = [PYTHON, "-I", str(path), "--config", str(site.conf)]
+    r = subprocess.run(cmd, input=(pem(cert) + chain_pem() + made_key(key)).encode(), capture_output=True, timeout=20)
+    assert r.stdout.startswith(b"ok ")
+
+
+@pytest.mark.parametrize("level", [0, 1, 3])
+def test_policy_of_the_machine_does_not_count(site, tmp_path, monkeypatch, level):
+    """An OpenSSL security level set for the system neither refuses nor allows more."""
+    conf = tmp_path / "openssl.cnf"
+    conf.write_text("openssl_conf = a\n[a]\nssl_conf = b\n[b]\nsystem_default = c\n[c]\n"
+                    f"CipherString = DEFAULT:@SECLEVEL={level}\n")
+    monkeypatch.setenv("OPENSSL_CONF", str(conf))
+    assert site.run(full(leaf()))[0] == 0
+    root, _inter, _key = ca()
+    weak, weak_key = make(rsa.generate_private_key(65537, 1024), ca_cert=True, cn="weak")
+    cert, key = make(issuer=weak, issuer_key=weak_key)
+    code, line = site.run(pem(cert) + pem(weak) + made_key(key))
+    assert code == 1 and "key too weak" in line
+
+
+def test_names_that_differ_only_in_form(site):
+    """Issuer and subject in another string type, case or spacing are the same name."""
+    def name(text, kind):
+        return x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, text, _type=kind)])
+    utf8, printable = x509.name._ASN1Type.UTF8String, x509.name._ASN1Type.PrintableString
+    key, ca_key = (ec.generate_private_key(ec.SECP256R1()) for _ in range(2))
+    now = datetime.now(UTC)
+
+    def build(subject, issuer, public, is_ca):
+        return (x509.CertificateBuilder().subject_name(subject).issuer_name(issuer).public_key(public)
+                .serial_number(x509.random_serial_number()).not_valid_before(now - timedelta(days=1))
+                .not_valid_after(now + timedelta(days=9))
+                .add_extension(x509.BasicConstraints(ca=is_ca, path_length=None), critical=True)
+                .add_extension(x509.SubjectAlternativeName([x509.DNSName("a.example.org")]), critical=False)
+                .sign(ca_key, hashes.SHA256()))
+    top = build(name("My  CA", utf8), name("My  CA", utf8), ca_key.public_key(), True)
+    cert = build(name("x", utf8), name("my ca", printable), key.public_key(), False)
+    assert site.run(pem(cert) + pem(top) + made_key(key))[0] == 0
+
+
+def test_settings_owner_and_mode(site):
     site.conf.chmod(0o620)
     assert "writable only by its owner" in site.run(full(leaf()))[1] and site.names() == []
+    if os.geteuid() == 0:                                     # the CI runs this test as root as well
+        site.conf.chmod(0o600)
+        os.chown(site.conf, 10001, 0)
+        assert "must belong to root" in site.run(full(leaf()))[1] and site.names() == []
 
 
 def test_missing_settings(site):
@@ -438,6 +540,49 @@ def test_failure_while_preparing_changes_nothing(site):
     code, line = site.run(full(leaf(days_left=90)))
     (site.dir / ".full.pem.pk-new").rmdir()
     assert code == 2 and site.content() == before
+    assert line.startswith(f"error: writing {site.dir}/full.pem failed (") and line.endswith("; nothing changed")
+
+
+@pytest.mark.parametrize("first", [False, True])
+def test_failed_rename_is_taken_back(site, first):
+    """The key is in place already when the next file cannot be replaced."""
+    if not first:
+        site.run(full(leaf(days_left=50, key="ec"), "ec"))
+    before = site.content()
+    (site.dir / "full.pem.prev").mkdir()
+    if first:                                                # nothing to keep: block the place itself
+        (site.dir / "full.pem.prev").rmdir()
+        script = SCRIPT.read_text().replace(
+            "_rename(self.new, self.name)\n", "_rename(self.new + 'x' * (self.name == 'full.pem'), self.name)\n")
+        path = site.conf.parent / "receive"
+        path.write_text(script)
+        cmd = [PYTHON, "-I", str(path), "--config", str(site.conf)]
+        line = subprocess.run(cmd, input=full(leaf()).encode(), capture_output=True, timeout=20).stdout.decode().strip()
+    else:
+        line = site.run(full(leaf(days_left=90)))[1]
+        (site.dir / "full.pem.prev").rmdir()
+    assert line.startswith(f"error: writing {site.dir}/full.pem failed (") and line.endswith("; nothing changed")
+    assert site.content() == before
+
+
+def test_previous_files_belong_together(site):
+    """A renewal may use the same key; a change of the modes alone keeps the previous version."""
+    first, second, third = leaf(days_left=50, key="ec"), leaf(days_left=60), leaf(days_left=70)
+    site.run(full(first, "ec"))
+    for cert in (second, third):
+        assert site.run(full(cert))[0] == 0
+    prev = (site.dir / "full.pem.prev").read_text(), (site.dir / "key.pem.prev").read_text()
+    assert prev == (pem(second) + chain_pem(), key_pem())
+    site.settings(key_mode="640")
+    assert site.run(full(third))[1].startswith("ok ")
+    assert (site.dir / "full.pem.prev").read_text() == prev[0] and mode(site.dir / "key.pem") == 0o640
+
+
+def test_odd_reload_marker(site):
+    """A FIFO there would block opening it, with the lock held and no deadline."""
+    site.settings(reload=site.reload)
+    os.mkfifo(site.dir / ".full.pem.pk-reload")
+    assert site.run(full(leaf()))[0] == 0 and site.names() == ["full.pem", "key.pem"]
 
 
 def test_left_over_temporary_files_are_replaced(site, tmp_path):
@@ -460,17 +605,21 @@ def short_script(tmp_path, name):
 def test_second_delivery_waits_and_gives_up(site, tmp_path):
     """The line ProxyKeep shows as "push again later"."""
     cmd = [PYTHON, "-I", str(short_script(tmp_path, "WORK_TIMEOUT")), "--config", str(site.conf)]
-    with open(site.conf) as fh:
+    fh = os.open(site.dir, os.O_RDONLY)                               # the folder is the lock
+    try:
         fcntl.flock(fh, fcntl.LOCK_EX)
         r = subprocess.run(cmd, input=full(leaf()).encode(), capture_output=True, timeout=20)
         assert sshpush.interpret(r.returncode, r.stdout).kind == "retry" and site.names() == []
         p = subprocess.Popen(site.command(), stdin=subprocess.PIPE, stdout=subprocess.PIPE)
         p.stdin.write(full(leaf()).encode())
         p.stdin.close()
+        p.stdin = None
         time.sleep(1)
         assert p.poll() is None and site.names() == []
         fcntl.flock(fh, fcntl.LOCK_UN)
-        assert p.stdout.read().startswith(b"ok ") and p.wait(20) == 0
+        assert p.communicate(timeout=20)[0].startswith(b"ok ") and p.returncode == 0
+    finally:
+        os.close(fh)
 
 
 def test_input_that_does_not_end(site, tmp_path):
@@ -478,9 +627,12 @@ def test_input_that_does_not_end(site, tmp_path):
     p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
     p.stdin.write(full(leaf()).encode())
     p.stdin.flush()
-    out = p.stdout.read()
-    assert sshpush.interpret(p.wait(20), out).kind == "retry" and site.names() == []
-    p.stdin.close()
+    try:
+        assert select.select([p.stdout], [], [], 20)[0], "no answer"
+        assert sshpush.interpret(p.wait(20), p.stdout.read()).kind == "retry" and site.names() == []
+    finally:
+        p.kill()
+        p.stdin.close()
 
 
 def test_key_is_in_no_answer_and_no_other_file(site, tmp_path):

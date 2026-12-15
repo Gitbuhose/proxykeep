@@ -42,6 +42,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from datetime import datetime, timedelta, timezone
 
@@ -83,9 +84,11 @@ PEM_RE = re.compile(r"-----BEGIN ([A-Z0-9 ]{1,64})-----[ \t]*\r?\n([A-Za-z0-9+/=
 RSA = bytes.fromhex("2a864886f70d010101")
 EC = bytes.fromhex("2a8648ce3d0201")
 CURVES = (bytes.fromhex("2a8648ce3d030107"), bytes.fromhex("2b81040022"))      # P-256, P-384
-# OpenSSL: an intermediate may end the path; dates are checked here (clock skew, clear messages)
-X509_PARTIAL_CHAIN, X509_NO_CHECK_TIME = 0x80000, 0x200000
-WRONG_PURPOSE = 26
+# OpenSSL: an intermediate may end the path; a self-signed certificate must have signed itself;
+# dates are checked here (clock skew, clear messages)
+X509_FLAGS = 0x80000 | 0x4000 | 0x200000
+NO_ISSUER, WRONG_PURPOSE = (2, 7, 18, 19, 20, 21), 26
+CIPHERS = "DEFAULT:@SECLEVEL=2"        # the same rules whatever the policy of this machine
 PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
 
@@ -112,8 +115,9 @@ class Settings:
         for path in paths:
             if not path.startswith("/") or path.endswith("/"):
                 raise Failed(f"settings: {path} is no absolute file path")
-        if len({os.path.normpath(p) for p in paths}) != len(paths):
-            raise Failed("settings: two files have the same path")
+        names = [n for p in map(os.path.normpath, paths) for n in (p, *own_names(p))]
+        if len(set(names)) != len(names):                    # also k.pem and k.pem.prev
+            raise Failed("settings: two files have the same path, or one that is used for the other")
         self.uid = self._id(take("owner"), pwd.getpwnam, "pw_uid", "owner")
         self.gid = self._id(take("group"), grp.getgrnam, "gr_gid", "group")
         self.key_mode = self._mode(take("key_mode", "600"), "key_mode", 0o660)
@@ -132,7 +136,7 @@ class Settings:
     def _id(text, look, field, name):
         if not text:
             return None
-        if text.isdigit():
+        if text.isascii() and text.isdigit():
             return int(text)
         try:
             return getattr(look(text), field)
@@ -146,21 +150,27 @@ class Settings:
         return int(text, 8)
 
 
+def own_names(path):
+    """The names used beside a file: new, copy of the old one, previous version, reload marker."""
+    folder, name = os.path.split(path)
+    return [os.path.join(folder, n) for n in (f".{name}.pk-new", f".{name}.pk-old", f"{name}.prev",
+                                              f".{name}.pk-reload")]
+
+
 def open_settings(path):
-    """The settings and the open file, which is also the lock: one delivery at a time."""
     try:
-        fh = open(path, encoding="utf-8")                    # noqa: SIM115 - stays open as the lock
+        fh = open(path, encoding="utf-8")                    # noqa: SIM115 - closed at the end of the process
     except OSError as exc:
         raise Failed(f"cannot read {path}: {exc.strerror} (proxykeep-receive --init writes one)") from None
     st = os.fstat(fh.fileno())
     if st.st_uid not in (0, os.geteuid()) or st.st_mode & 0o022:
         raise Failed(f"{path} must belong to root and be writable only by its owner")       # it names a command
-    parser = configparser.ConfigParser(interpolation=None)
+    parser = configparser.ConfigParser(interpolation=None, inline_comment_prefixes=("#",))
     try:
         parser.read_file(fh)
         if parser.sections() != ["receive"] or parser.defaults():
             raise Failed(f"{path}: exactly one section [receive] is needed")
-        return Settings(dict(parser["receive"])), fh
+        return Settings(dict(parser["receive"]))
     except (configparser.Error, UnicodeDecodeError) as exc:
         raise Failed(f"{path}: {str(exc).splitlines()[0]}") from None
 
@@ -243,6 +253,18 @@ def der_time(item):
     return datetime.strptime(text, "%Y%m%d%H%M%SZ").replace(tzinfo=timezone.utc)
 
 
+def der_name(der):
+    """A distinguished name for comparing, as OpenSSL does it: case and blanks do not count,
+    nor which string type was used."""
+    out = []
+    for _set, parts in der_items(der):
+        for _sequence, pair in der_items(parts):
+            (_oid, kind), (tag, value) = der_items(pair)
+            text = value.decode("utf-16-be" if tag == 0x1E else "utf-8", "replace")
+            out.append((kind, " ".join(text.lower().split())))
+    return out
+
+
 class Cert:
     """What this script needs of a certificate. Signatures and extensions are OpenSSL's."""
 
@@ -253,7 +275,8 @@ class Cert:
         if fields[0][0] == 0xA0:                             # [0] version
             fields = fields[1:]
         _serial, _algorithm, issuer, validity, subject, spki = fields[:6]
-        self.self_issued = issuer[1] == subject[1]
+        self.issuer, self.subject = der_name(issuer[1]), der_name(subject[1])
+        self.self_issued = self.issuer == self.subject
         self.start, self.end = (der_time(t) for t in der_items(validity[1]))
         algorithm, bits = der_items(spki[1])
         algorithm = [content for _tag, content in der_items(algorithm[1])]
@@ -281,15 +304,16 @@ def server_context(chain, key):
     """A TLS server with the pair. load_cert_chain wants file names: two pipes have one under
     /proc, and what is in them never reaches a disk."""
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.set_ciphers(CIPHERS)
     if not os.path.isdir("/proc/self/fd"):
         raise Failed("/proc is not mounted")
     ends = []
+    for text in (chain, key):
+        out, into = os.pipe()
+        ends.append(out)
+        # a thread: a pipe may hold as little as 4 KiB (kernel limits per user), more would block
+        threading.Thread(target=fill, args=(into, text), daemon=True).start()
     try:
-        for text in (chain, key):
-            out, into = os.pipe()
-            ends.append(out)
-            with os.fdopen(into, "w") as fh:
-                fh.write(text)
         # the callback: without one OpenSSL would ask for a password on a terminal
         context.load_cert_chain(f"/proc/self/fd/{ends[0]}", f"/proc/self/fd/{ends[1]}", password=lambda: b"")
     except OSError:             # ssl.SSLError is one; a damaged key in a pipe gives ESPIPE (measured)
@@ -300,13 +324,22 @@ def server_context(chain, key):
     return context
 
 
+def fill(fd, text):
+    try:
+        with os.fdopen(fd, "w") as fh:
+            fh.write(text)
+    except OSError:
+        pass                    # OpenSSL stopped reading
+
+
 def handshake(sent, key, trusted):
     """A TLS connection in memory, as a client would make it that trusts only `trusted`: the
     key fits, every signature up to `trusted` is good, and the certificate is one for servers.
     Returns the names of the server certificate."""
     client = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     client.check_hostname = False
-    client.verify_flags |= X509_PARTIAL_CHAIN | X509_NO_CHECK_TIME
+    client.set_ciphers(CIPHERS)
+    client.verify_flags |= X509_FLAGS
     client.load_verify_locations(cadata=trusted)
     to_client, from_client, to_server, from_server = (ssl.MemoryBIO() for _ in range(4))
     c = client.wrap_bio(to_client, from_client)
@@ -348,6 +381,11 @@ def check_pair(certs, key, names):
     """Every check of the input that does not need the installed files."""
     parsed = [read_cert(der, f"certificate {i}") for i, der in enumerate(certs, 1)]
     leaf = parsed[0]
+    for i, cert in enumerate(parsed[1:], 2):
+        if cert.der in certs[:i - 1]:
+            raise Refused(f"certificate {i} is there twice")
+        if parsed[i - 2].issuer != cert.subject:
+            raise Refused(f"certificate {i - 1} is not signed by the next one (another name)")
     if leaf.key_problem:
         raise Refused(leaf.key_problem)
     texts = [pem("CERTIFICATE", der) for der in certs]
@@ -364,7 +402,10 @@ def check_pair(certs, key, names):
     except ssl.SSLCertVerificationError as exc:
         if exc.verify_code == WRONG_PURPOSE:
             raise Refused("the certificate is not one for servers (extended key usage)") from None
-        raise Refused(f"certificate {i + 1} is not signed by the next one ({exc.verify_message})") from None
+        if exc.verify_code in NO_ISSUER:
+            raise Refused(f"certificate {i + 1} is not signed by the next one ({exc.verify_message})") from None
+        raise Refused(f"OpenSSL does not accept the chain up to certificate {issuer + 1} "
+                      f"({exc.verify_message})") from None
     except ssl.SSLError as exc:
         raise Refused(f"OpenSSL does not accept the certificates ({exc.reason})") from None
     now = datetime.now(timezone.utc)
@@ -382,6 +423,13 @@ def check_pair(certs, key, names):
 
 # --- files ---------------------------------------------------------------------------------------
 
+def open_folder(path):
+    try:
+        return os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    except OSError as exc:
+        raise Failed(f"{path}: {exc.strerror}") from None
+
+
 class File:
     """One configured file. Its folder is opened once and every step goes through that handle.
     The temporary names are fixed: only one delivery runs at a time, so one left behind by an
@@ -390,12 +438,10 @@ class File:
     def __init__(self, path, data, mode, settings):
         self.path, self.data, self.mode = path, data, mode
         folder, self.name = os.path.split(path)
-        self.new, self.old, self.prev = f".{self.name}.pk-new", f".{self.name}.pk-old", f"{self.name}.prev"
-        try:
-            self.folder = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
-        except OSError as exc:
-            raise Failed(f"{folder}: {exc.strerror}") from None
+        self.new, self.old, self.prev, _marker = map(os.path.basename, own_names(path))
+        self.folder = open_folder(folder)
         self.before, self.stat = self._read()
+        self.keep = False                                    # whether install() keeps the file replaced
         self.uid = settings.uid if settings.uid is not None else self.stat.st_uid if self.stat else os.geteuid()
         self.gid = settings.gid if settings.gid is not None else self.stat.st_gid if self.stat else os.getegid()
 
@@ -414,10 +460,13 @@ class File:
 
     def same(self):
         """The file holds the same certificates or key, with the owner and mode wanted."""
-        if self.before is None or (self.stat.st_uid, self.stat.st_gid, stat.S_IMODE(self.stat.st_mode)) != (
+        if not self.same_content() or (self.stat.st_uid, self.stat.st_gid, stat.S_IMODE(self.stat.st_mode)) != (
                 self.uid, self.gid, self.mode):
             return False
-        return blocks_of(self.before) == blocks_of(self.data)
+        return True
+
+    def same_content(self):
+        return self.before is not None and blocks_of(self.before) == blocks_of(self.data)
 
     def _write(self, name, data, uid, gid, mode):
         self._remove(name)
@@ -441,17 +490,27 @@ class File:
 
     def prepare(self):
         self._write(self.new, self.data, self.uid, self.gid, self.mode)
-        if self.before is not None:
+        if self.keep:
             self._write(self.old, self.before, self.stat.st_uid, self.stat.st_gid, stat.S_IMODE(self.stat.st_mode))
 
     def install(self):
-        if self.before is not None:
+        if self.keep:
             self._rename(self.old, self.prev)
         self._rename(self.new, self.name)
 
+    def undo(self):
+        """Back to the old content after install(); a later file could not be replaced."""
+        if self.keep:
+            self._rename(self.prev, self.name)
+        elif self.before is None:
+            self._remove(self.name)
+
     def clean(self):
-        self._remove(self.new)
-        self._remove(self.old)
+        for name in (self.new, self.old):
+            try:
+                self._remove(name)
+            except OSError:
+                pass                                         # the reason is in the answer already
 
     def sync(self):
         try:
@@ -482,7 +541,7 @@ class Marker:
     pair runs it instead of answering `unchanged` while the service still has the old one."""
 
     def __init__(self, fullchain):
-        self.folder, self.name = fullchain.folder, f".{fullchain.name}.pk-reload"
+        self.folder, self.name = fullchain.folder, os.path.basename(own_names(fullchain.path)[3])
 
     def there(self):
         try:
@@ -492,7 +551,8 @@ class Marker:
             return False
 
     def set(self):
-        os.close(os.open(self.name, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600, dir_fd=self.folder))
+        self.clear()                                         # whatever stands there (a FIFO would block)
+        os.close(os.open(self.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=self.folder))
 
     def clear(self):
         try:
@@ -534,10 +594,11 @@ def deliver(conf, force):
     data = read_input(sys.stdin.fileno())
     signal.signal(signal.SIGALRM, out_of_time)
     signal.alarm(WORK_TIMEOUT)
-    settings, lock = open_settings(conf)
+    settings = open_settings(conf)
     certs, key = split_pem(data)
     leaf = check_pair(certs, key, settings.names)
-    fcntl.flock(lock, fcntl.LOCK_EX)
+    lock = open_folder(os.path.dirname(settings.fullchain))
+    fcntl.flock(lock, fcntl.LOCK_EX)                         # one delivery at a time
     chain = [pem("CERTIFICATE", der) for der in certs]
     if settings.chain and not chain[1:]:
         raise Refused("no certificate after the first one, but the settings want a chain file")
@@ -564,24 +625,32 @@ def deliver(conf, force):
 
 def install(files, marker):
     """Write everything beside its place first, then rename: key, parts, fullchain."""
-    started = False
+    # all or none, so the *.prev files belong together (a renewal may use the same key again);
+    # none when only modes or owners change
+    changed = not all(f.same_content() for f in files)
+    done, f = [], None
     try:
         for f in files:
+            f.keep = changed and f.before is not None
             f.prepare()
-        signal.alarm(0)                                      # from here on it runs to its end
-        started = True
         if marker:
             marker.set()
+        signal.alarm(0)                                      # from here on it runs to its end
         for f in files:
             f.install()
+            done.append(f)
     except OSError as exc:
-        state = "the files may not fit together, deliver again" if started else "nothing changed"
-        raise Failed(f"writing failed ({exc.strerror}); {state}") from None
+        state = "nothing changed"
+        for other in reversed(done):
+            try:
+                other.undo()
+            except OSError:
+                state = f"{other.path} is new, the rest is not: deliver again"
+        raise Failed(f"writing {f.path} failed ({exc.strerror}); {state}") from None
     finally:
         for f in files:
             f.clean()
-    for f in files:
-        f.sync()
+            f.sync()
 
 
 def init(conf):
@@ -595,7 +664,7 @@ def init(conf):
 
 
 def check(conf):
-    settings, _lock = open_settings(conf)
+    settings = open_settings(conf)
     paths = [(p, 0) for p in (settings.key, settings.cert, settings.chain, settings.fullchain) if p]
     files = [File(path, b"", mode, settings) for path, mode in paths]
     now = installed_cert(files[-1].before)
@@ -634,5 +703,4 @@ def main(argv):
 
 
 if __name__ == "__main__":
-    os.umask(0o077)
     sys.exit(main(sys.argv[1:]))

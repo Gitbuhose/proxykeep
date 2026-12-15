@@ -419,7 +419,7 @@ def test_release_tag(version, tag):
     assert sshsetup.release_tag(version) == tag
 
 
-@pytest.mark.parametrize("what", ["good", "changed", "no download"])
+@pytest.mark.parametrize("what", ["good", "changed", "no download", "not root"])
 def test_install_block(box, tmp_path, what):
     """Run with another place and a stand-in for curl."""
     source = Path(__file__).parent.parent / "receiver" / "proxykeep-receive"
@@ -427,14 +427,18 @@ def test_install_block(box, tmp_path, what):
     place.parent.mkdir()
     place.write_text("old")
     box.stub("curl", {"good": f'cp {source} "$3"', "changed": f'{{ cat {source}; echo; }} > "$3"',
-                      "no download": "exit 22"}[what] + f'; echo "$4" > {tmp_path}/url')
+                      "no download": "exit 22",
+                      "not root": f'cp {source} "$3"'}[what] + f'; echo "$4" > {tmp_path}/url')
     text = sshsetup.install_block(f"{sshsetup.DEFAULT_RECEIVER} --x")
     text = text.replace(sshsetup.DEFAULT_RECEIVER, str(place)).replace(
         "/etc/proxykeep-receive.conf ]", f"{conf} ]").replace("--init", f"--config {conf} --init")
+    if what == "not root":
+        box.stub("id", "echo 1000")
     r = box.run(text)
     assert os.listdir(place.parent) == ["receive"]
     if what != "good":
-        assert r.returncode != 0 and place.read_text() == "old" and not conf.exists()
+        assert r.returncode != 0 and r.stderr.endswith("Nothing changed.\n")
+        assert place.read_text() == "old" and not conf.exists()
         return
     assert (r.returncode, r.stderr) == (0, "") and place.read_bytes() == source.read_bytes() and mode(place) == 0o755
     assert (tmp_path / "url").read_text() == sshsetup.RECEIVER_URL.format(tag=sshsetup.release_tag()) + "\n"

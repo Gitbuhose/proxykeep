@@ -32,7 +32,7 @@ from proxykeep.certcheck import Problem
 
 DEFAULT_RECEIVER = "/usr/local/sbin/proxykeep-receive"
 # the file receiver/proxykeep-receive of this version (tests compare it)
-RECEIVER_SHA256 = "b379cce230eab226152865a6152bbf9bb7cb8d106af1b812844ba4514825bdd6"
+RECEIVER_SHA256 = "3712ac741ed2b316a0b4e2d16a6670149c00d47ebb35319c9081e77b6145b5a3"
 RECEIVER_URL = "https://raw.githubusercontent.com/gitbuhose/proxykeep/{tag}/receiver/proxykeep-receive"
 MAX_RECEIVER = 255
 # printable ASCII; `"` would end the option in authorized_keys and `\` escape its end
@@ -124,13 +124,19 @@ def block(user: str, receiver: str, public: str, source: str | None, placeholder
 INSTALL = """\
 sh <<'{delimiter}'
 set -eu
-[ -x /usr/bin/python3 ] || {{ echo 'Nothing changed: /usr/bin/python3 is needed.' >&2; exit 1; }}
-new={path}.new
-trap 'rm -f "$new"' EXIT
+new={path}.new ok=
+trap 'rm -f "$new"; [ "$ok" ] || echo "Nothing changed." >&2' EXIT
+stop() {{ echo "$1" >&2; exit 1; }}
+[ "$(id -u)" = 0 ] || stop 'Run this block as root.'
+/usr/bin/python3 -c 'import sys; sys.exit(sys.version_info < (3, 9))' || stop 'Python 3.9 or newer is needed.'
+command -v curl > /dev/null || stop 'curl is needed.'
+umask 022
+mkdir -p "${{new%/*}}"
 curl -fsSL -o "$new" {url}
 echo "{sha}  $new" | sha256sum -c -
 chmod 755 "$new"
 mv "$new" {path}
+ok=1
 [ -e /etc/proxykeep-receive.conf ] || {path} --init
 {delimiter}
 """
@@ -143,7 +149,7 @@ def release_tag(version: str = __version__) -> str:
 
 def install_block(receiver: str | None) -> str | None:
     """The text that installs the generic receiver of this version, for a target that uses it.
-    Between two releases the tag holds an older file or none; the checksum then stops it."""
+    A build between two releases has no tag of its own: the download or the checksum stops it."""
     if not receiver or _path(receiver) != DEFAULT_RECEIVER:
         return None
     return INSTALL.format(delimiter=DELIMITER, path=DEFAULT_RECEIVER, sha=RECEIVER_SHA256,
