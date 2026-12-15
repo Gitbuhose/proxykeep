@@ -540,8 +540,10 @@ def test_target_that_is_no_file(site, tmp_path, kind):
     assert other.exists() == (kind == "link") and (kind != "link" or other.read_text() == "keep")
 
 
-def test_failure_while_preparing_changes_nothing(site):
+@pytest.mark.parametrize("reload", [False, True])
+def test_failure_while_preparing_changes_nothing(site, reload):
     """The second file cannot be written: the first one is not replaced either."""
+    site.settings(reload=site.reload if reload else None)
     site.run(full(leaf(days_left=50)))
     before = site.content()
     (site.dir / ".full.pem.pk-new").mkdir()
@@ -580,6 +582,36 @@ def test_failed_rename_is_taken_back(site, state, name):
     assert site.content() == before and modes == {n: mode(site.dir / n) for n in site.names()}
     assert site.reloads == reloads
     assert site.run(data)[1].startswith("ok ") and site.reloads == reloads + 1
+
+
+def test_reload_still_due_after_a_failed_delivery(site):
+    """The reload of the pair before failed; a delivery that fails as well must not forget it."""
+    site.settings(reload=site.reload)
+    site.reload_does("exit 1")
+    old = full(leaf(days_left=50))
+    assert site.run(old)[0] == 2
+    site.reload_does("exit 0")
+    new = full(leaf(days_left=90)).encode()
+    r = subprocess.run(failing(site, "full.pem"), input=new, capture_output=True, timeout=20)
+    assert b"nothing changed" in r.stdout and site.reloads == 1
+    assert site.run(old)[1].startswith("ok ") and site.reloads == 2
+
+
+def test_file_that_cannot_be_put_back_is_named(site):
+    """All others are put back; the next delivery makes up for it, with the reload."""
+    site.settings(cert=site.dir / "cert.pem", chain=site.dir / "chain.pem", reload=site.reload)
+    old, new = leaf(days_left=50, key="ec"), leaf(days_left=90)
+    site.run(full(old, "ec"))
+    cmd = failing(site, "full.pem")
+    path = Path(cmd[2])
+    text = path.read_text()
+    put = "            self._rename(self.old, self.name)\n"
+    assert text.count(put) == 1
+    path.write_text(text.replace(put, put.replace("self.old,", "self.old + 'x' * (self.name == 'cert.pem'),")))
+    line = subprocess.run(cmd, input=full(new).encode(), capture_output=True, timeout=20).stdout.decode().strip()
+    assert line.endswith("; new already: cert.pem; deliver again")
+    assert (site.dir / "cert.pem").read_text() == pem(new) and (site.dir / "key.pem").read_text() == key_pem("ec")
+    assert site.run(full(new)) == (0, f"ok {answer(new)}") and site.reloads == 2
 
 
 def test_previous_version_that_cannot_be_kept(site):

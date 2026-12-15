@@ -661,12 +661,12 @@ def install(files, marker):
     # none when only modes or owners change, or a file is new in the settings
     changed = any(f.before is not None and not f.same_content() for f in files)
     done, path = [], ""
+    due = marker is not None and marker.there()
     try:
         for f in files:
             path = f.path
             f.prepare()
         stop_deadline()                                      # from here on it runs to its end
-        due = marker and marker.there()
         if marker:
             path = marker.path
             marker.set()
@@ -678,16 +678,15 @@ def install(files, marker):
             for f in files:
                 f.keep_previous()
     except OSError as exc:
-        state = "nothing changed"
-        try:
-            for f in reversed(done):
-                state = f"{f.path} is new, the rest is not: deliver again"
+        stuck = []
+        for f in reversed(done):
+            try:
                 f.put_back()
-                state = "nothing changed"
-            if marker and not due:
-                marker.clear()
-        except OSError:
-            pass
+            except OSError:
+                stuck.append(f.name)
+        if marker and not due:
+            marker.clear()
+        state = f"new already: {' '.join(stuck)}; deliver again" if stuck else "nothing changed"
         raise Failed(f"writing {path} failed ({exc.strerror}); {state}") from None
     finally:
         for f in files:
