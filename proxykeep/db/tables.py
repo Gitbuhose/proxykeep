@@ -126,6 +126,7 @@ ssh_target = Table(
     Column("created_at", DateTime, nullable=False),
     Column("updated_at", DateTime, nullable=False),
     Column("removed_at", DateTime, nullable=True),           # removed targets keep their row
+    Column("receiver", String(255), nullable=True),          # forced command, only for the setup block
 )
 
 # stage 3b: pushes to SSH targets
