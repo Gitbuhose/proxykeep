@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """The setup block of an SSH target (stage 3c): shell text to paste on the target as root.
 
-It enters ProxyKeep's public key into the target user's `authorized_keys` with a forced
-command and prints the host key fingerprints. It asks nothing and can run again: the lines
-that end with ProxyKeep's key comment are replaced, all others stay as they are.
+It prints the host key fingerprints and enters ProxyKeep's public key into the target user's
+`authorized_keys` with a forced command. It asks nothing and can run again: lines with this
+key, or with a key whose whole comment is `proxykeep`, are replaced (and printed), all others
+stay as they are. Whatever goes wrong, it says "Nothing changed".
 
 How it is built:
 
@@ -12,9 +13,12 @@ How it is built:
   shell, not the session.
 - For another user than root that shell runs as this user (`su`): root never writes into a
   folder the user controls, and the files belong to the user without a `chown`.
-- The new file is written beside the old one and renamed over it, so a full disk cannot
-  leave a half-written `authorized_keys`. A symbolic link is followed, not replaced (on a
-  Proxmox VE node root's file links into the cluster file system).
+- The new file is written beside the old one, read back, and renamed over it: a full disk
+  must not cost a key (busybox awk ends with 0 after a failed write, found in review). A
+  symbolic link is followed, not replaced (on a Proxmox VE node root's file links into the
+  cluster file system).
+- A receiving command given by its path must be there already, so a working line is never
+  replaced by one that cannot run.
 - Plain POSIX sh with awk, mktemp and readlink, as in Debian, Ubuntu and Alpine.
 """
 
@@ -29,6 +33,7 @@ DEFAULT_RECEIVER = "/usr/local/sbin/proxykeep-receive"
 MAX_RECEIVER = 255
 # printable ASCII; `"` would end the option in authorized_keys and `\` escape its end
 RECEIVER_RE = re.compile(r'[ !#-\[\]-~]+')
+USER_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]{0,31}")
 COMMENT = "proxykeep"                       # the comment of ClientKey.public
 DELIMITER = "PROXYKEEP"
 
@@ -45,38 +50,66 @@ def check_receiver(text: str) -> tuple[str | None, list[Problem]]:
     return text, []
 
 
-def options(source: str, receiver: str) -> str:
-    """The options in front of the key in `authorized_keys`."""
-    return f'from="{source}",restrict,command="{receiver}"'
-
-
 BODY = """\
+export LC_ALL=C
+for k in /etc/ssh/ssh_host_*_key.pub; do [ ! -e "$k" ] || ssh-keygen -lf "$k" || :; done
 set -eu
+new= ok=
+trap '[ -z "$new" ] || rm -f "$new"; [ "$ok" ] || echo "Nothing changed." >&2' EXIT
+stop() {{ echo "$1" >&2; exit 1; }}
 from={source}
-{guard}if [ "$(id -un)" != {user} ]; then echo 'Nothing changed: run this block as root.' >&2; exit 1; fi
-umask 077
+{guard}[ "$(id -u)" = "$(id -u {user})" ] || stop 'Run this block as root.'
+{present}umask 077
 home=$(getent passwd {user} | cut -d: -f6)
 mkdir -p "${{home:=$HOME}}/.ssh"
-keys=$(readlink -f "$home/.ssh/authorized_keys")
+keys=$(readlink -f "$home/.ssh/authorized_keys") || stop "$home/.ssh/authorized_keys leads nowhere."
+text=
+if [ -e "$keys" ]; then
+  [ -f "$keys" ] || stop "$keys is no file."
+  text=$(awk '{{ line = $0; sub(/[ \\t\\r]+$/, "") }}
+    !/^[ \\t]*#/ && (index($0 " ", " {blob} ") || NF > 2 && $NF == "{comment}" && $(NF-1) ~ /^AAAA/) {{
+      print "replaced: " line | "cat >&2"; next }}
+    {{ print line }}' "$keys")
+fi
+text="${{text:+$text
+}}from=\\"$from\\","{rest}
 new=$(mktemp "$keys.XXXXXX")
-trap 'rm -f "$new"' EXIT
-if [ -e "$keys" ]; then awk '/^[ \\t]*#/ || $NF != "{comment}"' "$keys" > "$new"; fi
-printf 'from="%s",%s\\n' "$from" {rest} >> "$new"
+printf '%s\\n' "$text" > "$new"
+[ "$(cat "$new")" = "$text" ] || stop "$new could not be written."
 mv "$new" "$keys"
-echo "$keys: $(grep -c . "$keys") lines, $(grep -c ' {comment}$' "$keys") for ProxyKeep"
-for k in /etc/ssh/ssh_host_*_key.pub; do if [ -e "$k" ]; then ssh-keygen -lf "$k"; fi; done
+ok=1
+echo "$keys: $(grep -c . "$keys") lines, one of them for ProxyKeep."
 """
 GUARD = """\
-case $from in '<'*) echo 'Nothing changed: enter the address behind from= first.' >&2; exit 1;; esac
+case $from in ''|*[!0-9A-Fa-f.:/,]*) stop 'Enter the address after from= first.';; esac
+"""
+PRESENT = """\
+[ -x {path} ] || stop {message}
 """
 
 
-def block(user: str, receiver: str, public: str, source: str | None, placeholder: str) -> str:
+def _path(receiver: str) -> str | None:
+    """The program of a receiving command that starts with an absolute path."""
+    try:
+        words = shlex.split(receiver)
+    except ValueError:
+        return None
+    return words[0] if words and words[0].startswith("/") else None
+
+
+def block(user: str, receiver: str, public: str, source: str | None, placeholder: str) -> str | None:
     """The block for one target. `public` is the line of the client key with its comment.
     Without `source` the block holds `<placeholder>` in its place and does nothing until
-    that is replaced."""
+    that is replaced. None for a user or command the forms would refuse: a line break in a
+    value (a database changed by hand) must not end the here-document."""
+    if not USER_RE.fullmatch(user) or not RECEIVER_RE.fullmatch(receiver):
+        return None
+    path = _path(receiver)
+    present = PRESENT.format(path=shlex.quote(path), message=shlex.quote(
+        f"The receiving command is not there (or not executable): {path}")) if path else ""
     shell = "sh" if user == "root" else f"su -s /bin/sh {shlex.quote(user)}"
     body = BODY.format(source=shlex.quote(source or f"<{placeholder}>"), guard="" if source else GUARD,
-                       user=shlex.quote(user), comment=COMMENT,
+                       user=shlex.quote(user), comment=COMMENT, present=present,
+                       blob=public.split()[1],
                        rest=shlex.quote(f'restrict,command="{receiver}" {public}'))
     return f"{shell} <<'{DELIMITER}'\n{body}{DELIMITER}\n"

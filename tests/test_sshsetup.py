@@ -22,7 +22,7 @@ from proxykeep import config, sshpush, sshsetup, sshtargets
 from webhelp import make_client, setup_account, token
 
 PUBLIC = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHRlc3Q proxykeep"
-RECEIVER = "/usr/local/sbin/proxykeep-receive"
+RECEIVER = "/bin/true"                             # must exist where the block runs
 LINE = f'from="192.0.2.10",restrict,command="{RECEIVER}" {PUBLIC}'
 OTHER = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIG90aGVy someone@example.org"
 
@@ -36,7 +36,7 @@ class Box:
         self.bin = tmp_path / "bin"
         self.bin.mkdir()
         self.su_log = tmp_path / "su.log"
-        self.stub("id", f"echo {user}")
+        self.stub("id", f'case "$*" in "-u"|"-u {user}") echo 0;; *) echo 1;; esac')
         self.stub("getent", f'[ "$1 $2" = "passwd {user}" ] && echo "{user}:x:0:0::{self.home}:/bin/sh"')
         self.stub("su", f'echo "$*" >> {self.su_log}; exec /bin/sh')
 
@@ -50,7 +50,7 @@ class Box:
         return self.home / ".ssh" / "authorized_keys"
 
     def run(self, text, shell="sh"):
-        env = {"PATH": f"{self.bin}:{os.environ['PATH']}", "HOME": "/nonexistent"}
+        env = {"PATH": f"{self.bin}:{os.environ['PATH']}", "HOME": "/nonexistent", "LC_ALL": "C.UTF-8"}
         return subprocess.run([shell], input=text, env=env, capture_output=True, text=True, timeout=30)
 
 
@@ -70,24 +70,38 @@ def mode(path):
 def test_new_file(box):
     r = box.run(make())
     assert (r.returncode, r.stderr) == (0, "")
+    assert r.stdout.endswith(f"{box.keys}: 1 lines, one of them for ProxyKeep.\n")
     assert box.keys.read_text() == LINE + "\n"
     assert (mode(box.keys), mode(box.keys.parent)) == (0o600, 0o700)
-    assert f"{box.keys}: 1 lines, 1 for ProxyKeep" in r.stdout
     assert os.listdir(box.keys.parent) == ["authorized_keys"]         # no temporary file left
 
 
-def test_again_replaces_only_its_line(box):
+KEEP = f"""# set up for proxykeep
+  # ssh-ed25519 AAAAoff proxykeep
+
+ssh-ed25519 AAAAone not-proxykeep
+ssh-ed25519 AAAAtwo admin key for proxykeep
+from="198.51.100.7",command="/x y" ssh-rsa AAAAthree backup@nas # proxykeep
+{OTHER}"""
+GONE = ['from="198.51.100.1",command="/old" ssh-ed25519 AAAAold proxykeep', "ssh-rsa AAAAcrlf proxykeep\r",
+        "ssh-rsa AAAAblank proxykeep  ", PUBLIC.rsplit(" ", 1)[0], PUBLIC.rsplit(" ", 1)[0] + " by hand"]
+
+
+@pytest.mark.parametrize("awk", ["awk", "mawk", "gawk", "busybox awk"])
+def test_again_replaces_only_its_line(box, awk):
     """Other keys, comments and a last line without line break stay; a second run changes nothing."""
+    if awk != "awk":
+        if not shutil.which(awk.split()[0]):
+            pytest.skip(f"no {awk}")
+        box.stub("awk", f'exec {awk} "$@"')
     box.keys.parent.mkdir()
     box.keys.parent.chmod(0o755)                      # whatever umask an earlier test left
-    box.keys.write_text(f"# set up for proxykeep\n  # indented, for proxykeep\n"
-                        f'from="198.51.100.1",command="/old" ssh-ed25519 AAAAold proxykeep\n\n'
-                        f"ssh-ed25519 AAAAother not-proxykeep\n{OTHER}")
-    want = (f"# set up for proxykeep\n  # indented, for proxykeep\n\n"
-            f"ssh-ed25519 AAAAother not-proxykeep\n{OTHER}\n{LINE}\n")
+    box.keys.write_bytes("\n".join([*GONE, KEEP]).encode() + b" \xff")
     r = box.run(make())
-    assert r.returncode == 0 and box.keys.read_text() == want
-    assert box.run(make()).returncode == 0 and box.keys.read_text() == want
+    want = KEEP.encode() + b" \xff\n" + LINE.encode() + b"\n"
+    assert r.returncode == 0 and box.keys.read_bytes() == want
+    assert r.stderr == "".join(f"replaced: {line}\n" for line in GONE).replace("\r\n", "\n")
+    assert box.run(make()).returncode == 0 and box.keys.read_bytes() == want
     assert mode(box.keys) == 0o600 and mode(box.keys.parent) == 0o755   # an existing folder keeps its mode
 
 
@@ -101,19 +115,51 @@ def test_symbolic_link_is_followed(box, tmp_path):
     assert box.keys.is_symlink() and (real / "keys").read_text() == f"{OTHER}\n{LINE}\n"
 
 
-def test_failed_write_keeps_the_old_file(box):
-    """E.g. a full disk: the old file stays as it was, no temporary file is left."""
+@pytest.mark.parametrize("what", ["awk", "write", "mktemp", "mv"])
+def test_failure_keeps_the_old_file(box, what):
+    """The old file stays as it was, no temporary file is left, and the block says so."""
     box.keys.parent.mkdir()
     box.keys.write_text(OTHER + "\n")
-    box.stub("awk", "echo partial; exit 2")
-    assert box.run(make()).returncode != 0
+    box.stub(*{"awk": ("awk", "echo partial; exit 2"), "mktemp": ("mktemp", "exit 1"), "mv": ("mv", "exit 1"),
+               "write": ("cat", "echo something else")}[what])       # what is read back is not what was written
+    r = box.run(make())
+    assert r.returncode != 0 and r.stderr.endswith("Nothing changed.\n") and "lines" not in r.stdout
     assert box.keys.read_text() == OTHER + "\n" and os.listdir(box.keys.parent) == ["authorized_keys"]
+
+
+@pytest.mark.parametrize("what", ["folder", "dangling"])
+def test_odd_authorized_keys(box, what):
+    box.keys.parent.mkdir()
+    if what == "folder":
+        box.keys.mkdir()
+    else:
+        box.keys.symlink_to("/nonexistent/folder/keys")
+    r = box.run(make())
+    assert r.returncode == 1 and r.stderr.endswith("Nothing changed.\n") and str(box.keys) in r.stderr
+    assert os.listdir(box.keys.parent) == ["authorized_keys"] and (what == "dangling" or not os.listdir(box.keys))
 
 
 def test_wrong_user_changes_nothing(tmp_path):
     box = Box(tmp_path, "someone")
     r = box.run(make())
-    assert r.returncode == 1 and "run this block as root" in r.stderr and not box.keys.parent.exists()
+    assert r.returncode == 1 and r.stderr == "Run this block as root.\nNothing changed.\n"
+    assert not box.keys.parent.exists()
+
+
+def test_missing_receiver_changes_nothing(box, tmp_path):
+    """A working line is never replaced by one that cannot run."""
+    path = tmp_path / "re ceive"
+    r = box.run(make(receiver=f"'{path}' --x"))
+    assert r.returncode == 1 and f"not executable): {path}" in r.stderr and not box.keys.parent.exists()
+    path.write_text("")
+    path.chmod(0o755)
+    assert box.run(make(receiver=f"'{path}' --x")).returncode == 0
+
+
+@pytest.mark.parametrize(("receiver", "path"), [
+    ("/x", "/x"), ("'/a b/x' --env-file /y", "/a b/x"), ("env A=1 /x", None), ("it's", None), ("$HOME/x", None)])
+def test_path_of_the_command(receiver, path):
+    assert sshsetup._path(receiver) == path
 
 
 def test_other_user_runs_as_that_user(tmp_path):
@@ -122,21 +168,50 @@ def test_other_user_runs_as_that_user(tmp_path):
     assert box.su_log.read_text() == "-s /bin/sh deploy\n" and box.keys.read_text() == LINE + "\n"
 
 
-def test_placeholder_changes_nothing_until_replaced(box):
+@pytest.mark.parametrize("value", [None, "", "192.0.2.10>", "*", 'x",no-pty,from="*', "192.0.2.10 "])
+def test_placeholder_changes_nothing_until_replaced(box, value):
     text = make(source=None)
+    if value is not None:
+        text = text.replace("<address ProxyKeep comes from>", value)
     r = box.run(text)
-    assert r.returncode == 1 and "enter the address" in r.stderr and not box.keys.parent.exists()
-    assert box.run(text.replace("<address ProxyKeep comes from>", "192.0.2.10")).returncode == 0
-    assert box.keys.read_text() == LINE + "\n"
+    assert r.returncode == 1 and "Enter the address" in r.stderr and not box.keys.parent.exists()
+
+
+def test_address_entered_in_the_block(box):
+    text = make(source=None).replace("<address ProxyKeep comes from>", "192.0.2.10,2001:db8::/32")
+    assert box.run(text).returncode == 0
+    assert box.keys.read_text() == LINE.replace("192.0.2.10", "192.0.2.10,2001:db8::/32") + "\n"
+
+
+@pytest.mark.parametrize("lang", ["en", "de"])
+def test_placeholder_of_every_language_stops(box, lang):
+    from proxykeep.web.i18n import Translator
+    text = sshsetup.block("root", RECEIVER, PUBLIC, None, Translator().t(lang, "targets.key.sender"))
+    assert "Enter the address" in box.run(text).stderr and not box.keys.parent.exists()
+
+
+def test_fingerprints_come_first(box):
+    """Also where the block stops: they are needed to confirm the host key."""
+    box.stub("ssh-keygen", 'echo "fp of $2"')
+    out = box.run(make(source=None)).stdout
+    assert out.count("fp of /etc/ssh/ssh_host_") == len([n for n in os.listdir("/etc/ssh") if re.fullmatch(
+        r"ssh_host_.*_key\.pub", n)]) if os.path.isdir("/etc/ssh") else out == ""
+
+
+@pytest.mark.parametrize(("user", "receiver"), [("root", "/x\nPROXYKEEP\ntouch /tmp/pk-no"), ("root", '/x" a="'),
+                                                ("root", ""), ("a\nPROXYKEEP\nid", "/x"), ("-x", "/x")])
+def test_no_block_for_values_the_forms_refuse(user, receiver):
+    """As after a change of the database by hand."""
+    assert make(user=user, receiver=receiver) is None
 
 
 def test_an_error_does_not_end_the_session(box):
     r = box.run(make(source=None) + "echo still here\n")
-    assert r.stdout == "still here\n" and r.returncode == 0
+    assert r.stdout.endswith("still here\n") and r.returncode == 0
 
 
-@pytest.mark.parametrize("command", ["/opt/a b/x --env-file '/etc/x y'", "/x $(touch /tmp/pk-no) `id` $HOME",
-                                     "/x !! !1 %s {user} ; # ~ <a> & |", "PROXYKEEP"])
+@pytest.mark.parametrize("command", ["/bin/true --env-file '/etc/x y'", "/bin/true $(touch /tmp/pk-no) `id` $HOME",
+                                     "/bin/true !! !1 %s {user} ; # ~ <a> & |", "it's", "PROXYKEEP"])
 @pytest.mark.parametrize("shell", ["sh", "bash"])
 def test_command_arrives_unchanged(box, command, shell):
     if not shutil.which(shell):
@@ -195,7 +270,7 @@ def test_ssh_source(value, want):
 
 
 @pytest.mark.parametrize("value", ["docker.example.org", '192.0.2.10"', "192.0.2.10/24", "192.0.2", "*",
-                                   "fe80::1%eth0"])
+                                   "::ffff:192.0.2.1", "fe80::1%eth0"])
 def test_ssh_source_refused(value):
     with pytest.raises(config.ConfigError, match="SSH_SOURCE"):
         config.load({"SSH_SOURCE": value})
@@ -225,7 +300,7 @@ def shown(html):
 
 def test_form_starts_with_the_generic_receiver(site):
     page = site().get("/targets").text
-    assert f'name="receiver" value="{RECEIVER}"' in page
+    assert 'name="receiver" value="/usr/local/sbin/proxykeep-receive"' in page
 
 
 def test_confirm_page_and_target_page_show_the_block(site):
@@ -294,3 +369,33 @@ def test_answer_keeps_the_receiver(engine):
     sshtargets.record_answer(engine, new, datetime(2027, 1, 1, tzinfo=UTC), "ab" * 32)
     with engine.connect() as conn:
         assert sshtargets.get(conn, new).receiver == "/opt/r"
+
+
+def test_source_on_the_connection_page_and_in_check(site, tmp_path, capsys):
+    from proxykeep import cli
+    assert re.search(r"<dd[^>]*>192\.0\.2\.10 <span[^>]*>\(SSH_SOURCE\)", site(SSH_SOURCE="192.0.2.10").get(
+        "/connection").text)
+    base = {"DATA_DIR": str(tmp_path), "DNS_PROVIDER": "none", "SSH_KEY_FILE": str(tmp_path / "ssh_key")}
+    assert cli.cmd_check(config.load({**base, "SSH_SOURCE": "192.0.2.10"}), None) == 0
+    assert re.search(r"INFO +ssh +source +192\.0\.2\.10\n", capsys.readouterr().out)
+    assert cli.cmd_check(config.load(base), None) == 0
+    assert "SSH_SOURCE is not set" in capsys.readouterr().out
+
+
+def test_upgrade_keeps_targets(engine, monkeypatch):
+    """A target from before the update has no receiving command."""
+    from sqlalchemy import text
+
+    from proxykeep.db import migrate
+    every = migrate.available
+    monkeypatch.setattr(migrate, "available", lambda d: every(d)[:6])
+    migrate.migrate(engine)
+    with engine.begin() as conn:
+        conn.execute(text("INSERT INTO ssh_target (name, host, port, username, host_key, push_default, created_at, "
+                          "updated_at) VALUES ('old', '198.51.100.45', 22, 'root', :k, 1, :t, :t)"),
+                     {"k": HOST_LINE, "t": "2026-12-01 00:00:00"})
+    monkeypatch.setattr(migrate, "available", every)
+    assert 7 in migrate.migrate(engine)
+    with engine.connect() as conn:
+        [row] = sshtargets.all_rows(conn)
+    assert (row.name, row.receiver) == ("old", None)

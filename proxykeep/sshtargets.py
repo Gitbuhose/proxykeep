@@ -35,7 +35,7 @@ DEFAULT_USER = "root"
 LABEL_RE = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 ZONE_RE = re.compile(r"[A-Za-z0-9._-]{1,15}")             # an IPv6 zone: an interface name
 PORT_RE = re.compile(r"[0-9]{1,5}")
-SSH_USER_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]{0,31}")
+SSH_USER_RE = sshsetup.USER_RE
 ACTIVE = ssh_target.c.removed_at.is_(None)
 NAME_LOCK = threading.Lock()          # name check and write in one step
 

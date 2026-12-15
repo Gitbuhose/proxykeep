@@ -103,9 +103,9 @@ def _source(env: Mapping[str, str]) -> str | None:
         if not part:
             continue
         try:
-            if "%" in part:                         # a zone means nothing on the target
-                raise ValueError
             net = ipaddress.ip_network(part)        # host bits behind a prefix are an error for sshd too
+            if "%" in part or getattr(net.network_address, "ipv4_mapped", None):
+                raise ValueError                    # a zone, or a form sshd never compares with
         except ValueError:
             raise ConfigError(f"SSH_SOURCE: {part!r} is no IP address or network") from None
         out.append(str(net) if "/" in part else str(net.network_address))

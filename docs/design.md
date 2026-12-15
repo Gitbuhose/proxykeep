@@ -789,21 +789,28 @@ general.
   never sent; editable. Printable ASCII without `"` and `\` (the one ends the option, the
   other escapes its end), no line break; at most 255 characters. Targets added before have
   none: their page asks for it instead of showing a block.
-- The target page shows one block to paste on the target as root, without questions:
-  create `~/.ssh` (700); remove lines that end with ProxyKeep's key comment (` proxykeep`),
-  so running it again replaces the line instead of adding a second; append
-  `from="<SSH_SOURCE>",restrict,command="<receiver>" <public key>`; `chmod 600`; print the
-  line count and the fingerprints of the host keys (`ssh-keygen -lf` for each
-  `/etc/ssh/ssh_host_*_key.pub`) to compare when the target is added.
+- The target page shows one block to paste on the target as root, without questions: print
+  the fingerprints of the host keys (`ssh-keygen -lf` for each `/etc/ssh/ssh_host_*_key.pub`)
+  to compare when the target is added; create `~/.ssh` (700); remove and print ProxyKeep's
+  earlier lines, so running it again replaces the line instead of adding a second; append
+  `from="<SSH_SOURCE>",restrict,command="<receiver>" <public key>`; the file ends up 600;
+  print the line count. Earlier lines are those with the same key, or a key whose **whole**
+  comment is `proxykeep` (a key with "admin key for proxykeep" stays; found in review).
+- It stops before its first change, and says so, when the address is not entered, when it
+  does not run as root, and when a receiving command given by its path is not there: a
+  working line must not be replaced by one that cannot run.
 - The target form gets the receiver field, prefilled with the generic receiver's command.
 - How it is built: the steps stand in a quoted here-document for a shell of their own, so
-  the pasting shell expands nothing (also no `!`, measured with bash 5.2) and an error ends
-  that shell, not the session. For another user than root that shell runs as this user
-  (`su -s /bin/sh <user>`): root never writes into a folder the user controls. The new file
-  is written beside the old one and renamed over it; a symbolic link is followed, not
-  replaced (on a Proxmox VE node root's `authorized_keys` links into the cluster file
-  system; from its documentation, not measured). Comment lines stay. With the placeholder
-  for the address still in it, the block stops before its first change.
+  the pasting shell expands nothing (also no `!`, measured with bash 5.2, zsh 5.9, dash and
+  busybox ash) and an error ends that shell, not the session. For another user than root
+  that shell runs as this user (`su -s /bin/sh <user>`): root never writes into a folder the
+  user controls. The new file is written beside the old one, read back and renamed over it
+  (busybox awk ends with 0 after a failed write; a disk that was full for a moment could
+  have cost keys). A symbolic link is followed, not replaced: on a Proxmox VE node root's
+  `authorized_keys` links into the cluster file system, so the line then counts for every
+  node (from its documentation, not measured).
+- It writes sshd's default file; a target with another `AuthorizedKeysFile` needs the line
+  (shown on the page "SSH targets") entered by hand.
 - The page that asks to confirm a scanned host key shows the block too: that is where its
   fingerprints are compared.
 - `SSH_SOURCE` takes addresses and networks, comma-separated, no names (sshd compares
