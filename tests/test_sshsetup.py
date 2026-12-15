@@ -83,10 +83,12 @@ KEEP = f"""# set up for proxykeep
 
 ssh-ed25519 AAAAone not-proxykeep
 ssh-ed25519 AAAAtwo admin key for proxykeep
-from="198.51.100.7",command="/x y" ssh-rsa AAAAthree backup@nas # proxykeep
+from="198.51.100.7",command="/x  y" ssh-rsa AAAAthree backup@nas # proxykeep \t
+command="echo {PUBLIC.split()[1]} " ssh-rsa\tAAAAfour names  the key
 {OTHER}"""
 GONE = ['from="198.51.100.1",command="/old" ssh-ed25519 AAAAold proxykeep', "ssh-rsa AAAAcrlf proxykeep\r",
-        "ssh-rsa AAAAblank proxykeep  ", PUBLIC.rsplit(" ", 1)[0], PUBLIC.rsplit(" ", 1)[0] + " by hand"]
+        "ssh-rsa AAAAblank proxykeep  ", PUBLIC.rsplit(" ", 1)[0], PUBLIC.rsplit(" ", 1)[0] + " by hand",
+        f'command="/x  y",no-pty {PUBLIC.replace(" ", chr(9))}', PUBLIC.replace(" ", "\t")[:-9] + "by\thand"]
 
 
 @pytest.mark.parametrize("awk", ["awk", "mawk", "gawk", "busybox awk"])
@@ -159,7 +161,8 @@ def test_missing_receiver_changes_nothing(box, tmp_path):
 
 
 @pytest.mark.parametrize(("receiver", "path"), [
-    ("/x", "/x"), ("'/a b/x' --env-file /y", "/a b/x"), ("env A=1 /x", None), ("it's", None), ("$HOME/x", None)])
+    ("/x", "/x"), ("'/a b/x' --env-file /y", "/a b/x"), ("env A=1 /x", None), ("it's", None), ("$HOME/x", None),
+    ("/x;y", None), ("/x$HOME", None), ("/x*", None)])
 def test_path_of_the_command(receiver, path):
     assert sshsetup._path(receiver) == path
 

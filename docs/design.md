@@ -806,7 +806,7 @@ general.
   that shell runs as this user (`su -s /bin/sh <user>`): root never writes into a folder the
   user controls. The new file is written beside the old one, read back and renamed over it
   (busybox awk ends with 0 after a failed write; a disk that was full for a moment could
-  have cost keys). A symbolic link is followed, not replaced: on a Proxmox VE node root's
+  have cost keys). A NUL byte in the old file is lost on the way through the shell. A symbolic link is followed, not replaced: on a Proxmox VE node root's
   `authorized_keys` links into the cluster file system, so the line then counts for every
   node (from its documentation, not measured).
 - It writes sshd's default file; a target with another `AuthorizedKeysFile` needs the line

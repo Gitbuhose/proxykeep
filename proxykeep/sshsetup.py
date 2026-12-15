@@ -37,6 +37,7 @@ RECEIVER_URL = "https://raw.githubusercontent.com/gitbuhose/proxykeep/{tag}/rece
 MAX_RECEIVER = 255
 # printable ASCII; `"` would end the option in authorized_keys and `\` escape its end
 RECEIVER_RE = re.compile(r'[ !#-\[\]-~]+')
+PATH_RE = re.compile(r"/[A-Za-z0-9._/+ -]+")
 USER_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]{0,31}")
 COMMENT = "proxykeep"                       # the comment of ClientKey.public
 DELIMITER = "PROXYKEEP"
@@ -70,8 +71,8 @@ keys=$(readlink -f "$home/.ssh/authorized_keys") || stop "$home/.ssh/authorized_
 text=
 if [ -e "$keys" ]; then
   [ -f "$keys" ] || stop "$keys is no file."
-  text=$(awk '{{ line = $0; sub(/[ \\t\\r]+$/, "") }}
-    !/^[ \\t]*#/ && (index($0 " ", " {blob} ") || NF > 2 && $NF == "{comment}" && $(NF-1) ~ /^AAAA/) {{
+  text=$(awk '{{ line = $0; sub(/[ \\t\\r]+$/, ""); gsub(/[ \\t]+/, " ") }}
+    !/^ ?#/ && (index(" " $0 " ", " {key} ") || $NF == "{comment}" && $(NF-1) ~ /^AAAA/) {{
       print "replaced: " line | "cat >&2"; next }}
     {{ print line }}' "$keys")
 fi
@@ -93,12 +94,13 @@ PRESENT = """\
 
 
 def _path(receiver: str) -> str | None:
-    """The program of a receiving command that starts with an absolute path."""
+    """The program of a receiving command that starts with an absolute path; None also where
+    the shell would make something else of it (`/x;y`, `/x$HOME`)."""
     try:
         words = shlex.split(receiver)
     except ValueError:
         return None
-    return words[0] if words and words[0].startswith("/") else None
+    return words[0] if words and PATH_RE.fullmatch(words[0]) else None
 
 
 def block(user: str, receiver: str, public: str, source: str | None, placeholder: str) -> str | None:
@@ -114,7 +116,7 @@ def block(user: str, receiver: str, public: str, source: str | None, placeholder
     shell = "sh" if user == "root" else f"su -s /bin/sh {shlex.quote(user)}"
     body = BODY.format(source=shlex.quote(source or f"<{placeholder}>"), guard="" if source else GUARD,
                        user=shlex.quote(user), comment=COMMENT, present=present,
-                       blob=public.split()[1],
+                       key=" ".join(public.split()[:2]),
                        rest=shlex.quote(f'restrict,command="{receiver}" {public}'))
     return f"{shell} <<'{DELIMITER}'\n{body}{DELIMITER}\n"
 
