@@ -770,6 +770,59 @@ once the job ends.
   wrong host key, deadline, oversized or missing answer); the key must not appear in any
   log, row or answer.
 
+## Stage 3c: easier SSH targets (decided 2026-12-15)
+
+_Decided with the maintainer on 2026-12-15, not built yet._ With stage
+3b a second target means writing the `authorized_keys` line by hand and having a receiver
+on the target; only the first target brings its own receiver. Stage 3c makes both easy. No
+particular next target is planned yet (most services sit behind NPM), so the receiver is
+general.
+
+**a) A setup block per target.**
+
+- New setting `SSH_SOURCE` (optional): the address ProxyKeep connects from, as the target
+  sees it. Behind Docker's NAT that is the Docker host, which ProxyKeep cannot find out by
+  itself. It is used only for `from=` in the block; without it the block has a placeholder
+  and says so.
+- New column `ssh_target.receiver` (optional, migration 0007, an `ALTER` only): the
+  receiving command the target runs as forced command. It is used only to write the block,
+  never sent; editable. No `"`, no line break; at most 255 characters.
+- The target page shows one block to paste on the target as root, without questions:
+  create `~/.ssh` (700); remove lines that end with ProxyKeep's key comment (` proxykeep`),
+  so running it again replaces the line instead of adding a second; append
+  `from="<SSH_SOURCE>",restrict,command="<receiver>" <public key>`; `chmod 600`; print the
+  line count and the fingerprints of the host keys (`ssh-keygen -lf` for each
+  `/etc/ssh/ssh_host_*_key.pub`) to compare when the target is added.
+- The target form gets the receiver field, prefilled with the generic receiver's command.
+
+**b) A generic receiver `proxykeep-receive`.**
+
+- One file in the repository (`receiver/proxykeep-receive`), Python 3.9+ standard library
+  only, plus the `openssl` command line for X.509 (on Debian, Ubuntu, Proxmox and Alpine
+  with `openssl`). It runs on the target, not in the image. Installed from the release tag
+  with `curl`; the target page shows the command and the file's SHA-256 for that version.
+- Settings in `/etc/proxykeep-receive.conf` (INI, root, 600): where to write certificate
+  and key (`fullchain`, `key`; optionally `cert` and `chain` separately), owner, group and
+  modes (key 600, certificate 644 by default), `names` the certificate must cover (empty:
+  only valid now), `reload` (a command, run without a shell, at most 30 s).
+- The contract is the one of stage 3b, identical to the first receiver: the same limits,
+  input complete within 30 s, a lock (`flock`) waited for at most 30 s, the same checks
+  (form, key fits, chain in order, valid now, names, not shorter-lived than the installed
+  one), the same answer lines and exit codes. Same leaf and key as installed: `unchanged`,
+  nothing written, no reload.
+- Writing: temporary files in the same folder, `fsync`, then rename; the files replaced
+  are kept once as `*.prev`.
+- Tests in this repository: the receiver directly (stdin, settings in a temporary folder)
+  and end to end with a real sshd where one is installed, as in stage 3b.
+
+**Decided 2026-12-15:**
+
+1. `SSH_SOURCE` is an environment setting like the rest of the configuration.
+2. A failed `reload` keeps the new files and answers `error: reload failed …` (red): the
+   certificate is valid, the service serves the old one until the reload is fixed.
+3. The replaced files are kept once as `*.prev`; no history beyond that.
+4. Python 3.9 is the oldest version on a target (Debian 11).
+
 ## Stage 4: ACME with EAB (draft 2026-12-09)
 
 _Draft, not built. Inputs: the known traps above, measured by hand on the maintainer's
@@ -841,6 +894,8 @@ the expiry.
    built: creating a host with its rewrites, buttons in the comparison, undo.
    3b. **More targets over SSH:** push chain and key to registered hosts at upload time
    or from a form of its own, in the background; built.
+   3c. **Easier SSH targets:** a setup block per target and a generic receiver (decided
+   above, 2026-12-15).
 4. **ACME with EAB:** certificate via DNS-01 (`acme` library, DNS providers as building
    blocks, one commercial CA first), rolled out automatically on a timer. Long completion
    times (measured at a commercial CA: 25 min to hours) must work; drafted above.
