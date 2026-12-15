@@ -771,8 +771,8 @@ once the job ends.
 
 ## Stage 3c: easier SSH targets (decided 2026-12-15)
 
-_Decided with the maintainer on 2026-12-15. Part a) is built (`proxykeep/sshsetup.py`,
-migration 0007), part b) is not._ With stage
+_Decided with the maintainer on 2026-12-15. Built: part a) in
+`proxykeep/sshsetup.py` (migration 0007), part b) in `receiver/proxykeep-receive`._ With stage
 3b a second target means writing the `authorized_keys` line by hand and having a receiver
 on the target; only the first target brings its own receiver. Stage 3c makes both easy. No
 particular next target is planned yet (most services sit behind NPM), so the receiver is
@@ -819,22 +819,43 @@ general.
 **b) A generic receiver `proxykeep-receive`.**
 
 - One file in the repository (`receiver/proxykeep-receive`), Python 3.9+ standard library
-  only, plus the `openssl` command line for X.509 (on Debian, Ubuntu, Proxmox and Alpine
-  with `openssl`). It runs on the target, not in the image. Installed from the release tag
-  with `curl`; the target page shows the command and the file's SHA-256 for that version.
-- Settings in `/etc/proxykeep-receive.conf` (INI, root, 600): where to write certificate
-  and key (`fullchain`, `key`; optionally `cert` and `chain` separately), owner, group and
-  modes (key 600, certificate 644 by default), `names` the certificate must cover (empty:
-  only valid now), `reload` (a command, run without a shell, at most 30 s).
-- The contract is the one of stage 3b, identical to the first receiver: the same limits,
-  input complete within 30 s, a lock (`flock`) waited for at most 30 s, the same checks
-  (form, key fits, chain in order, valid now, names, not shorter-lived than the installed
-  one), the same answer lines and exit codes. Same leaf and key as installed: `unchanged`,
-  nothing written, no reload.
-- Writing: temporary files in the same folder, `fsync`, then rename; the files replaced
-  are kept once as `*.prev`.
-- Tests in this repository: the receiver directly (stdin, settings in a temporary folder)
-  and end to end with a real sshd where one is installed, as in stage 3b.
+  only. It runs on the target, not in the image. Installed from the release tag with
+  `curl`; the target page shows the block, with the file's SHA-256 for that version
+  (`RECEIVER_SHA256`, compared by a test; between two releases the checksum stops it).
+- **No `openssl` command line** (the draft had it): Python's `ssl` module does the X.509
+  part. For each certificate and the next one the script makes a TLS connection in memory,
+  with the pair as server and a client that trusts only the next certificate: OpenSSL then
+  checks the signatures, that the issuer is a CA, that the key fits and that the
+  certificate is one for servers, as a real client would. No text output to parse, no key
+  handed to another process: OpenSSL reads the pair from two pipes (`/proc/self/fd/N`),
+  never from a disk. Dates and key type come from a few lines of DER reading, names from
+  `getpeercert()`. Measured with OpenSSL 1.1.1 and 3.x, Python 3.9 to 3.13.
+- Settings in `/etc/proxykeep-receive.conf` (INI, written by `--init`, checked by
+  `--check`; refused if others may write it, as it names a command): where to write
+  certificate and key (`fullchain`, `key`; optionally `cert` and `chain` separately),
+  `owner`, `group` and modes (key 600, certificate 644 by default; without owner and group
+  those of the file replaced), `names` the certificate must cover (empty: only valid now),
+  `reload` (a command, run without a shell, at most 30 s).
+- The contract is the one of stage 3b: the same limits, input complete within 30 s; checks,
+  waiting for another delivery (`flock` on the settings file) and writing within another
+  30 s; the same answer lines and exit codes.
+- `unchanged` when every configured file holds the same certificates or key already, with
+  the owner and mode wanted; so a changed setting is applied by pushing again. Nothing is
+  written then and nothing reloaded – unless a reload is still due: a marker beside
+  `fullchain` is set before the files are replaced and removed after a successful reload.
+  Without it, pushing again after a failed reload would show green while the service still
+  serves the old certificate.
+- Not shorter-lived than the installed one, except that a self-signed certificate there
+  (the placeholder of a package, often valid for ten years) does not count; `--force` by
+  hand skips the rule.
+- Writing: each folder is opened once and used through that handle; temporary files with
+  fixed names in the same folder (only one delivery runs at a time, so a left-over is
+  replaced), `fsync`, then rename: key, `cert`, `chain`, `fullchain`. The files replaced are
+  kept once as `*.prev`. A link in place of a file is refused: the settings name the real
+  file.
+- Tests in this repository: the receiver run as a program (stdin, settings in a temporary
+  folder), also with Python 3.9 in the CI, and end to end with ProxyKeep's push through a
+  real sshd.
 
 **Decided 2026-12-15:**
 
@@ -915,8 +936,7 @@ the expiry.
    built: creating a host with its rewrites, buttons in the comparison, undo.
    3b. **More targets over SSH:** push chain and key to registered hosts at upload time
    or from a form of its own, in the background; built.
-   3c. **Easier SSH targets:** a setup block per target and a generic receiver (decided
-   above, 2026-12-15).
+   3c. **Easier SSH targets:** a setup block per target and a generic receiver; built.
 4. **ACME with EAB:** certificate via DNS-01 (`acme` library, DNS providers as building
    blocks, one commercial CA first), rolled out automatically on a timer. Long completion
    times (measured at a commercial CA: 25 min to hours) must work; drafted above.

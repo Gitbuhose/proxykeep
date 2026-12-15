@@ -18,7 +18,7 @@
 {% if block %}
 <details class="card mb-3" id="target-setup">
   <summary class="card-header small fw-semibold">{{ t('targets.setup.confirm') }}</summary>
-  <div class="card-body small">{{ setup_block(block, source) }}</div>
+  <div class="card-body small">{{ setup_block(block, source, install) }}</div>
 </details>
 {% endif %}
 <form method="post" action="/targets/new" class="d-flex gap-2">

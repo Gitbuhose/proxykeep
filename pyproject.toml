@@ -50,6 +50,7 @@ testpaths = ["tests"]
 [tool.ruff]
 line-length = 120
 target-version = "py312"
+extend-include = ["receiver/proxykeep-receive"]   # a script without .py
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "B", "UP", "S"]
@@ -59,6 +60,10 @@ ignore = ["S101"]   # assert is fine in tests
 "tests/*" = ["S"]
 "tools/private.py" = ["S603", "S607"]   # runs git, by design
 "tools/lock.py" = ["S603"]              # runs uv, by design
+"receiver/*" = ["S603"]                 # runs the reload command of its settings, by design
+
+[tool.ruff.per-file-target-version]
+"receiver/*" = "py39"                   # the oldest Python on a target
 
 [tool.ruff.lint.isort]
 known-first-party = ["proxykeep"]

@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import shutil
@@ -11,6 +12,7 @@ import stat
 import subprocess
 from datetime import UTC, datetime
 from html import unescape
+from pathlib import Path
 
 import pytest
 from sshhelp import asyncssh
@@ -399,3 +401,49 @@ def test_upgrade_keeps_targets(engine, monkeypatch):
     with engine.connect() as conn:
         [row] = sshtargets.all_rows(conn)
     assert (row.name, row.receiver) == ("old", None)
+
+
+# --- installing the receiver -----------------------------------------------------------------------
+
+def test_checksum_is_the_one_of_the_file():
+    data = (Path(__file__).parent.parent / "receiver" / "proxykeep-receive").read_bytes()
+    assert hashlib.sha256(data).hexdigest() == sshsetup.RECEIVER_SHA256, "update RECEIVER_SHA256 in sshsetup.py"
+
+
+@pytest.mark.parametrize(("version", "tag"), [("0.3.0", "v0.3.0"), ("0.3.0rc1", "v0.3.0-rc.1"),
+                                               ("1.0.0rc12", "v1.0.0-rc.12")])
+def test_release_tag(version, tag):
+    assert sshsetup.release_tag(version) == tag
+
+
+@pytest.mark.parametrize("what", ["good", "changed", "no download"])
+def test_install_block(box, tmp_path, what):
+    """Run with another place and a stand-in for curl."""
+    source = Path(__file__).parent.parent / "receiver" / "proxykeep-receive"
+    place, conf = tmp_path / "sbin" / "receive", tmp_path / "receive.conf"
+    place.parent.mkdir()
+    place.write_text("old")
+    box.stub("curl", {"good": f'cp {source} "$3"', "changed": f'{{ cat {source}; echo; }} > "$3"',
+                      "no download": "exit 22"}[what] + f'; echo "$4" > {tmp_path}/url')
+    text = sshsetup.install_block(f"{sshsetup.DEFAULT_RECEIVER} --x")
+    text = text.replace(sshsetup.DEFAULT_RECEIVER, str(place)).replace(
+        "/etc/proxykeep-receive.conf ]", f"{conf} ]").replace("--init", f"--config {conf} --init")
+    r = box.run(text)
+    assert os.listdir(place.parent) == ["receive"]
+    if what != "good":
+        assert r.returncode != 0 and place.read_text() == "old" and not conf.exists()
+        return
+    assert (r.returncode, r.stderr) == (0, "") and place.read_bytes() == source.read_bytes() and mode(place) == 0o755
+    assert (tmp_path / "url").read_text() == sshsetup.RECEIVER_URL.format(tag=sshsetup.release_tag()) + "\n"
+    conf.write_text("mine")
+    assert box.run(text).returncode == 0 and conf.read_text() == "mine"               # an update keeps the settings
+
+
+def test_install_block_only_for_the_generic_receiver(site):
+    c = site(SSH_SOURCE="192.0.2.10")
+    r = c.post("/targets/new", data=form(c, receiver=sshsetup.DEFAULT_RECEIVER))
+    assert 'id="install-block"' in r.text and sshsetup.RECEIVER_SHA256 in r.text
+    c.post("/targets/new", data=form(c, host_key=HOST_LINE, receiver=sshsetup.DEFAULT_RECEIVER))
+    c.post("/targets/new", data=form(c, host_key=HOST_LINE, name="other", receiver="/opt/r"))
+    got = {r.name: 'id="install-block"' in c.get(f"/targets/{r.id}").text for r in rows(c)}
+    assert got == {"ck": True, "other": False}

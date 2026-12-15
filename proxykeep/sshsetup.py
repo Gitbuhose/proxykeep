@@ -27,9 +27,13 @@ from __future__ import annotations
 import re
 import shlex
 
+from proxykeep import __version__
 from proxykeep.certcheck import Problem
 
 DEFAULT_RECEIVER = "/usr/local/sbin/proxykeep-receive"
+# the file receiver/proxykeep-receive of this version (tests compare it)
+RECEIVER_SHA256 = "b379cce230eab226152865a6152bbf9bb7cb8d106af1b812844ba4514825bdd6"
+RECEIVER_URL = "https://raw.githubusercontent.com/gitbuhose/proxykeep/{tag}/receiver/proxykeep-receive"
 MAX_RECEIVER = 255
 # printable ASCII; `"` would end the option in authorized_keys and `\` escape its end
 RECEIVER_RE = re.compile(r'[ !#-\[\]-~]+')
@@ -113,3 +117,32 @@ def block(user: str, receiver: str, public: str, source: str | None, placeholder
                        blob=public.split()[1],
                        rest=shlex.quote(f'restrict,command="{receiver}" {public}'))
     return f"{shell} <<'{DELIMITER}'\n{body}{DELIMITER}\n"
+
+
+INSTALL = """\
+sh <<'{delimiter}'
+set -eu
+[ -x /usr/bin/python3 ] || {{ echo 'Nothing changed: /usr/bin/python3 is needed.' >&2; exit 1; }}
+new={path}.new
+trap 'rm -f "$new"' EXIT
+curl -fsSL -o "$new" {url}
+echo "{sha}  $new" | sha256sum -c -
+chmod 755 "$new"
+mv "$new" {path}
+[ -e /etc/proxykeep-receive.conf ] || {path} --init
+{delimiter}
+"""
+
+
+def release_tag(version: str = __version__) -> str:
+    """The git tag of a version: 0.3.0 → v0.3.0, 0.3.0rc1 → v0.3.0-rc.1."""
+    return "v" + re.sub(r"rc(\d+)$", r"-rc.\1", version)
+
+
+def install_block(receiver: str | None) -> str | None:
+    """The text that installs the generic receiver of this version, for a target that uses it.
+    Between two releases the tag holds an older file or none; the checksum then stops it."""
+    if not receiver or _path(receiver) != DEFAULT_RECEIVER:
+        return None
+    return INSTALL.format(delimiter=DELIMITER, path=DEFAULT_RECEIVER, sha=RECEIVER_SHA256,
+                          url=RECEIVER_URL.format(tag=release_tag()))
