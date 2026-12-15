@@ -801,14 +801,15 @@ general.
   working line must not be replaced by one that cannot run.
 - The target form gets the receiver field, prefilled with the generic receiver's command.
 - How it is built: the steps stand in a quoted here-document for a shell of their own, so
-  the pasting shell expands nothing (also no `!`, measured with bash 5.2, zsh 5.9, dash and
-  busybox ash) and an error ends that shell, not the session. For another user than root
-  that shell runs as this user (`su -s /bin/sh <user>`): root never writes into a folder the
-  user controls. The new file is written beside the old one, read back and renamed over it
-  (busybox awk ends with 0 after a failed write; a disk that was full for a moment could
-  have cost keys). A NUL byte in the old file is lost on the way through the shell. A symbolic link is followed, not replaced: on a Proxmox VE node root's
-  `authorized_keys` links into the cluster file system, so the line then counts for every
-  node (from its documentation, not measured).
+  the pasting shell expands nothing (also no `!`, measured with bash 5.2, zsh 5.9, dash
+  and busybox ash) and an error ends that shell, not the session. For another user than
+  root that shell runs as this user (`su -s /bin/sh <user>`): root never writes into a
+  folder the user controls. The new file is written beside the old one, read back and
+  renamed over it (busybox awk ends with 0 after a failed write; a disk that was full for
+  a moment could have cost keys). A NUL byte in the old file is lost or splits its line. A
+  symbolic link is followed, not replaced: on a Proxmox VE node root's `authorized_keys`
+  links into the cluster file system, so the line then counts for every node (from its
+  documentation, not measured).
 - It writes sshd's default file; a target with another `AuthorizedKeysFile` needs the line
   (shown on the page "SSH targets") entered by hand.
 - The page that asks to confirm a scanned host key shows the block too: that is where its
