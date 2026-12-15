@@ -138,7 +138,12 @@
 {%- endmacro %}
 
 {# The text to paste on an SSH target (stage 3c); a click selects all of it. #}
-{% macro setup_block(text, source) %}
+{% macro setup_block(text, source, install) %}
+{% if install %}
+<p class="mb-2">{{ t('targets.setup.install') }}</p>
+<pre class="pk-pre pk-copy small" id="install-block">{{ install }}</pre>
+<p class="mb-3">{{ t('targets.setup.conf') }}</p>
+{% endif %}
 <p class="mb-2">{{ t('targets.setup.intro') }}</p>
 {% if not source %}<p class="mb-2 text-warning-emphasis" id="setup-no-source">{{ t('targets.setup.no_source') }}</p>{% endif %}
 <pre class="pk-pre pk-copy small mb-0" id="setup-block">{{ text }}</pre>

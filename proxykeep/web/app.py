@@ -855,6 +855,7 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
         """One target: its values, the form and the setup block (of the stored values)."""
         return render(request, "target_edit.html", {
             "row": row, "problems": [], "block": setup_block(request, row.username, row.receiver),
+            "install": sshsetup.install_block(row.receiver),
             "key": client_key()[0], "source": settings.ssh_source, "max_receiver": sshsetup.MAX_RECEIVER, **ctx},
             sess=sess, status=status)
 
@@ -911,6 +912,7 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
             return render(request, "target_confirm.html", {
                 "form": form, "checked": checked, "scanned": scanned, "source": settings.ssh_source,
                 "block": setup_block(request, checked.username, checked.receiver),
+                "install": sshsetup.install_block(checked.receiver),
                 "pin": state.csrf.make(binding, pin_form(checked.host, checked.port, scanned.host_key))}, sess=sess)
         if confirmed and not state.csrf.check(binding, pin_form(checked.host, checked.port, checked.host_key),
                                               confirmed):

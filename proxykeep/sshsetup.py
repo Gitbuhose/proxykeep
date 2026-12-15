@@ -27,9 +27,13 @@ from __future__ import annotations
 import re
 import shlex
 
+from proxykeep import __version__
 from proxykeep.certcheck import Problem
 
 DEFAULT_RECEIVER = "/usr/local/sbin/proxykeep-receive"
+# the file receiver/proxykeep-receive of this version (tests compare it)
+RECEIVER_SHA256 = "39b19989d6a20e8375e31ff42d3a2b0ab9b89d8ac7099f43ccff56ab9c74f5ab"
+RECEIVER_URL = "https://raw.githubusercontent.com/gitbuhose/proxykeep/{tag}/receiver/proxykeep-receive"
 MAX_RECEIVER = 255
 # printable ASCII; `"` would end the option in authorized_keys and `\` escape its end
 RECEIVER_RE = re.compile(r'[ !#-\[\]-~]+')
@@ -115,3 +119,38 @@ def block(user: str, receiver: str, public: str, source: str | None, placeholder
                        key=" ".join(public.split()[:2]),
                        rest=shlex.quote(f'restrict,command="{receiver}" {public}'))
     return f"{shell} <<'{DELIMITER}'\n{body}{DELIMITER}\n"
+
+
+INSTALL = """\
+sh <<'{delimiter}'
+set -eu
+new={path}.new ok=
+trap 'rm -f "$new"; [ "$ok" ] || echo "Nothing changed." >&2' EXIT
+stop() {{ echo "$1" >&2; exit 1; }}
+[ "$(id -u)" = 0 ] || stop 'Run this block as root.'
+/usr/bin/python3 -c 'import sys; sys.exit(sys.version_info < (3, 9))' || stop 'Python 3.9 or newer is needed.'
+command -v curl > /dev/null || stop 'curl is needed.'
+umask 022
+mkdir -p "${{new%/*}}"
+curl -fsSL -o "$new" {url}
+echo "{sha}  $new" | sha256sum -c -
+chmod 755 "$new"
+mv "$new" {path}
+ok=1
+[ -e /etc/proxykeep-receive.conf ] || {path} --init
+{delimiter}
+"""
+
+
+def release_tag(version: str = __version__) -> str:
+    """The git tag of a version: 0.3.0 → v0.3.0, 0.3.0rc1 → v0.3.0-rc.1."""
+    return "v" + re.sub(r"rc(\d+)$", r"-rc.\1", version)
+
+
+def install_block(receiver: str | None) -> str | None:
+    """The text that installs the generic receiver of this version, for a target that uses it.
+    A build between two releases has no tag of its own: the download or the checksum stops it."""
+    if not receiver or _path(receiver) != DEFAULT_RECEIVER:
+        return None
+    return INSTALL.format(delimiter=DELIMITER, path=DEFAULT_RECEIVER, sha=RECEIVER_SHA256,
+                          url=RECEIVER_URL.format(tag=release_tag()))

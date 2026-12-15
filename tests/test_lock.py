@@ -224,7 +224,7 @@ def test_images_in_ci_pinned_by_digest():
 
 def test_ci_installs_from_the_locks():
     text = WORKFLOW.read_text()
-    assert text.count("pip install --require-hashes --only-binary=:all: -r requirements-dev.txt") == 4
+    assert text.count("pip install --require-hashes --only-binary=:all: -r requirements-dev.txt") == 5
     assert "python tools/lock.py check" in text and "python tools/lock.py verify-hashes" in text
     assert "lock.py verify-installed /tmp/requirements.txt" in text
     checkouts = text.count("uses: actions/checkout@")
@@ -248,7 +248,7 @@ def test_workflow_is_valid_yaml():
     """': ' in a plain value starts a mapping and breaks the whole workflow (it did once:
     `run: pip install ... --only-binary=:all: -r ...`, the run had no jobs)."""
     jobs = _workflow()["jobs"]
-    assert set(jobs) == {"lint", "test-sqlite", "test-mysql", "npm-live", "image"}
+    assert set(jobs) == {"lint", "test-sqlite", "receiver", "test-mysql", "npm-live", "image"}
 
 
 ALLOWED_PIP = [
