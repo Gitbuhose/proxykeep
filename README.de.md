@@ -68,7 +68,9 @@ Die ausführliche Anleitung steht in der [englischen README](README.md). Das Wic
   erneut senden). Auf dem Ziel läuft ein Empfänger als Forced Command; der Host-Key wird
   beim Anlegen per Fingerabdruck bestätigt und danach festgehalten. Client-Schlüssel:
   Ed25519 ohne Passphrase in `SSH_KEY_FILE` (siehe `secrets/README.md`). Erneut senden geht
-  ohne NPM über „An SSH-Ziele senden“. Einzelheiten in der englischen README.
+  ohne NPM über „An SSH-Ziele senden“. Die Seite eines Ziels zeigt einen
+  Einrichtungsblock, der dort als root eingefügt wird und `authorized_keys` einträgt
+  (Absenderadresse in `SSH_SOURCE`). Einzelheiten in der englischen README.
 - Für ProxyKeep einen **eigenen NPM-Benutzer** ohne Administratorrechte anlegen: „Proxy
   Hosts“ und „Certificates“ verwalten, Sichtbarkeit „Alle Elemente“; „Access Lists“
   ansehen, wenn neue Hosts eine Access List bekommen sollen. Ein in der

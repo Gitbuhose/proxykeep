@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% from "_macros.html" import setup_block with context %}
 {% block title %}{{ t('targets.edit_title', name=row.name) }}{% endblock %}
 {% block content %}
 <h1 class="h3 mb-2">{{ t('targets.edit_title', name=row.name) }}</h1>
@@ -31,6 +32,11 @@
         <input class="form-control form-control-sm font-monospace" id="e-user" name="username" value="{{ username if username is defined else row.username }}" maxlength="32" spellcheck="false" required>
       </div>
     </div>
+    <div class="mb-3">
+      <label class="form-label small mb-1" for="e-receiver">{{ t('targets.receiver') }}</label>
+      <input class="form-control form-control-sm font-monospace" id="e-receiver" name="receiver" value="{{ receiver if receiver is defined else (row.receiver or '') }}" maxlength="{{ max_receiver }}" spellcheck="false">
+      <div class="form-text">{{ t('targets.receiver_help') }}</div>
+    </div>
     <div class="form-check mb-3">
       <input class="form-check-input" type="checkbox" id="e-default" name="push_default" value="1"{% if (push_default if push_default is defined else row.push_default) %} checked{% endif %}>
       <label class="form-check-label small" for="e-default">{{ t('targets.default_label') }}</label>
@@ -39,6 +45,18 @@
     <a class="btn btn-outline-secondary btn-sm" href="/targets">{{ t('targets.cancel') }}</a>
   </div>
 </form>
+<div class="card mb-3" id="target-setup">
+  <div class="card-header fw-semibold">{{ t('targets.setup.title') }}</div>
+  <div class="card-body small">
+    {% if block %}
+    {{ setup_block(block, source) }}
+    {% elif not key %}
+    <p class="mb-0 text-warning-emphasis">{{ t('targets.setup.no_key') }} <a href="/targets#client-key">{{ t('targets.key.title') }}</a></p>
+    {% else %}
+    <p class="mb-0" id="setup-no-receiver">{{ t('targets.setup.no_receiver') }}</p>
+    {% endif %}
+  </div>
+</div>
 <form method="post" action="/targets/{{ row.id }}/delete" class="card border-danger-subtle" id="target-delete">
   <input type="hidden" name="csrf_token" value="{{ csrf_for('/targets/' ~ row.id ~ '/delete') }}">
   <div class="card-body">

@@ -180,8 +180,7 @@ and SBOM from the workflow; cosign signatures as an option. The image runs as us
 Tables: `schema_version`, `account`, `setting` (stage 0); `run`, `run_host`, `run_lock`
 (stage 2a, migration 0002); `cert_action` (stage 2b, migration 0003); `change_action`
 (stage 3, migration 0004); `ssh_target` (stage 3b, migration 0005); `ssh_push`, `ssh_push_target` (stage 3b, migration
-0006). Proxy
-hosts, certificates and rewrites are **never mirrored**; they are always read live.
+0006); column `ssh_target.receiver` (stage 3c, migration 0007). Proxy hosts, certificates and rewrites are **never mirrored**; they are always read live.
 
 | | Example | For |
 |---|---|---|
@@ -772,7 +771,8 @@ once the job ends.
 
 ## Stage 3c: easier SSH targets (decided 2026-12-15)
 
-_Decided with the maintainer on 2026-12-15, not built yet._ With stage
+_Decided with the maintainer on 2026-12-15. Part a) is built (`proxykeep/sshsetup.py`,
+migration 0007), part b) is not._ With stage
 3b a second target means writing the `authorized_keys` line by hand and having a receiver
 on the target; only the first target brings its own receiver. Stage 3c makes both easy. No
 particular next target is planned yet (most services sit behind NPM), so the receiver is
@@ -786,7 +786,9 @@ general.
   and says so.
 - New column `ssh_target.receiver` (optional, migration 0007, an `ALTER` only): the
   receiving command the target runs as forced command. It is used only to write the block,
-  never sent; editable. No `"`, no line break; at most 255 characters.
+  never sent; editable. Printable ASCII without `"` and `\` (the one ends the option, the
+  other escapes its end), no line break; at most 255 characters. Targets added before have
+  none: their page asks for it instead of showing a block.
 - The target page shows one block to paste on the target as root, without questions:
   create `~/.ssh` (700); remove lines that end with ProxyKeep's key comment (` proxykeep`),
   so running it again replaces the line instead of adding a second; append
@@ -794,6 +796,18 @@ general.
   line count and the fingerprints of the host keys (`ssh-keygen -lf` for each
   `/etc/ssh/ssh_host_*_key.pub`) to compare when the target is added.
 - The target form gets the receiver field, prefilled with the generic receiver's command.
+- How it is built: the steps stand in a quoted here-document for a shell of their own, so
+  the pasting shell expands nothing (also no `!`, measured with bash 5.2) and an error ends
+  that shell, not the session. For another user than root that shell runs as this user
+  (`su -s /bin/sh <user>`): root never writes into a folder the user controls. The new file
+  is written beside the old one and renamed over it; a symbolic link is followed, not
+  replaced (on a Proxmox VE node root's `authorized_keys` links into the cluster file
+  system; from its documentation, not measured). Comment lines stay. With the placeholder
+  for the address still in it, the block stops before its first change.
+- The page that asks to confirm a scanned host key shows the block too: that is where its
+  fingerprints are compared.
+- `SSH_SOURCE` takes addresses and networks, comma-separated, no names (sshd compares
+  names only with `UseDNS yes`).
 
 **b) A generic receiver `proxykeep-receive`.**
 

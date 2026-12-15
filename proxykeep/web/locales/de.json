@@ -608,7 +608,7 @@
   "nav.targets": "SSH-Ziele",
   "targets.title": "SSH-Ziele",
   "targets.intro": "Dienste außerhalb von NPM, die dasselbe Zertifikat brauchen. Nach einem Upload schickt ProxyKeep Kette und Schlüssel per SSH dorthin; der Empfänger läuft als Forced Command und antwortet mit einer Zeile.",
-  "targets.done.added": "Ziel angelegt.",
+  "targets.done.added": "Ziel angelegt. Auf seiner Seite (Bearbeiten) steht der Einrichtungsblock für das Ziel.",
   "targets.done.saved": "Ziel gespeichert.",
   "targets.done.removed": "Ziel entfernt.",
   "targets.key.title": "Client-Schlüssel",
@@ -724,5 +724,16 @@
   "push.targets_only": "Senden an",
   "push.kind.mismatch": "Das Ziel bestätigt ein anderes Zertifikat als das gesendete (SHA-256 weicht ab)",
   "push.kind.interrupted": "beim Senden unterbrochen (ProxyKeep beendet) – Ergebnis unklar, das Ziel hat es evtl. installiert",
-  "push.err.start": "Das Verteilen ließ sich nicht starten; siehe Log von ProxyKeep."
+  "push.err.start": "Das Verteilen ließ sich nicht starten; siehe Log von ProxyKeep.",
+  "targets.receiver": "Empfangsbefehl auf dem Ziel",
+  "targets.receiver_help": "Der Befehl, den sshd auf dem Ziel für ProxyKeeps Schlüssel ausführt. Er dient nur dem Einrichtungsblock und wird nie gesendet; leer lassen, wenn du authorized_keys selbst pflegst.",
+  "targets.err.receiver": "Der Empfangsbefehl darf druckbare ASCII-Zeichen außer \" und \\ enthalten, in einer Zeile.",
+  "targets.err.receiver_long": "Der Empfangsbefehl darf höchstens {max} Zeichen haben.",
+  "targets.setup.title": "Ziel einrichten",
+  "targets.setup.confirm": "Ziel jetzt einrichten (zeigt auch die Fingerabdrücke)",
+  "targets.setup.intro": "Diesen Block auf dem Ziel als root einfügen und Enter drücken (ein Klick markiert ihn ganz). Er trägt ProxyKeeps Schlüssel mit dem Empfangsbefehl in authorized_keys des Benutzers ein und zeigt die Fingerabdrücke der Host-Keys. Er fragt nichts und kann erneut laufen: Zeilen mit dem Schlüsselkommentar proxykeep werden ersetzt, alle anderen bleiben.",
+  "targets.setup.no_source": "SSH_SOURCE ist nicht gesetzt: vor dem Ausführen hinter from= die Adresse eintragen, von der ProxyKeep kommt (hinter Dockers NAT die des Docker-Hosts), oder SSH_SOURCE setzen. Bis dahin ändert der Block nichts.",
+  "targets.setup.no_key": "Ohne Client-Schlüssel gibt es keinen Einrichtungsblock.",
+  "targets.setup.no_receiver": "Oben den Empfangsbefehl eintragen und speichern; danach steht hier der Einrichtungsblock für dieses Ziel.",
+  "connection.ssh_source": "Kommt von"
 }

@@ -4,8 +4,9 @@
 A target is name, address, port, user and the pinned host key. The host key is fixed when
 the target is added (scanned and confirmed, or pasted) and never changes afterwards: a
 target with a new host key, a new address or a new port is removed and added again, so a
-changed key is always an error at push time, never a silent update. Name, user and the
-"ticked at upload" switch can be edited.
+changed key is always an error at push time, never a silent update. Name, user, the
+receiving command (only for the setup block, see sshsetup.py) and the "ticked at upload"
+switch can be edited.
 
 A removed target keeps its row (`removed_at`): the database user needs no DELETE (see
 docs/design.md, "Data"). Names are unique among targets not removed; the code checks that
@@ -23,7 +24,7 @@ from datetime import UTC, datetime
 
 from sqlalchemy import Connection, Engine, func, insert, select, update
 
-from proxykeep import sshpush
+from proxykeep import sshpush, sshsetup
 from proxykeep.certcheck import Problem
 from proxykeep.db.tables import ssh_target
 
@@ -51,6 +52,7 @@ class Row:
     last_not_after: datetime | None
     last_sha256: str | None
     last_at: datetime | None
+    receiver: str | None = None
 
     @property
     def fingerprint(self) -> str:
@@ -76,7 +78,7 @@ def _utc(value: datetime | None) -> datetime | None:
 
 def _row(r) -> Row:
     return Row(r.id, r.name, r.host, r.port, r.username, r.host_key, bool(r.push_default),
-               _utc(r.last_not_after), r.last_sha256, _utc(r.last_at))
+               _utc(r.last_not_after), r.last_sha256, _utc(r.last_at), r.receiver)
 
 
 def all_rows(conn: Connection) -> list[Row]:
@@ -98,6 +100,7 @@ class Form:
     username: str = DEFAULT_USER
     host_key: str = ""               # pasted, optional
     push_default: bool = True
+    receiver: str = sshsetup.DEFAULT_RECEIVER
 
 
 @dataclass
@@ -109,6 +112,7 @@ class Checked:
     username: str = ""
     host_key: str | None = None      # canonical, when pasted
     fingerprint: str | None = None
+    receiver: str | None = None
 
     @property
     def ok(self) -> bool:
@@ -200,6 +204,8 @@ def check(form: Form, conn: Connection) -> Checked:
         out.port = port
     out.username, problems = check_user(form.username)
     out.problems += problems
+    out.receiver, problems = sshsetup.check_receiver(form.receiver)
+    out.problems += problems
     if form.host_key.strip():
         parsed = sshpush.parse_host_key(form.host_key)
         if parsed is None:
@@ -222,17 +228,19 @@ def add(engine: Engine, checked: Checked, host_key: str, push_default: bool) -> 
             return None
         return conn.execute(insert(ssh_target).values(
             name=checked.name, host=checked.host, port=checked.port, username=checked.username,
-            host_key=host_key, push_default=push_default, created_at=now, updated_at=now)).inserted_primary_key[0]
+            host_key=host_key, push_default=push_default, receiver=checked.receiver,
+            created_at=now, updated_at=now)).inserted_primary_key[0]
 
 
-def edit(engine: Engine, target_id: int, name: str, username: str, push_default: bool) -> bool:
+def edit(engine: Engine, target_id: int, name: str, username: str, push_default: bool,
+         receiver: str | None) -> bool:
     """False if another target has the name meanwhile, or the target was removed."""
     now = datetime.now(UTC).replace(tzinfo=None)
     with NAME_LOCK, engine.begin() as conn:
         if _taken(conn, name, target_id):
             return False
         return bool(conn.execute(update(ssh_target).where(ssh_target.c.id == target_id, ACTIVE).values(
-            name=name, username=username, push_default=push_default, updated_at=now)).rowcount)
+            name=name, username=username, push_default=push_default, receiver=receiver, updated_at=now)).rowcount)
 
 
 def remove(engine: Engine, target_id: int) -> bool:

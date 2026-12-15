@@ -124,7 +124,13 @@ a forced command (contract in `docs/design.md`, "Stage 3b").
 
       from="<address ProxyKeep connects from>",restrict,command="<receiving command>" ssh-ed25519 AAAA… proxykeep
 
-  Behind Docker's NAT the address is the Docker host's.
+  Behind Docker's NAT the address is the Docker host's; set it as `SSH_SOURCE`.
+- **Setup block:** the page of a target (and the page that asks to confirm its host key)
+  shows one block to paste on the target as root. It enters that line into the user's
+  `authorized_keys` – replacing a line with the key comment `proxykeep`, leaving all others
+  alone – and prints the fingerprints of the host keys. It asks nothing and can run again,
+  for example after a new client key. Without `SSH_SOURCE` the address has to be entered in
+  the block first; until then it changes nothing.
 - **Targets:** name, address, port, user and the host key. Left empty, ProxyKeep reads
   the host key the target presents and shows its fingerprint to confirm; or paste the
   key from `/etc/ssh/ssh_host_*_key.pub`. Afterwards any other host key is refused.
@@ -310,6 +316,7 @@ them all with comments. Passwords can be given as files (`NPM_PASSWORD_FILE`,
 | `LISTEN_PORT` | `8080` | port inside the container (the health check follows it) |
 | `TLS_CERT_FILE`, `TLS_KEY_FILE` | – | serve HTTPS: certificate (PEM, may hold the chain) and its key (PEM, no password); both or neither |
 | `SSH_KEY_FILE` | – | Ed25519 private key without passphrase for [SSH targets](#ssh-targets), readable for user 10001; without it pushing over SSH is off |
+| `SSH_SOURCE` | – | address ProxyKeep connects from, as an SSH target sees it (behind Docker's NAT the Docker host's); several addresses or networks comma-separated; only for `from=` in the setup block |
 
 ### Database
 

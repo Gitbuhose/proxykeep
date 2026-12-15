@@ -93,6 +93,25 @@ def _probe(env: Mapping[str, str]) -> str:
     return f"{host}:{int(port)}"
 
 
+def _source(env: Mapping[str, str]) -> str | None:
+    """SSH_SOURCE: the address (or addresses and networks, comma-separated) ProxyKeep
+    connects from, as an SSH target sees it; goes into `from="..."` as it is. Addresses
+    only: sshd compares names with the reverse lookup, which it does not do by default."""
+    out = []
+    for part in (env.get("SSH_SOURCE") or "").split(","):
+        part = part.strip()
+        if not part:
+            continue
+        try:
+            if "%" in part:                         # a zone means nothing on the target
+                raise ValueError
+            net = ipaddress.ip_network(part)        # host bits behind a prefix are an error for sshd too
+        except ValueError:
+            raise ConfigError(f"SSH_SOURCE: {part!r} is no IP address or network") from None
+        out.append(str(net) if "/" in part else str(net.network_address))
+    return ",".join(out) or None
+
+
 def _int(env: Mapping[str, str], name: str, default: int, lo: int, hi: int) -> int:
     raw = (env.get(name) or "").strip()
     if not raw:
@@ -142,6 +161,7 @@ class Settings:
     tls_cert_file: str | None = None   # serve HTTPS: certificate (chain) and its key, as files
     tls_key_file: str | None = None
     ssh_key_file: str | None = None    # stage 3b: client key for SSH targets (path, read when needed)
+    ssh_source: str | None = None      # stage 3c: where ProxyKeep comes from, for `from=` in the setup block
     tz: str = "UTC"
 
     @property
@@ -274,5 +294,6 @@ def load(env: Mapping[str, str] | None = None) -> Settings:
         tls_cert_file=tls_cert,
         tls_key_file=tls_key,
         ssh_key_file=(env.get("SSH_KEY_FILE") or "").strip() or None,
+        ssh_source=_source(env),
         tz=tz,
     )

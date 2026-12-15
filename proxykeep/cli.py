@@ -147,6 +147,7 @@ def cmd_check(settings: config.Settings, _args) -> int:
         try:
             key = sshpush.load_client_key(settings.ssh_key_file)
             print(f"{'OK':8} {'ssh':4} {'client_key':12} Ed25519, {key.fingerprint}")
+            print(f"{'INFO':8} {'ssh':4} {'source':12} {settings.ssh_source or 'SSH_SOURCE is not set'}")
         except sshpush.ClientKeyError as exc:
             failed = True
             print(f"{'FAIL':8} {'ssh':4} {'client_key':12} "
