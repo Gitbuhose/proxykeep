@@ -65,3 +65,4 @@
 /* command lines to copy (SSH targets) */
 .pk-pre { background: var(--bs-tertiary-bg); border-radius: .375rem; padding: .5rem .75rem;
           white-space: pre-wrap; word-break: break-all; }
+.pk-copy { -webkit-user-select: all; user-select: all; }

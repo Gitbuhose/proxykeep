@@ -303,10 +303,10 @@ def test_edit_rechecks_the_name_under_the_lock(engine):
     migrate.migrate(engine)
     a = sshtargets.add(engine, sshtargets.Checked(name="a", host="198.51.100.45", username="root"), HOST_LINE, True)
     sshtargets.add(engine, sshtargets.Checked(name="b", host="198.51.100.45", username="root"), HOST_LINE, True)
-    assert sshtargets.edit(engine, a, "B", "root", True) is False
-    assert sshtargets.edit(engine, a, "a2", "root", True) is True
+    assert sshtargets.edit(engine, a, "B", "root", True, None) is False
+    assert sshtargets.edit(engine, a, "a2", "root", True, None) is True
     sshtargets.remove(engine, a)
-    assert sshtargets.edit(engine, a, "a3", "root", True) is False
+    assert sshtargets.edit(engine, a, "a3", "root", True, None) is False
 
 
 def test_loose_key_file_is_warned(settings_factory, tmp_path):

@@ -136,3 +136,10 @@
 </fieldset>
 {% endif %}
 {%- endmacro %}
+
+{# The text to paste on an SSH target (stage 3c); a click selects all of it. #}
+{% macro setup_block(text, source) %}
+<p class="mb-2">{{ t('targets.setup.intro') }}</p>
+{% if not source %}<p class="mb-2 text-warning-emphasis" id="setup-no-source">{{ t('targets.setup.no_source') }}</p>{% endif %}
+<pre class="pk-pre pk-copy small mb-0" id="setup-block">{{ text }}</pre>
+{% endmacro %}

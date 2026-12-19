@@ -21,7 +21,7 @@
     <label class="form-label mb-1" for="pubkey">{{ t('targets.key.public') }}</label>
     <textarea class="form-control form-control-sm font-monospace mb-2" id="pubkey" rows="2" readonly spellcheck="false">{{ key.public }}</textarea>
     <p class="mb-1">{{ t('targets.key.receiver') }}</p>
-    <pre class="pk-pre small mb-0">from="&lt;{{ t('targets.key.sender') }}&gt;",restrict,command="&lt;{{ t('targets.key.command') }}&gt;" {{ key.public }}</pre>
+    <pre class="pk-pre small mb-0" id="key-line">from="{% if source %}{{ source }}{% else %}&lt;{{ t('targets.key.sender') }}&gt;{% endif %}",restrict,command="&lt;{{ t('targets.key.command') }}&gt;" {{ key.public }}</pre>
     {% else %}
     <p class="mb-0 text-warning-emphasis">{{ t('targets.key.err.' ~ key_error, file=key_file or '') }}</p>
     {% endif %}
@@ -101,6 +101,11 @@
       <label class="form-label small mb-1" for="t-key">{{ t('targets.host_key_paste') }}</label>
       <input class="form-control form-control-sm font-monospace" id="t-key" name="host_key" value="{{ form.host_key }}" spellcheck="false">
       <div class="form-text">{{ t('targets.host_key_help') }}</div>
+    </div>
+    <div class="mb-3">
+      <label class="form-label small mb-1" for="t-receiver">{{ t('targets.receiver') }}</label>
+      <input class="form-control form-control-sm font-monospace" id="t-receiver" name="receiver" value="{{ form.receiver }}" maxlength="{{ max_receiver }}" spellcheck="false">
+      <div class="form-text">{{ t('targets.receiver_help') }}</div>
     </div>
     <div class="form-check mb-3">
       <input class="form-check-input" type="checkbox" id="t-default" name="push_default" value="1"{% if form.push_default %} checked{% endif %}>

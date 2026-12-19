@@ -30,6 +30,7 @@
         <dl class="row small mb-3" id="connection-ssh">
           <dt class="col-4">{{ t('connection.ssh_key') }}</dt>
           <dd class="col-8 text-break">{% if s.ssh[0] %}<span class="font-monospace">{{ t('connection.ssh_ok', fingerprint=s.ssh[0].fingerprint) }}</span>{% elif s.ssh[1] == 'missing' %}{{ t('connection.ssh_off') }}{% else %}<a href="/targets#client-key">{{ t('connection.ssh_bad') }}</a>{% endif %}</dd>
+          {% if s.ssh[0] %}<dt class="col-4">{{ t('connection.ssh_source') }}</dt><dd class="col-8 text-break">{{ s.ssh_source or t('connection.not_set') }} <span class="text-body-secondary">(SSH_SOURCE)</span></dd>{% endif %}
         </dl>
         <h2 class="h6">{{ t('connection.database') }}</h2>
         <p class="small mb-3">{{ s.db_backend }} · {{ t('connection.schema', have=s.schema, want=s.schema_latest) }}</p>

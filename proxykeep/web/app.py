@@ -48,6 +48,7 @@ from proxykeep import (
     runs,
     sshdeliver,
     sshpush,
+    sshsetup,
     sshtargets,
     switch,
     tlsprobe,
@@ -359,7 +360,7 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
             "probe": settings.probe_target, "trust_system": state.trust.system, "trust_extra": state.trust.extra,
             "tls": settings.tls_enabled, "cookie_secure": settings.cookie_secure, "tls_info": tls_info,
             "transport": [h for h in [transport.certificate_hint(tls_info)] if h] + transport.hints(settings),
-            "ssh_key_file": settings.ssh_key_file, "ssh": client_key(),
+            "ssh_key_file": settings.ssh_key_file, "ssh": client_key(), "ssh_source": settings.ssh_source,
         }
 
     def client_key() -> tuple[sshpush.ClientKey | None, str | None]:
@@ -841,6 +842,22 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
     def pin_form(host: str, port: int, host_key: str) -> str:
         return f"pin|{host}|{port}|{host_key}"
 
+    def setup_block(request: Request, user: str, receiver: str | None) -> str | None:
+        """The text to paste on a target; None while the receiving command or the client key
+        is missing (the page says which)."""
+        key = client_key()[0]
+        if key is None or not receiver:
+            return None
+        return sshsetup.block(user, receiver, key.public, settings.ssh_source,
+                              state.translator.t(lang_of(request), "targets.key.sender"))
+
+    def target_view(request: Request, sess, row: sshtargets.Row, *, status: int = 200, **ctx) -> HTMLResponse:
+        """One target: its values, the form and the setup block (of the stored values)."""
+        return render(request, "target_edit.html", {
+            "row": row, "problems": [], "block": setup_block(request, row.username, row.receiver),
+            "key": client_key()[0], "source": settings.ssh_source, "max_receiver": sshsetup.MAX_RECEIVER, **ctx},
+            sess=sess, status=status)
+
     def targets_view(request: Request, sess, *, form: sshtargets.Form | None = None,
                      checked: sshtargets.Checked | None = None, error: str | None = None,
                      notice: str | None = None, status: int = 200) -> HTMLResponse:
@@ -856,6 +873,7 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
         return render(request, "targets.html", {"pushes": pushes, "main": main,
             "rows": rows, "form": form or sshtargets.Form(), "checked": checked, "error": error, "notice": notice,
             "key": key, "key_error": key_error, "key_file": settings.ssh_key_file,
+            "source": settings.ssh_source, "max_receiver": sshsetup.MAX_RECEIVER,
             "max_targets": sshtargets.MAX_TARGETS}, sess=sess, status=status)
 
     @app.get("/targets", response_class=HTMLResponse)
@@ -869,7 +887,7 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
     @app.post("/targets/new", response_class=HTMLResponse)
     def target_new(request: Request, csrf_token: str = Form(""), name: str = Form(""), host: str = Form(""),
                    port: str = Form(""), username: str = Form(""), host_key: str = Form(""),
-                   push_default: str = Form(""), confirmed: str = Form("")):
+                   push_default: str = Form(""), confirmed: str = Form(""), receiver: str = Form("")):
         sess = current(request)
         if sess is None:
             return redirect("/login")
@@ -877,7 +895,7 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
                                                             csrf_token):
             return forbidden(request)
         form = sshtargets.Form(name[:300], host[:300], port[:10], username[:100], host_key[:16384],
-                               push_default == "1")
+                               push_default == "1", receiver[:1000])
         with engine.connect() as conn:
             checked = sshtargets.check(form, conn)
         if not checked.ok:
@@ -891,7 +909,8 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
             if sshpush.parse_host_key(scanned.host_key) is None:
                 return targets_view(request, sess, form=form, error="targets.err.scan_key", status=502)
             return render(request, "target_confirm.html", {
-                "form": form, "checked": checked, "scanned": scanned,
+                "form": form, "checked": checked, "scanned": scanned, "source": settings.ssh_source,
+                "block": setup_block(request, checked.username, checked.receiver),
                 "pin": state.csrf.make(binding, pin_form(checked.host, checked.port, scanned.host_key))}, sess=sess)
         if confirmed and not state.csrf.check(binding, pin_form(checked.host, checked.port, checked.host_key),
                                               confirmed):
@@ -1034,11 +1053,11 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
             row = sshtargets.get(conn, as_id(target_id)) if id_text(target_id) else None
         if row is None:
             return not_found(request)
-        return render(request, "target_edit.html", {"row": row, "problems": []}, sess=sess)
+        return target_view(request, sess, row)
 
     @app.post("/targets/{target_id}", response_class=HTMLResponse)
     def target_edit(request: Request, target_id: str, csrf_token: str = Form(""), name: str = Form(""),
-                    username: str = Form(""), push_default: str = Form("")):
+                    username: str = Form(""), push_default: str = Form(""), receiver: str = Form("")):
         sess = current(request)
         if sess is None:
             return redirect("/login")
@@ -1054,12 +1073,13 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
             clean, problems = sshtargets.check_name(name[:300], conn, own_id=row.id)
         user, more = sshtargets.check_user(username[:100])
         problems += more
-        if not problems and not sshtargets.edit(engine, row.id, clean, user, push_default == "1"):
+        command, more = sshsetup.check_receiver(receiver[:1000])
+        problems += more
+        if not problems and not sshtargets.edit(engine, row.id, clean, user, push_default == "1", command):
             problems = [certcheck.Problem("targets.err.name_taken", {"name": clean})]
         if problems:
-            return render(request, "target_edit.html", {"row": row, "problems": problems, "name": name[:300],
-                                                         "username": username[:100],
-                                                         "push_default": push_default == "1"}, sess=sess, status=400)
+            return target_view(request, sess, row, status=400, problems=problems, name=name[:300],
+                               username=username[:100], push_default=push_default == "1", receiver=receiver[:1000])
         return redirect("/targets?done=saved")
 
     @app.post("/targets/{target_id}/delete", response_class=HTMLResponse)
@@ -1077,8 +1097,7 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
         if row is None:
             return not_found(request)
         if sure != "1":
-            return render(request, "target_edit.html", {"row": row, "problems": [],
-                                                         "delete_error": True}, sess=sess, status=400)
+            return target_view(request, sess, row, status=400, delete_error=True)
         sshtargets.remove(engine, row.id)
         log.info("SSH target %r removed by %s", row.name, sess[1].name)
         return redirect("/targets?done=removed")
