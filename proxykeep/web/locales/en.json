@@ -735,5 +735,7 @@
   "targets.setup.no_source": "SSH_SOURCE is not set: enter the address ProxyKeep connects from after from= before running the block (behind Docker's NAT the address of the Docker host), or set SSH_SOURCE. Until then the block changes nothing.",
   "targets.setup.no_key": "Without a client key there is no setup block.",
   "targets.setup.no_receiver": "Enter the receiving command above and save; then the setup block for this target is shown here.",
-  "connection.ssh_source": "Comes from"
+  "connection.ssh_source": "Comes from",
+  "targets.setup.install": "First install the receiver: paste this on the target as root and press Enter (needs curl and Python 3.9 or newer). It fetches proxykeep-receive of this version, checks its SHA-256 and writes settings to fill in.",
+  "targets.setup.conf": "Then enter the paths, owner and reload command in /etc/proxykeep-receive.conf and run proxykeep-receive --check."
 }

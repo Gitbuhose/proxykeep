@@ -49,7 +49,7 @@
   <div class="card-header fw-semibold">{{ t('targets.setup.title') }}</div>
   <div class="card-body small">
     {% if block %}
-    {{ setup_block(block, source) }}
+    {{ setup_block(block, source, install) }}
     {% elif not key %}
     <p class="mb-0 text-warning-emphasis">{{ t('targets.setup.no_key') }} <a href="/targets#client-key">{{ t('targets.key.title') }}</a></p>
     {% else %}

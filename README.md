@@ -132,6 +132,17 @@ a forced command (contract in `docs/design.md`, "Stage 3b").
   `proxykeep`), leaving all others alone. It asks nothing and can run again, for example
   after a new client key. It changes nothing while the receiving command is not installed,
   and without `SSH_SOURCE` until the address has been entered in the block.
+- **Receiver:** a service that has no receiving command of its own uses
+  [`receiver/proxykeep-receive`](receiver/proxykeep-receive): one file for the target, Python
+  3.9 or newer and nothing else. The target's page shows a block that installs the file of
+  your version (checked against its SHA-256) and writes `/etc/proxykeep-receive.conf`; enter
+  where certificate and key go, owner and modes, the names it must cover and the reload
+  command, then run `proxykeep-receive --check`. It checks what arrives (key, chain, dates,
+  names, not older than the installed one), replaces the files, keeps the previous ones as
+  `*.prev` and runs the reload. If the reload fails the new files stay, the answer is red,
+  and pushing again runs the reload again. A certificate that ends before the installed one
+  is refused (except a self-signed placeholder); by hand
+  `cat fullchain.pem privkey.pem | proxykeep-receive --force` installs it.
 - **Targets:** name, address, port, user and the host key. Left empty, ProxyKeep reads
   the host key the target presents and shows its fingerprint to confirm; or paste the
   key from `/etc/ssh/ssh_host_*_key.pub`. Afterwards any other host key is refused.
