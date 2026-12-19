@@ -1,16 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Follow the system's light or dark setting. Loaded in <head> so the page never flashes.
-(function () {
-  "use strict";
-  var media = window.matchMedia ? window.matchMedia("(prefers-color-scheme: dark)") : null;
-  function apply() {
-    document.documentElement.setAttribute("data-bs-theme", media && media.matches ? "dark" : "light");
-  }
-  apply();
-  if (media && media.addEventListener) {
-    media.addEventListener("change", apply);
-  }
-})();
+// Light or dark comes from the chosen theme; the server sets it on <html>.
 
 // Filters on the read-only pages. A [data-pk-filter-group] holds buttons
 // [data-pk-filter="name"], an optional search field [data-pk-search] and table rows

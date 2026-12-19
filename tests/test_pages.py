@@ -152,8 +152,8 @@ def test_nothing_secret_reaches_a_page(site, caplog):
 def test_overview_in_each_theme(site):
     c, npm, _, _ = site
     html = c.get("/").text                                     # blueprint: the way of a request
-    assert 'id="pk-path-title">Way of a request' in html and "No targets set up." in html
-    assert "domains in NPM" in html and "pk-ring" not in html and "pk-band" not in html
+    assert 'id="pk-path-title">Path of a request' in html and "No targets set up." in html
+    assert "domain(s) in NPM" in html and "pk-ring" not in html and "pk-band" not in html
     c.cookies.set("pk_theme", "vault")                         # vault: the certificate as a ring
     html = c.get("/").text
     ring = re.search(r'stroke-dasharray="(\d+\.\d) 264"', html)
@@ -170,6 +170,40 @@ def test_overview_in_each_theme(site):
             h["meta"]["nginx_online"] = True
     html = c.get("/").text
     assert '<a class="pk-band mb-4" href="/dns#cat-loop">' in html
+
+
+def test_overview_counts_targets_like_the_targets_page(site):
+    from proxykeep import certs, sshtargets
+    c, npm, _, _ = site
+    main = certs.read(next(x for x in npm.certs if x["id"] == 26)["meta"]["certificate"])
+    engine = c.app.state.pk.engine
+    key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl"
+    ids = {}
+    for name in ("same", "newer", "older", "never"):
+        ids[name] = sshtargets.add(engine, sshtargets.Checked(name=name, host="192.0.2.30", username="root"), key, True)
+    sshtargets.record_answer(engine, ids["same"], main.not_after, "a" * 64)
+    sshtargets.record_answer(engine, ids["newer"], main.not_after + timedelta(days=30), "b" * 64)
+    sshtargets.record_answer(engine, ids["older"], main.not_after - timedelta(days=1), "c" * 64)
+    html = c.get("/").text
+    assert "2 of 4 have the current certificate" in html                 # same and newer
+    assert '<div class="pk-figure">4</div>' in html
+    older = re.findall(r'data-pk-older="(\d+)"', c.get("/targets").text)
+    assert sorted(older) == sorted([str(ids["older"]), str(ids["never"])])   # the other two
+
+
+def test_overview_with_an_expired_main_certificate(settings_factory):
+    from certgen import leaf, pem
+    from fakes.npm import FakeNpm
+    npm = FakeNpm()
+    npm.cert(5, "old", pem(leaf(("app.example.org",), days_left=-3)), domains=("app.example.org",))
+    npm.host(1, ["app.example.org"], cert=5)
+    c = make_client(settings_factory(**_env(DNS_PROVIDER="none")), npm_transport=npm.transport())
+    setup_account(c)
+    for theme in ("blueprint", "vault", "stamp"):
+        c.cookies.set("pk_theme", theme)
+        html = c.get("/").text
+        assert '<div class="pk-figure pk-figure-word pk-txt-danger">expired</div>' in html, theme
+        assert "pk-ring-fg" not in html, theme                              # an empty ring, no stroke
 
 
 def test_npm_down_the_pages_still_work(site):

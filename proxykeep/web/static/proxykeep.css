@@ -2,10 +2,9 @@
 /* Three themes (proxykeep/web/theme.py), chosen with <html data-pk-theme="…">:
    blueprint (light, navy and blue on a grid), vault (dark, graphite and brass, side bar),
    stamp (white, black and one signal orange). Fonts are local (SIL OFL, see fonts/OFL-*.txt);
-   a browser only loads the ones the chosen theme uses. */
+   a browser only loads the ones the chosen theme uses. Bricolage Grotesque in fonts/ is for
+   tools/brand.py (logo), not for the pages. */
 
-@font-face { font-family: "Bricolage Grotesque"; font-weight: 700; font-style: normal; font-display: swap;
-  src: url("fonts/bricolage-grotesque-latin-700-normal.woff2") format("woff2"); }
 @font-face { font-family: "Space Grotesk"; font-weight: 400; font-display: swap;
   src: url("fonts/space-grotesk-latin-400-normal.woff2") format("woff2"); }
 @font-face { font-family: "Space Grotesk"; font-weight: 500; font-display: swap;
@@ -42,6 +41,7 @@
 /* ---- theme values ------------------------------------------------------------------------ */
 
 [data-pk-theme="blueprint"] {
+  color-scheme: light;
   --pk-accent: #1D4ED8; --pk-accent-hover: #1E3A8A; --pk-accent-ink: #fff; --pk-focus: rgba(29, 78, 216, .3);
   --pk-head: "Space Grotesk", system-ui, sans-serif; --pk-figure-weight: 700;
   --pk-ok: #166534; --pk-warn: #C2410C; --pk-danger: #B91C1C; --pk-info: #1D4ED8; --pk-muted: #52637A; --pk-target: #0B2545;
@@ -57,6 +57,7 @@
   --bs-link-hover-color: #1E3A8A; --bs-link-hover-color-rgb: 30, 58, 138;
 }
 [data-pk-theme="vault"] {
+  color-scheme: dark;
   --pk-accent: #D4A84B; --pk-accent-hover: #E9C77A; --pk-accent-ink: #1A1406; --pk-focus: rgba(212, 168, 75, .35);
   --pk-head: "IBM Plex Sans", system-ui, sans-serif; --pk-figure-weight: 600;
   --pk-txt-ok: #7FD394; --pk-txt-warn: #F0B65A; --pk-txt-danger: #F2857A;
@@ -71,6 +72,7 @@
   --bs-link-hover-color: #E9C77A; --bs-link-hover-color-rgb: 233, 199, 122;
 }
 [data-pk-theme="stamp"] {
+  color-scheme: light;
   --pk-accent: #C2410C; --pk-accent-hover: #111; --pk-accent-ink: #fff; --pk-focus: rgba(194, 65, 12, .3);
   --pk-head: "Archivo", system-ui, sans-serif; --pk-figure-weight: 900;
   --pk-txt-ok: #166534; --pk-txt-warn: #9A3412; --pk-txt-danger: #C2410C;
@@ -144,30 +146,32 @@ h1, h2, h3, .pk-brand, .pk-figure { font-family: var(--pk-head); }
 .pk-card-title { color: inherit; font-family: inherit; }
 .pk-figure { font-size: 2.6rem; font-weight: var(--pk-figure-weight); line-height: 1; margin-top: .5rem;
              font-variant-numeric: tabular-nums; }
+.pk-figure.pk-figure-word { font-size: 1.6rem; letter-spacing: 0; overflow-wrap: normal; }
 .pk-figure-unit { font-size: .875rem; color: var(--bs-secondary-color); margin-top: .25rem; }
 .pk-ring { float: right; width: 6rem; height: 6rem; margin: .25rem 0 .25rem .75rem; }
 .pk-ring circle { fill: none; stroke-width: 9; }
 .pk-ring-bg { stroke: var(--bs-border-color); }
-.pk-ring-fg { stroke: var(--pk-accent); stroke-linecap: round; }
+.pk-ring-fg { stroke: var(--pk-accent); }
 .pk-ring-warn .pk-ring-fg { stroke: var(--pk-txt-warn); }
 .pk-ring-danger .pk-ring-fg { stroke: var(--pk-txt-danger); }
 
 /* the way of a request (blueprint) */
-.pk-path-list { list-style: none; margin: 0; display: flex; flex-wrap: wrap; align-items: center; row-gap: 1rem; }
-.pk-node { flex: 0 1 14rem; min-width: 0; display: flex; flex-direction: column; gap: .2rem; padding: .75rem 1rem;
+.pk-path-list { list-style: none; margin: 0; display: flex; flex-wrap: nowrap; align-items: center; }
+.pk-node { flex: 1 1 0; min-width: 0; display: flex; flex-direction: column; gap: .2rem; padding: .75rem 1rem;
            border: 1.5px solid #9DB3D1; border-radius: .375rem; background: #F7FAFD; }
 .pk-node-dns { border-color: #1D4ED8; background: #EEF3FF; }
 .pk-node-main { border: 2px solid #0B2545; background: #fff; }
 .pk-node-k { font-size: .75rem; color: var(--bs-secondary-color); }
 .pk-node-v { font-size: 1.4rem; font-weight: 700; line-height: 1.2; }
+.pk-node-v.font-monospace { font-size: 1.05rem; }
 .pk-node-v small { font-size: .85rem; font-weight: 500; }
 .pk-node-s { font-size: .85rem; }
-.pk-wire { flex: 1 1 3rem; min-width: 3rem; display: flex; flex-direction: column; align-items: center; gap: .2rem;
+.pk-wire { flex: 0 0 4.5rem; display: flex; flex-direction: column; align-items: center; gap: .2rem;
            font-size: .7rem; color: var(--bs-secondary-color); padding: 0 .25rem; overflow: hidden; }
 .pk-wire span { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .pk-wire::after { content: ""; display: block; width: 100%; border-top: 2px solid #1D4ED8; }
 .pk-wire-ssh::after { border-top-style: dashed; }
-@media (max-width: 767.98px) {      /* narrow: top to bottom, the wires vertical */
+@media (max-width: 991.98px) {      /* narrow: top to bottom, the wires vertical */
   .pk-path-list { flex-direction: column; align-items: stretch; padding-left: 1rem; }
   .pk-node { flex: none; }
   .pk-wire { flex: none; flex-direction: row; justify-content: flex-start; min-height: 1.75rem; padding: 0 0 0 1.5rem;
@@ -227,14 +231,20 @@ h1, h2, h3, .pk-brand, .pk-figure { font-family: var(--pk-head); }
 [data-pk-theme="vault"] .pk-lvl-info { background: #15233A; color: #8CB8E8; border-color: #2F4A68; }
 [data-pk-theme="vault"] .pk-lvl-muted, [data-pk-theme="vault"] .pk-state-unknown { background: #24282D; color: #C3C7CC; border-color: #3A3F45; }
 [data-pk-theme="vault"] .pk-lvl-target { background: #2A2519; color: #F1D58F; border-color: #4A3D1E; }
+[data-pk-theme="vault"] .form-check-input:checked[type=checkbox] {
+  --bs-form-check-bg-image: url("data:image/svg+xml,%3csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20'%3e%3cpath fill='none' stroke='%231A1406' stroke-linecap='round' stroke-linejoin='round' stroke-width='3' d='m6 10 3 3 6-6'/%3e%3c/svg%3e"); }
+[data-pk-theme="vault"] .form-check-input:checked[type=radio] {
+  --bs-form-check-bg-image: url("data:image/svg+xml,%3csvg xmlns='http://www.w3.org/2000/svg' viewBox='-4 -4 8 8'%3e%3ccircle r='2' fill='%231A1406'/%3e%3c/svg%3e"); }
+[data-pk-theme="vault"] .text-bg-light { background-color: #24282D !important; color: #C3C7CC !important; }
 [data-pk-theme="vault"] .pk-title { font-size: 1.9rem; font-weight: 600; }
 /* from 992 px the menu is a side bar; below it stays on top */
 @media (min-width: 992px) {
   [data-pk-theme="vault"] body { display: grid; grid-template-columns: 15rem minmax(0, 1fr); grid-template-rows: 1fr auto;
                                  min-height: 100vh; }
-  [data-pk-theme="vault"] .pk-top { grid-column: 1; grid-row: 1 / 3; align-items: stretch; padding: 1.5rem 0;
+  [data-pk-theme="vault"] .pk-top { grid-column: 1; grid-row: 1 / 3; align-self: start; align-items: stretch;
+                                    position: sticky; top: 0; height: 100vh; overflow-y: auto; padding: 1.5rem 0;
                                     border-bottom: 0 !important; border-right: 1px solid #262A2F; }
-  [data-pk-theme="vault"] .pk-top > .container { flex-direction: column; flex-wrap: nowrap !important; align-items: stretch;
+  [data-pk-theme="vault"] .pk-top > .container { min-height: 100%; flex-direction: column; flex-wrap: nowrap !important; align-items: stretch;
                                                  justify-content: flex-start; gap: 1.5rem; max-width: none; padding: 0 1rem; }
   [data-pk-theme="vault"] .pk-brand { margin: 0 .5rem; }
   [data-pk-theme="vault"] .pk-nav { order: 1; width: auto; flex-direction: column; flex-wrap: nowrap !important;
@@ -279,4 +289,5 @@ h1, h2, h3, .pk-brand, .pk-figure { font-family: var(--pk-head); }
 [data-pk-theme="stamp"] .pk-lvl-info { background: #fff; color: #111; border-color: #111; }
 [data-pk-theme="stamp"] .pk-lvl-muted, [data-pk-theme="stamp"] .pk-state-unknown { background: #fff; color: #4A4A4A; border-color: #8A8A8A; }
 [data-pk-theme="stamp"] .pk-lvl-target { background: #111; color: #fff; }
+[data-pk-theme="stamp"] .pk-lang { text-decoration: underline; }
 [data-pk-theme="stamp"] .alert { border-width: 0 0 0 0; border-top: 1px solid #111; border-bottom: 1px solid #111; }

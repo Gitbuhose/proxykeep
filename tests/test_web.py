@@ -219,7 +219,7 @@ def test_static_files_and_logo(settings_factory):
     # every font the stylesheet names is shipped
     css = c.get("/static/proxykeep.css").text
     fonts = re.findall(r'url\("(fonts/[^"]+)"\)', css)
-    assert len(fonts) == 17
+    assert len(fonts) == 16
     for path in fonts:
         r = c.get("/static/" + path)
         assert r.status_code == 200 and r.content[:4] == b"wOF2", path
@@ -260,6 +260,17 @@ def test_theme_switch(settings_factory):
         assert c.get("/theme/vault", params={"next": evil}).headers["location"] == "/"
     c.cookies.set("pk_lang", "de")
     assert ">Tresor</a>" in c.get("/setup").text
+
+
+def test_theme_cookie_is_secure_over_https(settings_factory):
+    c = make_client(settings_factory(COOKIE_SECURE="true"))
+    assert "Secure" in c.get("/theme/stamp").headers["set-cookie"]
+
+
+def test_light_or_dark_comes_only_from_the_theme(settings_factory):
+    # the script must not overwrite the server's data-bs-theme with the system setting
+    js = make_client(settings_factory()).get("/static/proxykeep.js").text
+    assert "data-bs-theme" not in js and "prefers-color-scheme" not in js
 
 
 def test_unknown_language_sets_nothing(settings_factory):

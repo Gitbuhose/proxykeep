@@ -9,7 +9,8 @@
 {{ source_errors(inv) }}
 {% set main = inv.main_cert %}
 {% set left = main.days_left(now) if main and main.not_after else none %}
-{% set current = (targets | selectattr('last_not_after', 'equalto', main.not_after) | list | length) if main and main.not_after else 0 %}
+{# same rule as the targets page: not older than the certificate in use #}
+{% set current = (targets | selectattr('last_not_after') | selectattr('last_not_after', 'ge', main.not_after) | list | length) if main and main.not_after else 0 %}
 {% set urgent = findings | selectattr('level', 'equalto', 'danger') | first %}
 
 {% if theme == 'blueprint' and inv.npm_ok %}
@@ -19,7 +20,7 @@
   <ol class="card-body pk-path-list">
     <li class="pk-node">
       <span class="pk-node-k">{{ t('overview.path.names') }}</span>
-      <span class="pk-node-v font-monospace text-break">{% if domains %}*.{{ domains[0] }}{% if domains | length > 1 %} +{{ domains | length - 1 }}{% endif %}{% else %}–{% endif %}</span>
+      <span class="pk-node-v font-monospace text-break">{% if domains %}{{ domains[0] }}{% if domains | length > 1 %} +{{ domains | length - 1 }}{% endif %}{% else %}–{% endif %}</span>
       <span class="pk-node-s">{{ t('overview.path.domains', count=inv.hosts | map(attribute='host.domains') | map('length') | sum) }}</span>
     </li>
     <li class="pk-wire" aria-hidden="true"><span>{{ t('overview.path.rewrite') }}</span></li>
@@ -33,11 +34,11 @@
       <span class="pk-node-s">{{ t('overview.dns_off') if dns_provider == 'none' else t('overview.dns_needs_both') }}</span>
       {% endif %}
     </li>
-    <li class="pk-wire" aria-hidden="true"><span class="font-monospace">{{ rewrite_target or 'NPM' }}</span></li>
+    <li class="pk-wire" aria-hidden="true"><span>NPM</span></li>
     <li class="pk-node pk-node-main">
-      <span class="pk-node-k">Nginx Proxy Manager</span>
+      <span class="pk-node-k">Nginx Proxy Manager{% if rewrite_target %} · <span class="font-monospace text-break">{{ rewrite_target }}</span>{% endif %}</span>
       <span class="pk-node-v">{{ inv.hosts | length }} <small>{{ t('overview.hosts') }}</small></span>
-      <span class="pk-node-s">{% if left is not none %}<span class="pk-txt-{{ light(left) }} fw-semibold">{{ t('cert.days', count=left) if left >= 0 else t('cert.expired') }}</span> · {{ t('overview.cert_hosts', used=main.hosts, total=inv.hosts | length) }}{% else %}{{ t('overview.no_cert') }}{% endif %}</span>
+      <span class="pk-node-s">{% if left is not none %}<span class="pk-txt-{{ light(left) }} fw-semibold">{{ t('cert.days', count=left) if left >= 0 else t('cert.expired') }}</span> · {{ t('overview.cert_hosts', used=main.hosts, total=inv.hosts | length) }}{% elif main %}{{ t('overview.cert_unreadable', name=main.npm.name) }}{% else %}{{ t('overview.no_cert') }}{% endif %}</span>
     </li>
     <li class="pk-wire pk-wire-ssh" aria-hidden="true"><span>SSH</span></li>
     <li class="pk-node">
@@ -67,10 +68,10 @@
         {# ring: the share of the validity still ahead (circumference of r=42 is about 264) #}
         <svg class="pk-ring pk-ring-{{ light(left) }}" viewBox="0 0 100 100" width="112" height="112" aria-hidden="true">
           <circle class="pk-ring-bg" cx="50" cy="50" r="42"/>
-          <circle class="pk-ring-fg" cx="50" cy="50" r="42" stroke-dasharray="{{ '%.1f' | format(share * 263.9) }} 264" transform="rotate(-90 50 50)"/>
+          {% if share > 0 %}<circle class="pk-ring-fg" cx="50" cy="50" r="42" stroke-dasharray="{{ '%.1f' | format(share * 263.9) }} 264" transform="rotate(-90 50 50)"/>{% endif %}
         </svg>
         {% endif %}
-        <div class="pk-figure pk-txt-{{ light(left) }}">{% if left >= 0 %}{{ left }}{% else %}{{ t('cert.expired') }}{% endif %}</div>
+        {% if left >= 0 %}<div class="pk-figure pk-txt-{{ light(left) }}">{{ left }}</div>{% else %}<div class="pk-figure pk-figure-word pk-txt-danger">{{ t('cert.expired') }}</div>{% endif %}
         {% if left >= 0 %}<div class="pk-figure-unit">{{ t('overview.days_left') }}{% if main.from_npm %} · <span title="{{ t('cert.from_npm_help') }}">{{ t('cert.from_npm') }}</span>{% endif %}</div>{% endif %}
         <div class="mt-2">{{ t('overview.valid_until', date=fmt_date(main.not_after)) }}</div>
         <div class="small text-body-secondary text-break">{{ main.npm.name }}{% if main.info %} · {{ main.info.issuer }}{% endif %}</div>

@@ -745,10 +745,10 @@
   "overview.days_left": "Tage übrig",
   "overview.path": "Weg einer Anfrage",
   "overview.path.names": "Namen",
-  "overview.path.domains": "{count} Domains im NPM",
+  "overview.path.domains": "{count} Domain(s) im NPM",
   "overview.path.rewrite": "Rewrite",
   "overview.path.ok": "{count} intern ✓",
   "overview.path.check": "{count} prüfen",
-  "overview.targets_current": "{current} von {total} haben das Zertifikat im Einsatz",
+  "overview.targets_current": "{current} von {total} haben das aktuelle Zertifikat",
   "overview.targets_none": "Keine Ziele eingerichtet."
 }
