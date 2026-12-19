@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import logging
 import os
+import select
 import socket
 import time
 
@@ -486,6 +487,17 @@ def test_resolve_keeps_addresses():
     assert set(sshpush.resolve("localhost", 22, 5)) <= {"127.0.0.1", "::1"}
 
 
+REAL_GETADDRINFO = socket.getaddrinfo
+
+
+def only_for(name, answer):
+    """A getaddrinfo that makes up the addresses of one name and asks the real one for the rest:
+    asyncssh 2.25 looks up the addresses it is given itself (with `family=`)."""
+    def fake(host, port, *args, **kwargs):
+        return answer(port) if host == name else REAL_GETADDRINFO(host, port, *args, **kwargs)
+    return fake
+
+
 def test_resolve_puts_ipv4_first(monkeypatch):
     def fake(host, port, type=0):  # noqa: A002
         return [(socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("2001:db8::45", port, 0, 0)),
@@ -497,9 +509,8 @@ def test_resolve_puts_ipv4_first(monkeypatch):
 
 def test_push_tries_the_next_address(rec, payload, monkeypatch):
     """The first address has no SSH server (refused): the second one is used."""
-    def fake(host, port, type=0):  # noqa: A002
-        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.2", port)),
-                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", port))]
+    fake = only_for("ck.example.org", lambda port: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.2", port)),
+                                                    (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", port))])
     monkeypatch.setattr(sshpush.socket, "getaddrinfo", fake)
     t = rec.target()
     t = sshpush.Target(t.name, "ck.example.org", t.port, t.user, t.host_key)
@@ -654,15 +665,17 @@ def test_connect_budget_covers_all_addresses(monkeypatch, payload):
     try:
         ports = [port]
 
-        def fake(host, port, type=0):  # noqa: A002
-            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (f"127.0.0.{i + 1}", port)) for i in range(4)]
+        fake = only_for("ck.example.org", lambda port: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", (f"127.0.0.{i + 1}", port)) for i in range(4)])
         monkeypatch.setattr(sshpush.socket, "getaddrinfo", fake)
         key = asyncssh.generate_private_key("ssh-ed25519")
         line = key.export_public_key().decode().split()
         t = sshpush.Target("x", "ck.example.org", ports[0], "root", f"{line[0]} {line[1]}")
         start = time.monotonic()
         o = sshpush.push(t, sshpush.ClientKey(key, "", ""), payload)
-        assert o.kind == "unreachable" and time.monotonic() - start < 2.5
+        took = time.monotonic() - start
+        assert o.kind == "unreachable" and 0.9 <= took < 2.5          # it waited on the silent addresses
+        assert select.select([first], [], [], 0)[0]                    # and connected to the first one
         start = time.monotonic()
         assert sshpush.scan_host_key("ck.example.org", ports[0]) is None
         assert time.monotonic() - start < 2.5
