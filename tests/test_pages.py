@@ -151,7 +151,7 @@ def test_nothing_secret_reaches_a_page(site, caplog):
 
 def test_overview_in_each_theme(site):
     c, npm, _, _ = site
-    html = c.get("/").text                                     # blueprint: the way of a request
+    html = c.get("/").text                                     # blueprint: the path of a request
     assert 'id="pk-path-title">Path of a request' in html and "No targets set up." in html
     assert "domain(s) in NPM" in html and "pk-ring" not in html and "pk-band" not in html
     c.cookies.set("pk_theme", "vault")                         # vault: the certificate as a ring
@@ -204,6 +204,17 @@ def test_overview_with_an_expired_main_certificate(settings_factory):
         html = c.get("/").text
         assert '<div class="pk-figure pk-figure-word pk-txt-danger">expired</div>' in html, theme
         assert "pk-ring-fg" not in html, theme                              # an empty ring, no stroke
+
+
+def test_path_names_an_unreadable_main_certificate(settings_factory):
+    from fakes.npm import FakeNpm
+    npm = FakeNpm()
+    npm.cert(1, "broken", "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----", domains=("app.example.org",))
+    npm.host(1, ["app.example.org"], cert=1)
+    c = make_client(settings_factory(**_env(DNS_PROVIDER="none")), npm_transport=npm.transport())
+    setup_account(c)
+    html = c.get("/").text
+    assert 'pk-node-s">broken: certificate cannot be read' in html and "No certificate in use" not in html
 
 
 def test_npm_down_the_pages_still_work(site):

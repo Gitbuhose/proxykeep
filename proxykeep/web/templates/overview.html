@@ -14,7 +14,7 @@
 {% set urgent = findings | selectattr('level', 'equalto', 'danger') | first %}
 
 {% if theme == 'blueprint' and inv.npm_ok %}
-{# the way of a request: name -> DNS rewrite -> NPM -> targets that get the certificate #}
+{# the path of a request: name -> DNS rewrite -> NPM -> targets that get the certificate #}
 <section class="card mb-4 pk-path" aria-labelledby="pk-path-title">
   <div class="card-header"><h2 class="pk-card-title m-0" id="pk-path-title">{{ t('overview.path') }}</h2></div>
   <ol class="card-body pk-path-list">

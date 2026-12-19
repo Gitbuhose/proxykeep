@@ -99,12 +99,27 @@ h1, h2, h3, .pk-brand, .pk-figure { font-family: var(--pk-head); }
   --bs-btn-disabled-color: var(--pk-accent-ink); --bs-btn-disabled-bg: var(--pk-accent);
   --bs-btn-disabled-border-color: var(--pk-accent);
 }
+.btn-outline-primary {
+  --bs-btn-color: var(--pk-accent); --bs-btn-border-color: var(--pk-accent);
+  --bs-btn-hover-color: var(--pk-accent-ink); --bs-btn-hover-bg: var(--pk-accent); --bs-btn-hover-border-color: var(--pk-accent);
+  --bs-btn-active-color: var(--pk-accent-ink); --bs-btn-active-bg: var(--pk-accent); --bs-btn-active-border-color: var(--pk-accent);
+  --bs-btn-disabled-color: var(--pk-accent); --bs-btn-disabled-border-color: var(--pk-accent);
+}
+[data-pk-theme="blueprint"] .btn-outline-secondary { --bs-btn-color: #3E5A7E; --bs-btn-border-color: #3E5A7E; }
+[data-pk-theme="blueprint"] .btn-outline-danger { --bs-btn-color: #B91C1C; --bs-btn-border-color: #B91C1C; }
+[data-pk-theme="vault"] .btn-outline-secondary { --bs-btn-color: #C3C7CC; --bs-btn-border-color: #5A6068;
+  --bs-btn-hover-color: #101214; --bs-btn-hover-bg: #C3C7CC; --bs-btn-hover-border-color: #C3C7CC;
+  --bs-btn-active-color: #101214; --bs-btn-active-bg: #C3C7CC; --bs-btn-active-border-color: #C3C7CC; }
+[data-pk-theme="vault"] .btn-outline-danger { --bs-btn-color: #F2857A; --bs-btn-border-color: #F2857A;
+  --bs-btn-hover-color: #101214; --bs-btn-hover-bg: #F2857A; --bs-btn-hover-border-color: #F2857A; }
+[data-pk-theme="stamp"] .btn-outline-secondary { --bs-btn-color: #111; --bs-btn-border-color: #111; }
 [data-pk-theme="vault"] .btn-primary { --bs-btn-hover-color: var(--pk-accent-ink); --bs-btn-active-color: var(--pk-accent-ink); }
 .form-control:focus, .form-select:focus, .form-check-input:focus { border-color: var(--pk-accent); box-shadow: 0 0 0 .25rem var(--pk-focus); }
 .form-check-input:checked { background-color: var(--pk-accent); border-color: var(--pk-accent); }
 
 /* Navigation: below 1200 px the links get a line of their own under brand and account and
-   wrap there; from 1200 px everything fits in one line (measured with the German labels).
+   wrap there; from 1200 px everything fits in one line (measured with the German labels;
+   Stamp's bigger brand and numbered links need 1400 px, below that its account wraps).
    The DOM keeps the wide order (brand, links, account), so below 1200 px the tab order
    reaches the links before the account – accepted, the two lines are clearly apart. */
 .pk-account { order: 2; }
@@ -155,7 +170,7 @@ h1, h2, h3, .pk-brand, .pk-figure { font-family: var(--pk-head); }
 .pk-ring-warn .pk-ring-fg { stroke: var(--pk-txt-warn); }
 .pk-ring-danger .pk-ring-fg { stroke: var(--pk-txt-danger); }
 
-/* the way of a request (blueprint) */
+/* the path of a request (blueprint) */
 .pk-path-list { list-style: none; margin: 0; display: flex; flex-wrap: nowrap; align-items: center; }
 .pk-node { flex: 1 1 0; min-width: 0; display: flex; flex-direction: column; gap: .2rem; padding: .75rem 1rem;
            border: 1.5px solid #9DB3D1; border-radius: .375rem; background: #F7FAFD; }
@@ -171,7 +186,7 @@ h1, h2, h3, .pk-brand, .pk-figure { font-family: var(--pk-head); }
 .pk-wire span { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .pk-wire::after { content: ""; display: block; width: 100%; border-top: 2px solid #1D4ED8; }
 .pk-wire-ssh::after { border-top-style: dashed; }
-@media (max-width: 991.98px) {      /* narrow: top to bottom, the wires vertical */
+@media (max-width: 1199.98px) {     /* narrower: top to bottom, the wires vertical */
   .pk-path-list { flex-direction: column; align-items: stretch; padding-left: 1rem; }
   .pk-node { flex: none; }
   .pk-wire { flex: none; flex-direction: row; justify-content: flex-start; min-height: 1.75rem; padding: 0 0 0 1.5rem;
@@ -281,6 +296,7 @@ h1, h2, h3, .pk-brand, .pk-figure { font-family: var(--pk-head); }
 [data-pk-theme="stamp"] .list-group { --bs-list-group-bg: transparent; --bs-list-group-border-color: #111; }
 [data-pk-theme="stamp"] .pk-tiles .card { border-top-width: 4px; }
 [data-pk-theme="stamp"] .pk-figure { font-size: 4.5rem; letter-spacing: -.04em; }
+[data-pk-theme="stamp"] .pk-figure.pk-figure-word { font-size: 2.25rem; letter-spacing: -.02em; }
 [data-pk-theme="stamp"] .table { --bs-table-border-color: #111; }
 [data-pk-theme="stamp"] .badge { font-weight: 600; border: 1px solid transparent; }
 [data-pk-theme="stamp"] .pk-lvl-ok, [data-pk-theme="stamp"] .pk-state-ok { background: #fff; color: #166534; border-color: #166534; }
