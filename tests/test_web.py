@@ -268,7 +268,7 @@ def test_theme_cookie_is_secure_with_cookie_secure_true(settings_factory):
 
 
 def test_stylesheet_theme_rules(settings_factory):
-    # cheap guards for rules a browser would show wrong, not a test can render
+    # cheap guards for rules that only a browser shows, so no test can render them
     css = make_client(settings_factory()).get("/static/proxykeep.css").text
     for theme, scheme in (("blueprint", "light"), ("vault", "dark"), ("stamp", "light")):
         block = css.split(f'[data-pk-theme="{theme}"] {{', 1)[1].split("}", 1)[0]

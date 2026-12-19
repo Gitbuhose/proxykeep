@@ -105,14 +105,21 @@ h1, h2, h3, .pk-brand, .pk-figure { font-family: var(--pk-head); }
   --bs-btn-active-color: var(--pk-accent-ink); --bs-btn-active-bg: var(--pk-accent); --bs-btn-active-border-color: var(--pk-accent);
   --bs-btn-disabled-color: var(--pk-accent); --bs-btn-disabled-border-color: var(--pk-accent);
 }
-[data-pk-theme="blueprint"] .btn-outline-secondary { --bs-btn-color: #3E5A7E; --bs-btn-border-color: #3E5A7E; }
+[data-pk-theme="blueprint"] .btn-outline-secondary { --bs-btn-color: #3E5A7E; --bs-btn-border-color: #3E5A7E;
+  --bs-btn-hover-color: #fff; --bs-btn-hover-bg: #3E5A7E; --bs-btn-hover-border-color: #3E5A7E;
+  --bs-btn-active-color: #fff; --bs-btn-active-bg: #3E5A7E; --bs-btn-active-border-color: #3E5A7E; }
 [data-pk-theme="blueprint"] .btn-outline-danger { --bs-btn-color: #B91C1C; --bs-btn-border-color: #B91C1C; }
-[data-pk-theme="vault"] .btn-outline-secondary { --bs-btn-color: #C3C7CC; --bs-btn-border-color: #5A6068;
+[data-pk-theme="vault"] .btn-outline-secondary { --bs-btn-color: #C3C7CC; --bs-btn-border-color: #6B727B;
   --bs-btn-hover-color: #101214; --bs-btn-hover-bg: #C3C7CC; --bs-btn-hover-border-color: #C3C7CC;
   --bs-btn-active-color: #101214; --bs-btn-active-bg: #C3C7CC; --bs-btn-active-border-color: #C3C7CC; }
 [data-pk-theme="vault"] .btn-outline-danger { --bs-btn-color: #F2857A; --bs-btn-border-color: #F2857A;
-  --bs-btn-hover-color: #101214; --bs-btn-hover-bg: #F2857A; --bs-btn-hover-border-color: #F2857A; }
-[data-pk-theme="stamp"] .btn-outline-secondary { --bs-btn-color: #111; --bs-btn-border-color: #111; }
+  --bs-btn-hover-color: #101214; --bs-btn-hover-bg: #F2857A; --bs-btn-hover-border-color: #F2857A;
+  --bs-btn-active-color: #101214; --bs-btn-active-bg: #F2857A; --bs-btn-active-border-color: #F2857A;
+  --bs-btn-disabled-color: #F2857A; --bs-btn-disabled-border-color: #F2857A; }
+[data-pk-theme="stamp"] .btn-outline-secondary { --bs-btn-color: #111; --bs-btn-border-color: #111;
+  --bs-btn-hover-color: #fff; --bs-btn-hover-bg: #111; --bs-btn-hover-border-color: #111;
+  --bs-btn-active-color: #fff; --bs-btn-active-bg: #111; --bs-btn-active-border-color: #111; }
+.btn:focus-visible { box-shadow: 0 0 0 .25rem var(--pk-focus); }
 [data-pk-theme="vault"] .btn-primary { --bs-btn-hover-color: var(--pk-accent-ink); --bs-btn-active-color: var(--pk-accent-ink); }
 .form-control:focus, .form-select:focus, .form-check-input:focus { border-color: var(--pk-accent); box-shadow: 0 0 0 .25rem var(--pk-focus); }
 .form-check-input:checked { background-color: var(--pk-accent); border-color: var(--pk-accent); }
