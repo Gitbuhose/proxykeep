@@ -31,6 +31,10 @@ Ein kleiner Container neben **Nginx Proxy Manager** und **AdGuard Home**:
 > Rewrites aus dem Abgleich reparieren, Änderungen an Hosts und Rewrites rückgängig
 > machen. Es läuft in einer echten Umgebung; breiterer Einsatz fehlt noch.
 
+Drei Designs sind eingebaut und unten auf jeder Seite umschaltbar (gilt je Browser):
+**Schaltplan** (hell, Standard), **Tresor** (dunkel, Menü in einer Seitenleiste) und
+**Stempel** (Schwarz-Weiß mit einer Signalfarbe).
+
 Die ausführliche Anleitung steht in der [englischen README](README.md). Das Wichtigste:
 
 - ProxyKeep **direkt über seinen Port** aufrufen, nicht über den NPM – sonst sperrt ein

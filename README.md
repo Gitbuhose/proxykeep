@@ -37,8 +37,8 @@ does what neither interface can:
 
 ## What it shows
 
-- **Overview:** the certificate most proxy hosts use, with days left; hosts, rewrites and
-  a list of what needs attention (nginx errors, certificates that are expired or do not
+- **Overview:** the certificate most proxy hosts use, with days left; hosts, rewrites, SSH
+  targets and a list of what needs attention (nginx errors, certificates that are expired or do not
   cover a host's domains, broken rewrite chains, orphaned rewrites, expired unused
   certificates, a newer certificate waiting to be rolled out).
 - **Proxy hosts:** domains with their DNS finding, target, certificate, access list,
@@ -50,6 +50,10 @@ does what neither interface can:
   through the container's own resolver (IPv4), at most 15 per second and for at most 3
   seconds per page view; answers are kept for 5 minutes. If the Docker host does not ask
   your internal DNS server, set `dns:` for the service in `compose.yaml`.
+
+Three looks are built in and can be switched at the foot of every page (kept per
+browser): **Blueprint** (light, the default), **Vault** (dark, menu in a side bar) and
+**Stamp** (black and white with one signal colour).
 
 ## Create a proxy host with its DNS rewrite
 
@@ -398,5 +402,6 @@ Please report vulnerabilities privately, see [SECURITY.md](SECURITY.md).
 
 ProxyKeep is free software, licensed under the GNU General Public License v3.0 or later
 (`GPL-3.0-or-later`), see [LICENSE](LICENSE). Bundled: Bootstrap (MIT,
-`proxykeep/web/static/vendor/bootstrap-LICENSE.txt`) and Bricolage Grotesque (SIL Open
-Font License, `proxykeep/web/static/fonts/OFL-bricolage-grotesque.txt`).
+`proxykeep/web/static/vendor/bootstrap-LICENSE.txt`) and the fonts Bricolage Grotesque,
+Space Grotesk, JetBrains Mono, IBM Plex Sans, IBM Plex Mono, Archivo and DM Mono (each under
+the SIL Open Font License, `proxykeep/web/static/fonts/OFL-*.txt`).

@@ -3,6 +3,7 @@
 security headers, connection test."""
 
 import logging
+import re
 
 from proxykeep.db import migrate
 from proxykeep.web import auth
@@ -215,6 +216,13 @@ def test_static_files_and_logo(settings_factory):
                  "/static/logo.svg", "/static/proxykeep.js",
                  "/static/fonts/bricolage-grotesque-latin-700-normal.woff2"):
         assert c.get(path).status_code == 200, path
+    # every font the stylesheet names is shipped
+    css = c.get("/static/proxykeep.css").text
+    fonts = re.findall(r'url\("(fonts/[^"]+)"\)', css)
+    assert len(fonts) == 17
+    for path in fonts:
+        r = c.get("/static/" + path)
+        assert r.status_code == 200 and r.content[:4] == b"wOF2", path
 
 
 def test_language_switch(settings_factory):
@@ -226,6 +234,38 @@ def test_language_switch(settings_factory):
     assert "Erster Start" in c.get("/setup").text
     for evil in ("//evil.example.org", "https://evil.example.org", "/\\evil.example.org"):
         assert c.get("/lang/en", params={"next": evil}).headers["location"] == "/"
+
+
+def test_theme_switch(settings_factory):
+    c = make_client(settings_factory())
+    html = c.get("/setup").text
+    assert 'data-pk-theme="blueprint"' in html and 'data-bs-theme="light"' in html      # default
+    assert 'href="/theme/vault?next=/setup"' in html
+    r = c.get("/theme/vault?next=/setup")
+    assert r.status_code == 303 and r.headers["location"] == "/setup"
+    cookie = r.headers["set-cookie"]
+    assert cookie.startswith("pk_theme=vault;") and "HttpOnly" in cookie and "samesite=lax" in cookie.lower()
+    html = c.get("/setup").text
+    assert 'data-pk-theme="vault"' in html and 'data-bs-theme="dark"' in html
+    assert 'aria-current="true">Vault</a>' in html
+    c.get("/theme/stamp")
+    assert 'data-pk-theme="stamp"' in c.get("/setup").text
+    r = c.get("/theme/neon?next=/setup")                     # unknown: nothing set, back to the page
+    assert r.headers["location"] == "/setup" and "set-cookie" not in r.headers
+    assert 'data-pk-theme="stamp"' in c.get("/setup").text
+    c.cookies.set("pk_theme", '"><script>')                  # a forged cookie falls back to the default
+    html = c.get("/setup").text
+    assert 'data-pk-theme="blueprint"' in html and "<script>" not in html.split("</head>")[1]
+    for evil in ("//evil.example.org", "https://evil.example.org", "/\\evil.example.org", "/\t/evil.example.org"):
+        assert c.get("/theme/vault", params={"next": evil}).headers["location"] == "/"
+    c.cookies.set("pk_lang", "de")
+    assert ">Tresor</a>" in c.get("/setup").text
+
+
+def test_unknown_language_sets_nothing(settings_factory):
+    c = make_client(settings_factory())
+    r = c.get("/lang/xx?next=/setup")
+    assert r.headers["location"] == "/setup" and "set-cookie" not in r.headers
 
 
 def test_env_admin_hash_replaces_setup(settings_factory):

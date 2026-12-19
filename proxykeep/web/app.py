@@ -66,12 +66,14 @@ from proxykeep.secret import Secret
 from proxykeep.web import auth
 from proxykeep.web.i18n import LANGS, Translator, pick_lang
 from proxykeep.web.security import BodyLimit, SecurityHeaders, same_origin
+from proxykeep.web.theme import DARK, THEMES, pick_theme
 
 log = logging.getLogger("proxykeep.web")
 
 SESSION_COOKIE = "pk_session"
 PRE_COOKIE = "pk_pre"
 LANG_COOKIE = "pk_lang"
+THEME_COOKIE = "pk_theme"
 REFRESH_AFTER = 300          # re-issue the session cookie at most every 5 minutes
 # The upload form: four fields of at most 64 KiB, URL-encoded (a few characters grow to
 # three). Anything bigger is refused before it is read.
@@ -225,6 +227,9 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
     def lang_of(request: Request) -> str:
         return pick_lang(request.cookies.get(LANG_COOKIE), request.headers.get("accept-language"))
 
+    def theme_of(request: Request) -> str:
+        return pick_theme(request.cookies.get(THEME_COOKIE))
+
     def secure_cookie(request: Request) -> bool:
         mode = settings.cookie_secure
         return mode == "true" or (mode == "auto" and request.url.scheme == "https")
@@ -307,7 +312,9 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
                 value = value.replace(tzinfo=UTC)
             return value.astimezone(zone).strftime("%d.%m.%Y %H:%M:%S" if lang == "de" else "%Y-%m-%d %H:%M:%S")
 
-        base = {"t": t, "lang": lang, "fmt_dt": fmt_dt, "langs": LANGS, "csrf_for": csrf_for, "version": __version__,
+        theme = theme_of(request)
+        base = {"t": t, "lang": lang, "fmt_dt": fmt_dt, "langs": LANGS, "theme": theme, "themes": THEMES,
+                "dark": theme in DARK, "csrf_for": csrf_for, "version": __version__,
                 "user": sess[1].name if sess else None, "path": request.url.path,
                 "min_password": auth.MIN_PASSWORD, "fmt_date": fmt_date, "fmt_time": fmt_time,
                 "err_text": err_text, "tr_params": tr_params, "light": certs.light,
@@ -403,8 +410,12 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
         inv = load()
         cmp = cached_comparison(inv)
         found = run_findings() + action_findings() + inventory.findings(inv, cmp) + transport_findings()
-        return render(request, "overview.html", {"inv": inv, "cmp": cmp, "findings": found,
-                                                 "dns_provider": settings.dns_provider}, sess=sess)
+        with engine.connect() as conn:
+            targets = sshtargets.all_rows(conn)
+        return render(request, "overview.html", {"inv": inv, "cmp": cmp, "findings": found, "targets": targets,
+                                                 "dns_provider": settings.dns_provider,
+                                                 "domains": settings.domains,
+                                                 "rewrite_target": settings.rewrite_target}, sess=sess)
 
     @app.get("/hosts", response_class=HTMLResponse)
     def hosts_page(request: Request):
@@ -1440,15 +1451,27 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
         response.delete_cookie(SESSION_COOKIE, path="/")
         return response
 
+    def local_target(next_: str) -> str:
+        """Only a path on this site; anything else (other host, scheme, backslash) goes to /."""
+        target = next_ if next_.startswith("/") and not next_.startswith("//") and "\\" not in next_ else "/"
+        return "/" if urlsplit(target).netloc else target
+
+    def choice_cookie(request: Request, name: str, value: str, next_: str) -> Response:
+        response = redirect(local_target(next_))
+        response.set_cookie(name, value, max_age=365 * 86400, httponly=True, samesite="lax",
+                            secure=secure_cookie(request), path="/")
+        return response
+
     @app.get("/lang/{code}")
     def set_lang(request: Request, code: str, next: str = "/"):  # noqa: A002 - query name
-        target = next if next.startswith("/") and not next.startswith("//") and "\\" not in next else "/"
-        if urlsplit(target).netloc:
-            target = "/"
-        response = redirect(target)
-        if code in LANGS:
-            response.set_cookie(LANG_COOKIE, code, max_age=365 * 86400, httponly=True, samesite="lax",
-                                secure=secure_cookie(request), path="/")
-        return response
+        if code not in LANGS:
+            return redirect(local_target(next))
+        return choice_cookie(request, LANG_COOKIE, code, next)
+
+    @app.get("/theme/{name}")
+    def set_theme(request: Request, name: str, next: str = "/"):  # noqa: A002 - query name
+        if name not in THEMES:
+            return redirect(local_target(next))
+        return choice_cookie(request, THEME_COOKIE, name, next)
 
     return app
