@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="{{ lang }}" data-bs-theme="light">
+<html lang="{{ lang }}" data-bs-theme="{{ 'dark' if dark else 'light' }}" data-pk-theme="{{ theme }}">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -14,7 +14,14 @@
 <nav class="navbar navbar-expand pk-top border-bottom">
   {# narrow: brand and account on the first line, the links below and wrapping; wide: one line #}
   <div class="container flex-wrap row-gap-1">
-    <a class="navbar-brand pk-brand" href="/"><img src="/static/logo.svg" alt="" width="28" height="28"><span>Proxy<b>Keep</b></span></a>
+    <a class="navbar-brand pk-brand" href="/">
+      {# the shield of the logo, coloured by the theme's stylesheet #}
+      <svg class="pk-mark" viewBox="0 0 32 32" width="28" height="28" aria-hidden="true">
+        <path class="pk-mark-a" d="M16 2.5c3.4 2.2 7 3.4 10.5 3.9V15c0 6.4-4.3 11.6-10.5 14.5C9.8 26.6 5.5 21.4 5.5 15V6.4C9 5.9 12.6 4.7 16 2.5z"/>
+        <path class="pk-mark-b" d="M16 2.5c3.4 2.2 7 3.4 10.5 3.9V15c0 6.4-4.3 11.6-10.5 14.5 4.2-4 6.6-8.6 6.6-14.4V6.2C20.5 5.4 18.2 4.2 16 2.5z"/>
+        <path class="pk-mark-c" d="M13.6 16v-2a2.4 2.4 0 0 1 4.8 0v2" fill="none" stroke-width="1.6" stroke-linecap="round"/>
+        <rect class="pk-mark-d" x="11.9" y="15.6" width="8.2" height="6.8" rx="1.3"/>
+      </svg><span>Proxy<b>Keep</b></span></a>
     {% if user %}
     <ul class="navbar-nav me-auto flex-wrap pk-nav">
       {% for href, key in [('/', 'nav.overview'), ('/hosts', 'nav.hosts'), ('/certificates', 'nav.certificates'), ('/dns', 'nav.dns'), ('/switch', 'nav.switch'), ('/runs', 'nav.runs'), ('/targets', 'nav.targets'), ('/connection', 'nav.connection')] %}
@@ -39,7 +46,12 @@
 <main class="container py-4">
 {% block content %}{% endblock %}
 </main>
-<footer class="container pb-4 small text-body-secondary">{{ t('footer.version', version=version) }} · {{ t('footer.stage') }}</footer>
+<footer class="container pb-4 small text-body-secondary d-flex flex-wrap column-gap-3 row-gap-1 pk-foot">
+  <span>{{ t('footer.version', version=version) }} · {{ t('footer.stage') }}</span>
+  <span class="pk-themes">{{ t('nav.theme') }}:
+    {% for name in themes %}<a class="pk-lang{% if name == theme %} fw-semibold{% endif %}" href="/theme/{{ name }}?next={{ path | urlencode }}"{% if name == theme %} aria-current="true"{% endif %}>{{ t('theme.' ~ name) }}</a>{% if not loop.last %} · {% endif %}{% endfor %}
+  </span>
+</footer>
 <script src="/static/vendor/bootstrap-5.3.9.bundle.min.js" defer></script>
 </body>
 </html>

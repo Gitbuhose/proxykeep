@@ -62,6 +62,14 @@ The tools above are a list of known problems only; nothing is copied from them.
 
 - **Interface:** English and German (one JSON file per language, language from the
   browser, switchable).
+- **Look (decided 2026-12-19):** three themes, switchable at the foot of every page and kept
+  per browser in the `pk_theme` cookie (like the language): *Blueprint* (default; light,
+  navy and blue on a fine grid, the overview draws the way of a request: names → DNS
+  rewrite → NPM → SSH targets), *Vault* (dark, graphite and brass, the menu in a side bar
+  from 992 px, the certificate's remaining validity as a ring) and *Stamp* (white, black
+  and one signal orange, heavy rules, big figures, the most urgent finding as a band).
+  Only `proxykeep.css` and a few blocks of the overview differ; every page works in each.
+  The fonts are bundled (latin subset, SIL OFL) – no CDN, the CSP stays `font-src 'self'`.
 - **Repository:** README, docs, code, comments and commit messages in English; a short
   `README.de.md` in addition.
 

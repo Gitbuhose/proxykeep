@@ -737,5 +737,18 @@
   "targets.setup.no_receiver": "Oben den Empfangsbefehl eintragen und speichern; danach steht hier der Einrichtungsblock für dieses Ziel.",
   "connection.ssh_source": "Kommt von",
   "targets.setup.install": "Zuerst den Empfänger installieren: auf dem Ziel als root einfügen und Enter drücken (braucht curl und Python ab 3.9). Der Block holt proxykeep-receive in dieser Version, prüft den SHA-256 und legt Einstellungen zum Ausfüllen an.",
-  "targets.setup.conf": "Danach in /etc/proxykeep-receive.conf Pfade, Besitzer und Reload-Befehl eintragen und proxykeep-receive --check ausführen."
+  "targets.setup.conf": "Danach in /etc/proxykeep-receive.conf Pfade, Besitzer und Reload-Befehl eintragen und proxykeep-receive --check ausführen.",
+  "nav.theme": "Design",
+  "theme.blueprint": "Schaltplan",
+  "theme.vault": "Tresor",
+  "theme.stamp": "Stempel",
+  "overview.days_left": "Tage übrig",
+  "overview.path": "Weg einer Anfrage",
+  "overview.path.names": "Namen",
+  "overview.path.domains": "{count} Domain(s) im NPM",
+  "overview.path.rewrite": "Rewrite",
+  "overview.path.ok": "{count} intern ✓",
+  "overview.path.check": "{count} prüfen",
+  "overview.targets_current": "{current} von {total} haben das aktuelle Zertifikat",
+  "overview.targets_none": "Keine Ziele eingerichtet."
 }

@@ -359,3 +359,19 @@ def test_certificate_without_names_covers_nothing_and_without_anything_has_no_ch
     views, certs, _ = inventory.build([parse_proxy_host(h) for h in f.hosts], [parse_certificate(c) for c in f.certs])
     assert views[0].uncovered == ("a.example.org",)
     assert certs[2].status == "unreadable" and certs[2].chain == "unknown"
+
+
+def test_fraction_left_of_a_certificate():
+    from types import SimpleNamespace
+    start = datetime(2026, 1, 1, tzinfo=UTC)
+    view = inventory.CertView(npm=None, info=SimpleNamespace(not_before=start), chain="ok", chain_len=1, hosts=1,
+                              status="in_use", not_after=start + timedelta(days=100), from_npm=False)
+    assert view.fraction_left(start + timedelta(days=25)) == 0.75
+    assert view.fraction_left(start - timedelta(days=3)) == 1.0          # not valid yet: the whole ring
+    assert view.fraction_left(start + timedelta(days=130)) == 0.0        # expired: an empty ring
+    no_dates = inventory.CertView(npm=None, info=None, chain="missing", chain_len=0, hosts=1, status="in_use",
+                                  not_after=start, from_npm=True)
+    assert no_dates.fraction_left(start) is None                         # NPM's date alone: no ring
+    odd = inventory.CertView(npm=None, info=SimpleNamespace(not_before=start), chain="ok", chain_len=1, hosts=1,
+                             status="in_use", not_after=start, from_npm=False)
+    assert odd.fraction_left(start) is None                              # no length of validity

@@ -2,21 +2,78 @@
 {% from "_macros.html" import source_errors, days, cat_badge with context %}
 {% block title %}{{ t('overview.title') }}{% endblock %}
 {% block content %}
-<h1 class="h3 mb-3">{{ t('overview.title') }}</h1>
+<h1 class="h3 mb-3 pk-title">{{ t('overview.title') }}</h1>
 <div class="alert alert-warning small" role="note" id="early">
   <strong>{{ t('overview.early_title') }}</strong> {{ t('overview.early_text') }}
 </div>
 {{ source_errors(inv) }}
+{% set main = inv.main_cert %}
+{% set left = main.days_left(now) if main and main.not_after else none %}
+{# same rule as the targets page: not older than the certificate in use #}
+{% set current = (targets | selectattr('last_not_after') | selectattr('last_not_after', 'ge', main.not_after) | list | length) if main and main.not_after else 0 %}
+{% set urgent = findings | selectattr('level', 'equalto', 'danger') | first %}
 
-<div class="row g-3 mb-4">
-  <div class="col-lg-4">
+{% if theme == 'blueprint' and inv.npm_ok %}
+{# the path of a request: name -> DNS rewrite -> NPM -> targets that get the certificate #}
+<section class="card mb-4 pk-path" aria-labelledby="pk-path-title">
+  <div class="card-header"><h2 class="pk-card-title m-0" id="pk-path-title">{{ t('overview.path') }}</h2></div>
+  <ol class="card-body pk-path-list">
+    <li class="pk-node">
+      <span class="pk-node-k">{{ t('overview.path.names') }}</span>
+      <span class="pk-node-v font-monospace text-break">{% if domains %}{{ domains[0] }}{% if domains | length > 1 %} +{{ domains | length - 1 }}{% endif %}{% else %}–{% endif %}</span>
+      <span class="pk-node-s">{{ t('overview.path.domains', count=inv.hosts | map(attribute='host.domains') | map('length') | sum) }}</span>
+    </li>
+    <li class="pk-wire" aria-hidden="true"><span>{{ t('overview.path.rewrite') }}</span></li>
+    <li class="pk-node pk-node-dns">
+      <span class="pk-node-k">{{ t('overview.dns') }}</span>
+      {% if cmp %}
+      <span class="pk-node-v">{{ inv.rewrites | length }} <small>{{ t('overview.rewrites') }}</small></span>
+      {% set bad = namespace(n=0) %}{% for cat, n in cmp.counts.items() %}{% if levels[cat] in ('warn', 'danger') %}{% set bad.n = bad.n + n %}{% endif %}{% endfor %}
+      <span class="pk-node-s"><span class="pk-txt-ok">{{ t('overview.path.ok', count=cmp.counts['ok'] if 'ok' in cmp.counts else 0) }}</span>{% if bad.n %} · <span class="pk-txt-warn">{{ t('overview.path.check', count=bad.n) }}</span>{% endif %}</span>
+      {% else %}
+      <span class="pk-node-s">{{ t('overview.dns_off') if dns_provider == 'none' else t('overview.dns_needs_both') }}</span>
+      {% endif %}
+    </li>
+    <li class="pk-wire" aria-hidden="true"><span>NPM</span></li>
+    <li class="pk-node pk-node-main">
+      <span class="pk-node-k">Nginx Proxy Manager{% if rewrite_target %} · <span class="font-monospace text-break">{{ rewrite_target }}</span>{% endif %}</span>
+      <span class="pk-node-v">{{ inv.hosts | length }} <small>{{ t('overview.hosts') }}</small></span>
+      <span class="pk-node-s">{% if left is not none %}<span class="pk-txt-{{ light(left) }} fw-semibold">{{ t('cert.days', count=left) if left >= 0 else t('cert.expired') }}</span> · {{ t('overview.cert_hosts', used=main.hosts, total=inv.hosts | length) }}{% elif main %}{{ t('overview.cert_unreadable', name=main.npm.name) }}{% else %}{{ t('overview.no_cert') }}{% endif %}</span>
+    </li>
+    <li class="pk-wire pk-wire-ssh" aria-hidden="true"><span>SSH</span></li>
+    <li class="pk-node">
+      <span class="pk-node-k">{{ t('nav.targets') }}</span>
+      <span class="pk-node-v">{{ targets | length }}</span>
+      <span class="pk-node-s">{% if targets %}{{ t('overview.targets_current', current=current, total=targets | length) }}{% else %}{{ t('overview.targets_none') }}{% endif %}</span>
+    </li>
+  </ol>
+</section>
+{% endif %}
+
+{% if theme == 'stamp' and urgent %}
+<a class="pk-band mb-4" href="{{ urgent.link }}">
+  <span class="pk-band-level">{{ t('level.danger') }}</span>
+  <span class="pk-band-text">{{ t('finding.' ~ urgent.key, **tr_params(urgent.params)) }}</span>
+</a>
+{% endif %}
+
+<div class="row g-3 mb-4 pk-tiles">
+  <div class="col-md-6 col-xl-3">
     <a href="/certificates" class="card h-100 text-decoration-none text-body pk-tile">
       <div class="card-body">
-        <div class="text-body-secondary small mb-1">{{ t('overview.cert') }}</div>
-        {% set main = inv.main_cert %}
+        <div class="pk-tile-k">{{ t('overview.cert') }}</div>
         {% if main and main.not_after %}
-        <div class="fs-4 fw-semibold">{{ days(main) }}</div>
-        <div class="mt-2">{{ t('overview.valid_until', date=fmt_date(main.not_after)) }}{% if main.from_npm %} ({{ t('cert.from_npm') }}){% endif %}</div>
+        {% set share = main.fraction_left(now) %}
+        {% if theme == 'vault' and share is not none %}
+        {# ring: the share of the validity still ahead (circumference of r=42 is about 264) #}
+        <svg class="pk-ring pk-ring-{{ light(left) }}" viewBox="0 0 100 100" width="112" height="112" aria-hidden="true">
+          <circle class="pk-ring-bg" cx="50" cy="50" r="42"/>
+          {% if share > 0 %}<circle class="pk-ring-fg" cx="50" cy="50" r="42" stroke-dasharray="{{ '%.1f' | format(share * 263.9) }} 264" transform="rotate(-90 50 50)"/>{% endif %}
+        </svg>
+        {% endif %}
+        {% if left >= 0 %}<div class="pk-figure pk-txt-{{ light(left) }}">{{ left }}</div>{% else %}<div class="pk-figure pk-figure-word pk-txt-danger">{{ t('cert.expired') }}</div>{% endif %}
+        {% if left >= 0 %}<div class="pk-figure-unit">{{ t('overview.days_left') }}{% if main.from_npm %} · <span title="{{ t('cert.from_npm_help') }}">{{ t('cert.from_npm') }}</span>{% endif %}</div>{% endif %}
+        <div class="mt-2">{{ t('overview.valid_until', date=fmt_date(main.not_after)) }}</div>
         <div class="small text-body-secondary text-break">{{ main.npm.name }}{% if main.info %} · {{ main.info.issuer }}{% endif %}</div>
         <div class="small text-body-secondary">{{ t('overview.cert_hosts', used=main.hosts, total=inv.hosts | length) }}</div>
         {% elif main %}
@@ -29,13 +86,13 @@
       </div>
     </a>
   </div>
-  <div class="col-lg-4">
+  <div class="col-md-6 col-xl-3">
     <a href="/hosts" class="card h-100 text-decoration-none text-body pk-tile">
       <div class="card-body">
-        <div class="text-body-secondary small mb-1">{{ t('overview.hosts') }}</div>
+        <div class="pk-tile-k">{{ t('overview.hosts') }}</div>
         {% if inv.npm_ok %}
         {% set active = inv.hosts | selectattr('host.enabled') | list | length %}
-        <div class="fs-4 fw-semibold">{{ inv.hosts | length }}</div>
+        <div class="pk-figure">{{ inv.hosts | length }}</div>
         <div class="mt-2">{{ t('overview.hosts_state', active=active, off=(inv.hosts | length) - active) }}</div>
         <div class="small text-body-secondary">{{ t('overview.certs_in_npm', count=inv.certs | length) }}</div>
         {% else %}
@@ -44,12 +101,13 @@
       </div>
     </a>
   </div>
-  <div class="col-lg-4">
+  <div class="col-md-6 col-xl-3">
     <a href="/dns" class="card h-100 text-decoration-none text-body pk-tile">
       <div class="card-body">
-        <div class="text-body-secondary small mb-1">{{ t('overview.dns') }}</div>
+        <div class="pk-tile-k">{{ t('overview.dns') }}</div>
         {% if cmp %}
-        <div class="fs-4 fw-semibold">{{ inv.rewrites | length }} <span class="fs-6 fw-normal text-body-secondary">{{ t('overview.rewrites') }}</span></div>
+        <div class="pk-figure">{{ inv.rewrites | length }}</div>
+        <div class="pk-figure-unit">{{ t('overview.rewrites') }}</div>
         <div class="mt-2 d-flex flex-wrap gap-1">
           {% for cat, n in cmp.counts.items() %}<span>{{ cat_badge(cat) }} {{ n }}</span>{% endfor %}
         </div>
@@ -61,10 +119,23 @@
       </div>
     </a>
   </div>
+  <div class="col-md-6 col-xl-3">
+    <a href="/targets" class="card h-100 text-decoration-none text-body pk-tile">
+      <div class="card-body">
+        <div class="pk-tile-k">{{ t('nav.targets') }}</div>
+        <div class="pk-figure">{{ targets | length }}</div>
+        {% if targets %}
+        <div class="mt-2">{{ t('overview.targets_current', current=current, total=targets | length) }}</div>
+        {% else %}
+        <div class="mt-2 text-body-secondary">{{ t('overview.targets_none') }}</div>
+        {% endif %}
+      </div>
+    </a>
+  </div>
 </div>
 
-<div class="card">
-  <div class="card-header fw-semibold">{{ t('overview.findings') }}</div>
+<div class="card pk-findings">
+  <div class="card-header"><h2 class="pk-card-title m-0">{{ t('overview.findings') }}</h2></div>
   {% if findings %}
   <ul class="list-group list-group-flush">
     {% for f in findings %}

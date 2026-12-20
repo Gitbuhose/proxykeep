@@ -38,6 +38,14 @@ class CertView:
             return None
         return math.floor((self.not_after - (now or datetime.now(UTC))).total_seconds() / 86400)
 
+    def fraction_left(self, now: datetime | None = None) -> float | None:
+        """Share of the validity still ahead, 0.0 to 1.0; None without the certificate's own dates."""
+        if self.info is None or self.not_after is None or self.not_after <= self.info.not_before:
+            return None
+        total = (self.not_after - self.info.not_before).total_seconds()
+        left = (self.not_after - (now or datetime.now(UTC))).total_seconds()
+        return min(1.0, max(0.0, left / total))
+
     def expired(self, now: datetime | None = None) -> bool:
         return self.not_after is not None and (now or datetime.now(UTC)) >= self.not_after
 

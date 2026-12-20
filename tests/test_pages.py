@@ -61,7 +61,7 @@ def test_overview(site):
     assert "1 proxy host(s) with an nginx error in NPM" in html
     assert 'href="/dns#cat-orphan"' in html
     assert "Newer certificate ready: example.org_2027b" in html
-    assert "15 <span" in html                                   # rewrites
+    assert '<div class="pk-figure">15</div>' in html                   # rewrites
     c.cookies.set("pk_lang", "de")
     html = c.get("/").text
     assert "8 von 11 Proxy Hosts" in html and "Aufräumen und Auffälligkeiten" in html
@@ -149,6 +149,74 @@ def test_nothing_secret_reaches_a_page(site, caplog):
         assert secret not in caplog.text, secret
 
 
+def test_overview_in_each_theme(site):
+    c, npm, _, _ = site
+    html = c.get("/").text                                     # blueprint: the path of a request
+    assert 'id="pk-path-title">Path of a request' in html and "No targets set up." in html
+    assert "domain(s) in NPM" in html and "pk-ring" not in html and "pk-band" not in html
+    c.cookies.set("pk_theme", "vault")                         # vault: the certificate as a ring
+    html = c.get("/").text
+    ring = re.search(r'stroke-dasharray="(\d+\.\d) 264"', html)
+    assert ring and 118.5 < float(ring.group(1)) < 120.5         # 90 of 199 days left
+    assert "pk-path" not in html and "pk-band" not in html
+    c.cookies.set("pk_theme", "stamp")                         # stamp: the most urgent finding as a band
+    html = c.get("/").text
+    band = re.search(r'<a class="pk-band mb-4" href="([^"]+)">\s*<span class="pk-band-level">urgent</span>\s*'
+                     r'<span class="pk-band-text">([^<]+)</span>', html)
+    assert band and band.group(1) == "/hosts#f-nginx" and "nginx error" in band.group(2)
+    assert "pk-ring" not in html and "pk-path" not in html
+    for h in npm.hosts:                                        # without it: the first urgent one, not the first
+        if h["id"] == 7:
+            h["meta"]["nginx_online"] = True
+    html = c.get("/").text
+    assert '<a class="pk-band mb-4" href="/dns#cat-loop">' in html
+
+
+def test_overview_counts_targets_like_the_targets_page(site):
+    from proxykeep import certs, sshtargets
+    c, npm, _, _ = site
+    main = certs.read(next(x for x in npm.certs if x["id"] == 26)["meta"]["certificate"])
+    engine = c.app.state.pk.engine
+    key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl"
+    ids = {}
+    for name in ("same", "newer", "older", "never"):
+        ids[name] = sshtargets.add(engine, sshtargets.Checked(name=name, host="192.0.2.30", username="root"), key, True)
+    sshtargets.record_answer(engine, ids["same"], main.not_after, "a" * 64)
+    sshtargets.record_answer(engine, ids["newer"], main.not_after + timedelta(days=30), "b" * 64)
+    sshtargets.record_answer(engine, ids["older"], main.not_after - timedelta(days=1), "c" * 64)
+    html = c.get("/").text
+    assert "2 of 4 have the current certificate" in html                 # same and newer
+    assert '<div class="pk-figure">4</div>' in html
+    older = re.findall(r'data-pk-older="(\d+)"', c.get("/targets").text)
+    assert sorted(older) == sorted([str(ids["older"]), str(ids["never"])])   # the other two
+
+
+def test_overview_with_an_expired_main_certificate(settings_factory):
+    from certgen import leaf, pem
+    from fakes.npm import FakeNpm
+    npm = FakeNpm()
+    npm.cert(5, "old", pem(leaf(("app.example.org",), days_left=-3)), domains=("app.example.org",))
+    npm.host(1, ["app.example.org"], cert=5)
+    c = make_client(settings_factory(**_env(DNS_PROVIDER="none")), npm_transport=npm.transport())
+    setup_account(c)
+    for theme in ("blueprint", "vault", "stamp"):
+        c.cookies.set("pk_theme", theme)
+        html = c.get("/").text
+        assert '<div class="pk-figure pk-figure-word pk-txt-danger">expired</div>' in html, theme
+        assert "pk-ring-fg" not in html, theme                              # an empty ring, no stroke
+
+
+def test_path_names_an_unreadable_main_certificate(settings_factory):
+    from fakes.npm import FakeNpm
+    npm = FakeNpm()
+    npm.cert(1, "broken", "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----", domains=("app.example.org",))
+    npm.host(1, ["app.example.org"], cert=1)
+    c = make_client(settings_factory(**_env(DNS_PROVIDER="none")), npm_transport=npm.transport())
+    setup_account(c)
+    html = c.get("/").text
+    assert 'pk-node-s">broken: certificate cannot be read' in html and "No certificate in use" not in html
+
+
 def test_npm_down_the_pages_still_work(site):
     c, npm, _, _ = site
     npm.fail["/api/nginx/certificates"] = 502
@@ -157,7 +225,7 @@ def test_npm_down_the_pages_still_work(site):
         assert r.status_code == 200, page
     html = c.get("/").text
     assert "NPM: Unexpected answer (HTTP 502)" in html
-    assert "15 <span" not in html
+    assert '<div class="pk-figure">15</div>' not in html
     assert "NPM not reachable or not configured." in html
 
 
@@ -217,4 +285,5 @@ def test_lets_encrypt_certificate_shows_npm_expiry(settings_factory):
     html = c.get("/certificates").text
     assert tags_of(html, "letsencrypt") == "in_use"
     assert "60 days · NPM" in html and "unknown" in html
-    assert "60 days · NPM" in c.get("/").text
+    assert re.search(r'pk-figure[^>]*>60</div>\s*<div class="pk-figure-unit">days left · <span[^>]*>NPM</span>',
+                     c.get("/").text)
