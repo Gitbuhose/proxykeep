@@ -80,7 +80,8 @@ created host is deleted together with the rewrites you tick.
 - **Upload** (on "Certificates"): certificate, chain and private key as text, or "choose
   a file" (a file with key and certificates is split into the fields; the file itself is
   never sent). Checked before NPM sees anything: exactly one key without a password, RSA
-  from 2048 bits or EC P-256/P-384, matching the certificate; valid now; the chain leads
+  from 2048 bits or EC P-256/P-384, matching the certificate; valid now; a certificate
+  for servers (key usage and extended key usage, as browsers read them); the chain leads
   to a trusted CA (see below). A whole `fullchain.pem` may go into one field: the chain
   goes to NPM in the right order, a root at the end is left out. ProxyKeep keeps the key
   in memory only – never in its database, a log or a file. The new entry is read back;
@@ -94,7 +95,7 @@ created host is deleted together with the rewrites you tick.
   hand.
 - **Preview:** from the certificate most hosts use to the one that passes every check and
   lives longest (both can be changed). The new certificate must be valid now, valid
-  longer than the old one, and its chain must lead – by name and signature – to a CA the
+  longer than the old one, one for servers, and its chain must lead – by name and signature – to a CA the
   container trusts: the system CAs, plus your own CA from `EXTRA_CA_FILE`. Hosts whose
   names it does not cover cannot be chosen; hosts with an nginx error are not chosen by
   default.
@@ -299,6 +300,13 @@ proxy host in NPM, then `ADGUARD_URL=https://…`.
   proxy (rootless Docker, Docker Desktop, some IPv6 set-ups), ProxyKeep sees the Docker
   gateway as the client address for everyone; use host networking or a macvlan address
   if you rely on per-address limits.
+- **Connections that send nothing are closed.** A connection has 10 seconds to send a
+  complete request, at most 128 wait for one at a time (one more closes the oldest), and
+  an answer nobody takes is cut after 30 seconds without progress. This keeps a client
+  that only opens connections from blocking the interface for everyone; it is no
+  protection against a flood from many sides, which is one more reason not to expose
+  ProxyKeep. At start ProxyKeep raises its limit of open files to what the container
+  allows; if you set `ulimits: nofile` yourself, keep it at 4096 or more.
 - **Your own TLS proxy in front of ProxyKeep** (not the NPM it manages) works with
   `COOKIE_SECURE=true`, but ProxyKeep then sees the proxy as the client address for
   everyone: the sign-in brake slows all users down together, and the log names the proxy.
@@ -353,6 +361,10 @@ docker compose run --rm \
 MySQL 8.0 and newer work; the CI tests 8.4 (LTS) and `compose.mysql.yaml` uses it. MySQL 8.0
 reached its end of life in April 2026 and gets no more fixes. MariaDB is not promised;
 fixes for it are welcome.
+
+ProxyKeep gives up on a MySQL server that does not answer: after 10 seconds when
+connecting and after 60 seconds for a single statement. Other limits go into the URL,
+for example `?read_timeout=120&write_timeout=120`.
 
 ### Command line
 

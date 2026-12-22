@@ -200,6 +200,13 @@ Tables: `schema_version`, `account`, `setting` (stage 0); `run`, `run_host`, `ru
   end of life in April 2026; the maintainer's local test runs still use 8.0). MariaDB is not promised.
 - Same queries for both through SQLAlchemy Core; `pool_pre_ping` so a MySQL restart or
   timeout does not surface as an error. MySQL sessions run with `time_zone = '+00:00'`.
+- MySQL connections carry time limits (`MYSQL_TIMEOUTS` in `db/engine.py`: 10 s to connect,
+  60 s for one read or write). PyMySQL's default is to wait for an answer without an end;
+  a database host that went silent without closing the connection (measured against a
+  listener that accepts and never answers) then held the calling thread for good, and
+  with it a web worker or the run lock. The 60 s lie above InnoDB's default lock wait
+  (50 s), so a lock wait still ends with the server's own error. A value in
+  `DATABASE_URL` (`?read_timeout=…`) wins. SQLite has its 15 s busy timeout.
 - **Times in the database are always UTC**, displayed in the zone from `TZ`.
 
 **Migrations:** numbered SQL files, only adding, one folder per database
@@ -208,6 +215,8 @@ DDL is not transactional and MySQL 8.0 does not know `ADD COLUMN IF NOT EXISTS`.
 holds either only `CREATE ... IF NOT EXISTS` statements or exactly one `ALTER TABLE ...
 ADD` – a file that failed half-way can run again (enforced by a test). `GET_LOCK` on
 MySQL and an flock next to the SQLite file keep two processes from migrating at once.
+On MySQL the wait for the other process (60 s in all) is asked in calls of 2 s, so that
+no single statement comes near the connection's read limit.
 
 - `DB_MIGRATE=auto` (default): apply at start-up; the database user needs `CREATE`,
   `ALTER`, `INDEX`.
@@ -307,8 +316,9 @@ order, run, undo), `runs.py` (lock, run and host rows). `NpmClient` got
 **Checks before a switch** (`certcheck.check_target`), also on the POST, which reads the
 live state again under the lock: the certificate is readable (NPM hands out no PEM for
 Let's Encrypt certificates – then it cannot be checked), not the same, valid now, valid
-**longer** than the current one (not for undo), and its **chain** leads by name *and*
-signature (`verify_directly_issued_by`) to a trust anchor. Anchors: the system CAs (the
+**longer** than the current one (not for undo), **one for servers** (see below, also for
+undo), and its **chain** leads by name *and* signature (`verify_directly_issued_by`) to
+a trust anchor. Anchors: the system CAs (the
 bundle OpenSSL uses, `SSL_CERT_FILE`/`SSL_CERT_DIR` honoured; 148 in the image, measured)
 plus `EXTRA_CA_FILE`; a configured file without a certificate stops the start. Every
 issuer, the anchor included, needs `CA:TRUE` and, if it has key usage, `keyCertSign`;
@@ -326,6 +336,19 @@ name constraints, certificate policies, revocation. A self-signed certificate li
 `EXTRA_CA_FILE` itself is trusted as it is.
 Whether the key fits a certificate already in NPM cannot be checked (NPM never hands
 out keys): the TLS probe covers it.
+
+**One for servers** (`certcheck.for_servers`, added 2026-12-22): an extended key usage,
+if the certificate has one, must name `serverAuth`, and a key usage, if it has one, must
+allow `digitalSignature`, `keyEncipherment` or `keyAgreement`. That is the rule of
+OpenSSL's purpose `sslserver`, which the receiver on SSH targets applies – measured
+against the receiver with 14 combinations, RSA and EC (`anyExtendedKeyUsage` alone does
+not pass there, so it does not pass here); a test keeps the two in step. Before, a
+certificate for clients only, with the right names and a good chain, passed the upload
+and every check of the switch (measured against the stand-in NPM: upload 303, preview
+green, six of six hosts switched), and browsers would have refused every host. The TLS
+probe does not catch it: it compares which certificate NPM serves, not whether a client
+would take it. The same check runs in `upload.check` (`not_server`; a CA as first
+certificate keeps its own message).
 
 **Hosts and order** (taken over from HomeKeep): all hosts on "from". A host is
 selectable only if "to" covers every one of its names; a host with an nginx error is not
@@ -435,7 +458,7 @@ field counts as chain; exactly one private key, without a password (`cryptograph
 but browsers do not accept Ed25519 server certificates), with the certificate's public
 key. The key block is found in linear time and may be at most 8 KiB (loading checks the
 key: RSA-8192 took 3.5 s; a regular expression from BEGIN to END was quadratic on
-crafted input); valid now; the
+crafted input); valid now; one for servers (`certcheck.for_servers`, see stage 2a); the
 chain as before a switch (`certcheck.verify_chain`). **No fixed names required**
 (decided 2026-12-03, unlike HomeKeep's `*.<domain>` and `<domain>`): ProxyKeep handles
 several domains, and the preview shows which hosts the certificate covers.
@@ -1234,7 +1257,8 @@ real setup.
   - Not covered, measured: uvicorn's own answer to a broken request (`400 Invalid HTTP
     request received.`) comes before the app and has no headers; and uvicorn keeps a
     connection whose request *headers* trickle in (40 s measured) – that happens before
-    the app as well and costs a few KiB per connection.
+    the app as well and costs a few KiB per connection. (The second part is closed since
+    2026-12-22, see "Review of `main` before v0.3.0" below.)
   - Signing out without a session (SameSite keeps the cookie away from a foreign page)
     still needs a matching origin; before, a foreign page could delete the cookie.
   - Deleting needs no switch lock: switch and undo refuse an expired target (`expired`
@@ -1243,6 +1267,66 @@ real setup.
   - **No HSTS:** it counts for every port of a host name and would break other plain-HTTP
     services under the same name. ProxyKeep in the LAN is reached by name or address on
     a port of its own.
+- **Review of `main` before v0.3.0** (2026-12-22, an independent review of the whole
+  code at `v0.3.0-rc.2`; three of its findings were fixed before the release):
+  - **Connections before the application** (`web/connguard.py`). uvicorn closes a
+    connection only after an answer (keep-alive, 5 s) and drops that timer with the first
+    byte that arrives; a connection that sends nothing, sends its request head in drops
+    or does not take its answer stays for as long as the client likes. Measured on a real
+    `proxykeep serve` with a limit of 1024 open files (Python 3.15, pinned packages):
+    1100 connections that never send a byte, and no page answered for as long as they
+    were held (`/healthz` timed out after 1, 6, 13 and 22 s); the log grew to 16 MB in
+    under two minutes (on Python 3.13: 96 MB in 23 s). Now, as a subclass of uvicorn's
+    h11 protocol: a connection without a request under way has 10 s for a complete
+    request head, counted from its start or from the end of the answer before, and bytes
+    that arrive do not prolong it; at most 128 connections wait for a head at a time, one
+    more closes the one that has waited longest; while the send buffer is full the client
+    must take some of the answer in every 30 s, and at most 64 connections are in that
+    state at a time; a TLS handshake has 10 s instead of asyncio's 60 (through a loop
+    factory, the only way uvicorn offers; this is why `pyproject.toml` asks for uvicorn
+    0.36). `serve` raises the soft limit of open files to the hard one (at most 65536):
+    Docker often starts containers with 1024 and a far higher hard limit. Measured after
+    the change, same set-up: with the 1100 silent connections `/healthz` answers at once
+    and throughout, the server holds 138 descriptors after a second and 10 after 13 s;
+    during a flood of about 400 new silent connections a second 20 of 20 pages are
+    answered (before: none); the log has 21 kB. With TLS and a hard limit above the
+    soft one the same (20 of 20; the limit is raised, the silent handshakes end after
+    10 s).
+  - What that does not cover, measured: with TLS **and** a hard limit of 1024, silent
+    handshakes still use up the descriptors, for 10 s instead of 60 after a single wave
+    and for as long as a flood lasts (8 of 20 pages answered) – unfinished handshakes
+    are limited in time only, asyncio offers no hook for their number. So do not set
+    `ulimits: nofile` for the container below 4096. More than 128 connections that
+    arrive in the same instant lose the surplus even if their requests are on the way
+    (400 at once: 176 answered); no browser and no reverse proxy does that to an
+    interface for a few people. Nothing counts by client address, because behind a
+    reverse proxy all clients share one. And an answer that fits into the kernel's
+    buffers is gone for uvicorn at once: on loopback that holds for the biggest file
+    there is (232 kB), so the limit for unread answers is shown by the tests with an
+    8 MiB answer, not on the real server.
+  - **The log when descriptors run out.** asyncio reports every connection it cannot
+    accept through its exception handler, up to 2048 times per wake-up, and on Python
+    3.15 the traceback cannot even be written in that state (the log then holds
+    `--- Logging error ---` alone, 278,155 times in the measurement above). The loop of
+    `connguard` writes one line without a traceback instead, and `logsetup.Brake` on the
+    logger `asyncio` lets five records with the same first line through per minute and
+    says with the next one how many it held back (measured in the TLS case above:
+    4.9 kB of log, with "3061156 more like this were not logged").
+  - **MySQL without an end.** PyMySQL waits for an answer without a limit unless it is
+    told one. Measured against a listener that takes the connection and never answers:
+    the call was still waiting after 90 s, and so would a web worker or the holder of
+    the run lock after a power cut on the database host. Now 10 s to connect and 60 s
+    for one read or write (`MYSQL_TIMEOUTS`; measured: error 2013 after 60.1 s); see
+    "Data".
+  - **A certificate that is not one for servers** passed upload and switch; see "One for
+    servers" in stage 2a.
+  - Left for later from the same review (all low): an upload whose answer from NPM is
+    lost can leave an empty entry there; the switch says nothing about redirection, 404
+    and stream hosts on the old certificate; the upload and push routes run on the event
+    loop; deleting an orphaned rewrite fails when a disabled twin comes first; a database
+    error after NPM created a host leaves it unlogged; a push that cannot start shows
+    nowhere; the image job in CI does not wait for the receiver job; `tools/private.py`
+    knows RFC 1918 addresses only.
 - **First start:** setup page protected by a setup code from the container log.
 - **Switch runs in the background** (decided 2026-12-03, instead of the request as in
   HomeKeep): the run page refreshes itself (`<meta http-equiv="refresh">`, no script).
