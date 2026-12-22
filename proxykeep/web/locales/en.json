@@ -525,6 +525,7 @@
   "host.err.cert_missing": "The certificate is not in NPM (any more).",
   "host.err.cert_expired": "The certificate {cert} has expired.",
   "host.err.cert_unreadable": "The certificate {cert} cannot be read.",
+  "host.err.cert_not_server": "The certificate {cert} is not one for servers: its key usage or extended key usage does not allow TLS server authentication.",
   "host.err.cert_cover": "The certificate {cert} does not cover {name}.",
   "host.err.acl": "The access list is not available.",
   "host.hint.outside": "{name} is not under the configured domains.",

@@ -28,7 +28,7 @@ from test_sshpush_sshd import SSHD, _target, sshd  # noqa: F401 - fixture
 from proxykeep import certcheck, sshpush
 from proxykeep.secret import Secret
 
-from certgen import USES, ca, chain_pem, key_pem, leaf, pem, root_pem, used_leaf
+from certgen import PURPOSES, ca, chain_pem, key_pem, leaf, pem, root_pem, used_leaf
 
 SCRIPT = Path(__file__).parent.parent / "receiver" / "proxykeep-receive"
 PYTHON = os.environ.get("PROXYKEEP_TEST_RECEIVER_PYTHON") or sys.executable
@@ -784,12 +784,13 @@ def test_limits_are_the_ones_proxykeep_checks():
     assert len(made_key(biggest)) <= MODULE["MAX_KEY_BLOCK"]
 
 
-@pytest.mark.parametrize("label, eku, ku, ok", USES, ids=[u[0] for u in USES])
-def test_sender_and_receiver_agree_on_certificates_for_servers(label, eku, ku, ok):
+@pytest.mark.parametrize("kind", ["rsa", "ec"])
+@pytest.mark.parametrize("label, eku, ku, ns, ok", PURPOSES, ids=[u[0] for u in PURPOSES])
+def test_sender_and_receiver_agree_on_certificates_for_servers(label, eku, ku, ns, ok, kind):
     """What ProxyKeep lets through before an upload or a switch (certcheck.for_servers) is
     what the receiver's OpenSSL takes as a server certificate, and nothing else."""
-    cert = used_leaf(eku, ku, names=("app.example.org",))
-    key = serialization.load_pem_private_key(key_pem().encode(), None).private_bytes(
+    cert = used_leaf(eku, ku, ns=ns, names=("app.example.org",), key=kind)
+    key = serialization.load_pem_private_key(key_pem(kind).encode(), None).private_bytes(
         serialization.Encoding.DER, serialization.PrivateFormat.PKCS8, serialization.NoEncryption())
     der = [c.public_bytes(serialization.Encoding.DER) for c in (cert, ca()[1])]
     try:

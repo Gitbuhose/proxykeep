@@ -69,6 +69,8 @@ USES = [
     ("eku client", [CLIENT], None, False),
     ("eku any", [ANY_EKU], None, False),
     ("eku any and client", [ANY_EKU, CLIENT], None, False),
+    ("eku netscape sgc", [x509.ObjectIdentifier("2.16.840.1.113730.4.1")], None, True),
+    ("eku microsoft sgc", [x509.ObjectIdentifier("1.3.6.1.4.1.311.10.3.3")], None, True),
     ("ku signature", None, ("digital_signature",), True),
     ("ku key encipherment", None, ("key_encipherment",), True),
     ("ku key agreement", None, ("key_agreement",), True),
@@ -80,13 +82,31 @@ USES = [
 ]
 
 
-def used_leaf(eku, ku, **kw) -> x509.Certificate:
-    """leaf() with an extended key usage and/or a key usage (one row of USES)."""
+# Netscape certificate types as DER bit strings, and whether OpenSSL takes a certificate
+# that carries one as a server's.
+NS_TYPES = [
+    ("ns client", bytes.fromhex("03020780"), False),
+    ("ns server", bytes.fromhex("03020640"), True),
+    ("ns server and client", bytes.fromhex("030206c0"), True),
+    ("ns email", bytes.fromhex("03020520"), False),
+]
+
+
+# Every row of both tables as (label, eku, ku, ns, expected).
+PURPOSES = [(label, eku, ku, None, ok) for label, eku, ku, ok in USES] + \
+           [(label, None, None, ns, ok) for label, ns, ok in NS_TYPES]
+
+
+def used_leaf(eku, ku, *, ns: bytes | None = None, **kw) -> x509.Certificate:
+    """leaf() with an extended key usage, a key usage (one row of USES) and/or a Netscape
+    certificate type (one row of NS_TYPES)."""
     extra = []
     if eku is not None:
         extra.append(x509.ExtendedKeyUsage(eku))
     if ku is not None:
         extra.append(key_usage(*ku))
+    if ns is not None:
+        extra.append(x509.UnrecognizedExtension(x509.ObjectIdentifier("2.16.840.1.113730.1.1"), ns))
     return leaf(extensions=tuple(extra), **kw)
 
 

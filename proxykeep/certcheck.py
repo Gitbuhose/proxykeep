@@ -127,17 +127,34 @@ def _can_sign(cert: x509.Certificate) -> bool:
         return False
 
 
+# What OpenSSL's purpose "sslserver" lets an extended key usage be: serverAuth and the two
+# "server gated crypto" uses of the 1990s (Netscape, Microsoft).
+SERVER_USES = (x509.ExtendedKeyUsageOID.SERVER_AUTH, x509.ObjectIdentifier("2.16.840.1.113730.4.1"),
+               x509.ObjectIdentifier("1.3.6.1.4.1.311.10.3.3"))
+NETSCAPE_CERT_TYPE = x509.ObjectIdentifier("2.16.840.1.113730.1.1")
+
+
 def for_servers(cert: x509.Certificate) -> bool:
-    """Whether clients take the certificate as a TLS server's: an extended key usage, if
-    given, names serverAuth, and a key usage, if given, has digitalSignature,
-    keyEncipherment or keyAgreement. This is the rule of OpenSSL's purpose "sslserver",
-    which browsers and the receiver on SSH targets apply (measured against the receiver:
-    anyExtendedKeyUsage alone does not pass). An extension that cannot be read counts as
+    """Whether the certificate may identify a TLS server, by the rule of OpenSSL's purpose
+    "sslserver" (the receiver on SSH targets applies it, and tests/test_receiver.py holds
+    the two against each other): an extended key usage, if given, names serverAuth
+    (anyExtendedKeyUsage alone does not pass, measured); a key usage, if given, has
+    digitalSignature, keyEncipherment or keyAgreement; a Netscape certificate type, if
+    given, has the bit for SSL servers. Browsers ask for more in one point that is not
+    checked here: with a key usage they want digitalSignature (TLS 1.3, RFC 8446
+    4.4.2.2; not measured with a browser). An extension that cannot be read counts as
     "not for servers"."""
     try:
         try:
             eku = cert.extensions.get_extension_for_class(x509.ExtendedKeyUsage).value
-            if x509.ExtendedKeyUsageOID.SERVER_AUTH not in eku:
+            if not any(use in eku for use in SERVER_USES):
+                return False
+        except x509.ExtensionNotFound:
+            pass
+        try:
+            kind = cert.extensions.get_extension_for_oid(NETSCAPE_CERT_TYPE).value.value
+            # a DER bit string: tag 3, length, unused bits, then the bits; 0x40 is "SSL server"
+            if len(kind) < 4 or kind[0] != 0x03 or not kind[3] & 0x40:
                 return False
         except x509.ExtensionNotFound:
             pass

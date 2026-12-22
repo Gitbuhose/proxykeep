@@ -23,7 +23,7 @@ from dataclasses import dataclass, field
 
 from sqlalchemy import Engine
 
-from proxykeep import changes, dnsedit
+from proxykeep import certcheck, changes, dnsedit
 from proxykeep.inventory import Inventory
 from proxykeep.providers import HTTP, NOT_FOUND, PROTOCOL, TIMEOUT, UNREACHABLE, ProviderError
 from proxykeep.providers.dns.adguard import AdGuard
@@ -117,9 +117,23 @@ class Checked:
         return not self.errors
 
 
+def not_for_servers(cert) -> bool:
+    """A certificate that can be read and is not one for servers (certcheck.for_servers).
+    NPM hands out no PEM for its Let's Encrypt certificates: those cannot be looked at and
+    pass."""
+    if cert.info is None:
+        return False
+    try:
+        first, _ = certcheck.chain_of(cert.npm.certificate_pem, None)
+    except Exception:  # noqa: BLE001 - an odd certificate is a problem, never a crash
+        return True
+    return first is None or not certcheck.for_servers(first)
+
+
 def eligible_certs(inv: Inventory) -> list:
-    """Certificates a new host may use: readable or listed by NPM, valid now."""
-    return sorted((c for c in inv.certs.values() if not c.expired() and (c.info is not None or c.from_npm)),
+    """Certificates a new host may use: readable or listed by NPM, valid now, for servers."""
+    return sorted((c for c in inv.certs.values()
+                   if not c.expired() and (c.info is not None or c.from_npm) and not not_for_servers(c)),
                   key=lambda c: (c.npm.name.lower(), c.npm.id))
 
 
@@ -181,6 +195,8 @@ def check(form: HostForm, inv: Inventory, *, domains: tuple[str, ...], rewrite_t
             err("host.err.cert_expired", cert=cert.npm.name[:80])
         elif cert.info is None and not cert.from_npm:
             err("host.err.cert_unreadable", cert=cert.npm.name[:80])
+        elif not_for_servers(cert):
+            err("host.err.cert_not_server", cert=cert.npm.name[:80])
         else:
             for n in names[:MAX_NAMES]:
                 if NAME_RE.fullmatch(n) and cert.covers(n) is not True:

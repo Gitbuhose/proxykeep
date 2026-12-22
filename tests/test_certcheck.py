@@ -16,7 +16,7 @@ from proxykeep.certcheck import TrustStore, load_trust, verify_chain
 from proxykeep.config import ConfigError
 from proxykeep.providers.npm import parse_certificate
 
-from certgen import CLIENT, SERVER, USES, ca, chain_pem, leaf, pem, used_leaf
+from certgen import CLIENT, PURPOSES, SERVER, ca, chain_pem, leaf, pem, used_leaf
 from fakes.npm import FakeNpm
 
 NOW = datetime.now(UTC)
@@ -268,9 +268,15 @@ def test_lets_encrypt_without_pem_cannot_be_checked():
     assert [p.key for p in certcheck.check_target(certs[1], None, store(ca()[0]))[0]] == ["no_pem"]
 
 
-@pytest.mark.parametrize("label, eku, ku, ok", USES, ids=[u[0] for u in USES])
-def test_for_servers(label, eku, ku, ok):
-    assert certcheck.for_servers(used_leaf(eku, ku)) is ok
+@pytest.mark.parametrize("label, eku, ku, ns, ok", PURPOSES, ids=[u[0] for u in PURPOSES])
+def test_for_servers(label, eku, ku, ns, ok):
+    assert certcheck.for_servers(used_leaf(eku, ku, ns=ns)) is ok
+    assert certcheck.for_servers(used_leaf(eku, ku, ns=ns, key="ec")) is ok
+
+
+@pytest.mark.parametrize("broken", ["", "0302", "04020640", "030100"])
+def test_a_certificate_type_that_cannot_be_read_is_not_for_servers(broken):
+    assert certcheck.for_servers(used_leaf(None, None, ns=bytes.fromhex(broken))) is False
 
 
 def test_target_must_be_a_server_certificate():

@@ -12,6 +12,7 @@ from proxykeep import changes, dnsedit, hostcreate
 from proxykeep.providers.dns import Rewrite
 
 import scenario
+from certgen import CLIENT, chain_pem, pem, used_leaf
 from fakes.adguard import FakeAdGuard
 from webhelp import make_client, setup_account, token
 
@@ -138,6 +139,16 @@ def test_checks_before_npm(site, names, extra, error):
     c, npm, ag = site
     r = c.post("/hosts/new", data=fields(c, names=names, **extra))
     assert r.status_code == 400 and error in r.text and 'id="host-problems"' in r.text
+    assert not npm.host_creates and not ag.writes and not all_changes(c)
+
+
+def test_certificate_for_clients_only_is_neither_offered_nor_taken(site):
+    c, npm, ag = site
+    npm.cert(31, "client-only", pem(used_leaf([CLIENT], None, days_left=300)), chain_pem())
+    page = c.get("/hosts/new").text
+    assert '<option value="26"' in page and '<option value="31"' not in page
+    r = c.post("/hosts/new", data=fields(c, certificate_id="31"))
+    assert r.status_code == 400 and "client-only is not one for servers" in r.text
     assert not npm.host_creates and not ag.writes and not all_changes(c)
 
 
