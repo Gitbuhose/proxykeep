@@ -144,8 +144,9 @@ def _use_for_servers(cert: x509.Certificate) -> bool:
 
 
 def ca_for_servers(cert: x509.Certificate) -> bool:
-    """What OpenSSL's purpose asks of a CA in a path for a server: an extended key usage,
-    if it has one, for servers. One that cannot be read counts as "not for servers"."""
+    """What OpenSSL's purpose asks of the extended key usage of a CA in a path for a
+    server: if there is one, it is for servers. One that cannot be read counts as "not
+    for servers". Whether the certificate is a CA at all is not looked at here."""
     try:
         return _use_for_servers(cert)
     except certs.BROKEN:

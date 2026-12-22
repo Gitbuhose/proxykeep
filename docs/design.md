@@ -368,8 +368,12 @@ certificate below it (measured by the second review: `openssl verify -purpose ss
 and the receiver refuse, the first version here let it pass). `verify_chain` now refuses
 such a path with the state "purpose", for intermediates and for the anchor; a test
 holds it against OpenSSL for seven usages in both places. A cross-sign that the upload
-would keep in the chain it sends is held to the same rule and left out otherwise (the
-receiver refused such a chain, measured by the third review). Where several paths are
+would keep in the chain it sends is held to the same rule and left out otherwise: the
+receiver and every client that follows OpenSSL's rule refused the chain with it
+(measured by the third review). The price, measured by the fourth: a client that trusts
+only the cross-sign's issuer and does not look at a CA's extended key usage (Java's
+PKIX check) took the chain with it and finds no path without it. Such a cross-sign is
+a CA's mistake, and the hint says what was left out. Where several paths are
 possible the search takes a good one also when OpenSSL, which does not go back, stops
 at one for clients (measured, with a trust anchor that is itself for clients only); and
 three encodings of the Netscape type that no CA writes are refused here and taken by
@@ -503,9 +507,9 @@ chain as before a switch (`certcheck.verify_chain`). **No fixed names required**
 several domains, and the preview shows which hosts the certificate covers.
 
 What goes to NPM: the server certificate and the chain in the order of the path found,
-then cross-signs the path did not use – only if they are valid and carry the key of a CA
-on the path or of the anchor; any other certificate with a CA's name is left out with a
-hint. Self-signed roots are left out (the clients' trust store holds them). Without any
+then cross-signs the path did not use – only if they are valid, carry the key of a CA
+on the path or of the anchor and have no extended key usage that excludes servers
+(added 2026-12-22); any other certificate with a CA's name is left out with a hint. Self-signed roots are left out (the clients' trust store holds them). Without any
 chain the `intermediate_certificate` part is left out (NPM accepts that, measured).
 
 **Hints that do not stop the upload** (decided 2026-12-03): not valid longer than the
@@ -1328,7 +1332,7 @@ real setup.
       let go: the client must take some of it in every 30 s (looked at twice a second), or
       the connection is cut. An answer that has not moved for 3 s counts as not taken:
       at most 64 connections are in that state, and one more cuts the one that got
-      there first. An answer that moves every few seconds is not counted. The first
+      there first. An answer that moves at least every 3 s is not counted. The first
       version counted every answer under watch and cut the oldest – measured by the
       second review with a 16 KiB send buffer: of 30 downloads at 20 kB/s none arrived
       whole once 70 connections asked for the same file and never read (on `main`: all
@@ -1387,7 +1391,7 @@ real setup.
       reverse proxy does that to an interface for a few people.
     - Nothing counts by client address, because behind a reverse proxy all clients
       share one.
-    - A client that takes a few bytes of its answer every few seconds keeps its
+    - A client that takes a few bytes of its answer at least every 3 s keeps its
       connection, as on `main`, and nothing but the file limit bounds their number; one
       that takes less often than every 3 s is among the 64 and can be cut for newer
       ones (measured by the third review: readers that pause for 5 s between pieces,
@@ -1424,8 +1428,12 @@ real setup.
     constraints, or with Netscape CA bits, passes the upload and is refused by the
     receiver; an intermediate without basic constraints is refused here and taken by
     the receiver); a root without any extension counts as a CA here and not for
-    OpenSSL; and a certificate in `EXTRA_CA_FILE` is trusted as it is also when it is
-    not self-signed.
+    OpenSSL; a certificate in `EXTRA_CA_FILE` is trusted as it is also when it is not
+    self-signed; and a chain the upload calls good is not always one the receiver takes:
+    cross-signs are appended at the end, and the receiver wants each certificate signed
+    by the next (a cross-sign of an intermediate, two cross-signs of the anchor), and a
+    kept cross-sign is not asked whether it is a CA at all (measured by the fourth
+    review; the push then fails with the receiver's message).
 - **First start:** setup page protected by a setup code from the container log.
 - **Switch runs in the background** (decided 2026-12-03, instead of the request as in
   HomeKeep): the run page refreshes itself (`<meta http-equiv="refresh">`, no script).

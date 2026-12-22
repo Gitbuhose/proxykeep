@@ -22,7 +22,7 @@ The rules here apply before the application sees anything:
   WRITE_TIMEOUT seconds, or the connection is cut. An answer that has not moved for a
   tenth of that time counts as not taken: at most MAX_UNREAD connections are in that
   state at a time, and one more cuts the one that got there first. A client that takes
-  some of its answer every few seconds is not cut for what others do. The watch starts
+  some of its answer at least every 3 s is not cut for what others do. The watch starts
   when asyncio's buffer is full or the connection is let go; an answer that fits into
   the buffer (with TLS about half a megabyte) waits for that among the MAX_WAITING.
 - With TLS, the handshake has HEAD_TIMEOUT seconds instead of asyncio's 60.

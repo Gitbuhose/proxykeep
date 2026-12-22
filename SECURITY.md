@@ -32,13 +32,14 @@ Until version 1.0, only the newest release and `main` receive fixes.
   read at a time; this is checked before any route.
 - A connection gets 10 seconds to send a complete request head, counted from its start or
   from the answer before, and a TLS handshake as long; at most 128 connections wait for a
-  request at a time; an answer is cut when the client takes nothing of it for 30 seconds,
-  and of the answers under that watch at most 64 may stand still at a time. This is checked before the app
+  request at a time; an answer is cut when the client takes nothing of it for 30 seconds
+  (over TLS the count can start up to 10 seconds late), and of the answers under that
+  watch at most 64 may stand still at a time. This is checked before the app
   (`proxykeep/web/connguard.py`). A flood of new connections still costs service while it
   lasts; nothing is counted per client address.
 - A certificate is uploaded, switched to or given to a new proxy host only if its key
   usage and extended key usage allow TLS server authentication (OpenSSL's rule); upload
-  and switch hold the CAs of its path to the same rule.
+  and switch hold the extended key usage of the CAs of its path to the same rule.
 - Every answer of the app carries the security headers (Content-Security-Policy without
   inline scripts, `X-Frame-Options: DENY`, `nosniff`), error answers included. uvicorn's
   own answer to a malformed request comes before the app and is the one exception.
