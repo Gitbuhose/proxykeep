@@ -67,7 +67,7 @@ def cmd_serve(settings: config.Settings, _args) -> int:
     if now != before:
         log.info("limit of open files raised from %d to %d", before, now)
     uvicorn.run(app, host=settings.listen_host, port=settings.listen_port, log_config=None, access_log=True,
-                proxy_headers=False, server_header=False, http=connguard.protocol(),
+                proxy_headers=False, server_header=False, http=connguard.protocol(), ws="none",
                 loop="proxykeep.web.connguard:new_loop", **ssl)
     return 0
 

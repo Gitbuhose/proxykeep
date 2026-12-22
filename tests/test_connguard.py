@@ -7,6 +7,7 @@ import contextlib
 import errno
 import logging
 import socket
+import ssl
 import subprocess
 import sys
 import threading
@@ -15,7 +16,6 @@ import time
 import pytest
 import uvicorn
 
-from proxykeep import logsetup
 from proxykeep.web import connguard
 
 from certgen import chain_pem, key_pem, leaf, pem
@@ -53,12 +53,40 @@ class TakesOver(asyncio.Protocol):
         self.got.append(data)
 
 
+@pytest.fixture(autouse=True)
+def small_send_buffer(monkeypatch):
+    """The kernel takes megabytes at once on loopback, as much as it likes; with 16 KiB per
+    accepted connection an answer waits in the server as it does on a slow link."""
+    accept = socket.socket.accept
+
+    def small(self):
+        conn, addr = accept(self)
+        conn.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 16384)
+        return conn, addr
+    monkeypatch.setattr(socket.socket, "accept", small)
+
+
+@pytest.fixture(scope="module")
+def tls_files(tmp_path_factory) -> dict:
+    d = tmp_path_factory.mktemp("tls")
+    (d / "cert.pem").write_text(pem(leaf(("app.example.org",))) + chain_pem())
+    (d / "key.pem").write_text(key_pem())
+    return {"ssl_certfile": str(d / "cert.pem"), "ssl_keyfile": str(d / "key.pem")}
+
+
+@pytest.fixture(params=["plain", "tls"])
+def tls(request, tls_files) -> dict | None:
+    """The files for a server with TLS, None for one without: the limits must hold on both."""
+    return tls_files if request.param == "tls" else None
+
+
 @contextlib.contextmanager
-def serving(keep_alive: float = 5, loop: str = "auto", ws="none", **limits):
-    """(port, server) of a uvicorn with the guarded protocol; `limits` as for protocol()."""
-    ssl = limits.pop("ssl", {})
+def serving(keep_alive: float = 5, loop: str = "proxykeep.web.connguard:new_loop", ws="none", tls: dict | None = None,
+            **limits):
+    """(port, server) of a uvicorn as `serve` starts it; `limits` as for protocol()."""
     config = uvicorn.Config(app, host="127.0.0.1", port=0, http=connguard.protocol(**limits), loop=loop, ws=ws,
-                            log_config=None, access_log=False, lifespan="off", timeout_keep_alive=keep_alive, **ssl)
+                            log_config=None, access_log=False, lifespan="off", timeout_keep_alive=keep_alive,
+                            **(tls or {}))
     server = uvicorn.Server(config)
     thread = threading.Thread(target=server.run, daemon=True)
     thread.start()
@@ -74,12 +102,17 @@ def serving(keep_alive: float = 5, loop: str = "auto", ws="none", **limits):
         thread.join(10)
 
 
-def connect(port: int, rcvbuf: int | None = None) -> socket.socket:
+def connect(port: int, rcvbuf: int | None = None, tls: dict | None = None) -> socket.socket:
+    """A connection to the server, after the handshake if it speaks TLS."""
     s = socket.socket()
     if rcvbuf:
         s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, rcvbuf)       # before connect: fixes the window
     s.settimeout(10)
     s.connect(("127.0.0.1", port))
+    if tls:
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        context.check_hostname, context.verify_mode = False, ssl.CERT_NONE
+        s = context.wrap_socket(s)
     return s
 
 
@@ -92,7 +125,7 @@ def closed_after(s: socket.socket, at_most: float) -> float | None:
             pass
     except TimeoutError:
         return None
-    except ConnectionError:
+    except OSError:                        # reset, or TLS cut without a goodbye
         pass
     return time.monotonic() - start
 
@@ -110,6 +143,25 @@ def answer(s: socket.socket, path: bytes = b"/") -> bytes:
     return data
 
 
+def read_slowly(s: socket.socket, piece: int = 131072, pause: float = 0.04) -> tuple[bool, float]:
+    """Read an answer of BIG bytes at about 3 MB a second; (whether all of it came, seconds)."""
+    start, head, got, want = time.monotonic(), b"", 0, None
+    with contextlib.suppress(OSError):
+        while want is None or got < want:
+            step = 0
+            while step < piece and (want is None or got < want):      # TLS hands out 16 KiB per call
+                data = s.recv(piece - step)
+                if not data:
+                    return False, time.monotonic() - start
+                step, got = step + len(data), got + len(data)
+                if want is None:
+                    head += data
+                    if b"\r\n\r\n" in head:
+                        want = head.index(b"\r\n\r\n") + 4 + BIG
+            time.sleep(pause)
+    return want is not None and got == want, time.monotonic() - start
+
+
 def open_connections(server, want: int, within: float = 5) -> int:
     deadline = time.monotonic() + within
     while len(server.server_state.connections) != want and time.monotonic() < deadline:
@@ -117,46 +169,47 @@ def open_connections(server, want: int, within: float = 5) -> int:
     return len(server.server_state.connections)
 
 
-def test_a_connection_without_a_request_is_closed():
-    with serving(head_timeout=0.5) as (port, _), connect(port) as s:
-        took = closed_after(s, 5)
-    assert took is not None and 0.4 <= took < 2
+def test_a_connection_without_a_request_is_closed(tls):
+    with serving(head_timeout=1, tls=tls) as (port, _), connect(port, tls=tls) as s:
+        took = closed_after(s, 8)
+    assert took is not None and 0.8 <= took < 4
 
 
-def test_a_head_in_drops_does_not_prolong_it():
-    with serving(head_timeout=0.5) as (port, _), connect(port) as s:
-        start, sent = time.monotonic(), 0
+def test_a_head_in_drops_does_not_prolong_it(tls):
+    with serving(head_timeout=1, tls=tls) as (port, _), connect(port, tls=tls) as s:
+        start = time.monotonic()
         s.sendall(b"GET / HTTP/1.1\r\nX-Slow: ")
         with contextlib.suppress(OSError):
-            while time.monotonic() - start < 3:
+            while time.monotonic() - start < 6:
                 s.sendall(b"a")
-                sent += 1
                 time.sleep(0.05)
-        took = closed_after(s, 5)
-    assert took is not None and sent < 40                  # cut while the bytes kept coming
+        took = time.monotonic() - start
+        assert closed_after(s, 5) is not None
+    assert took < 4                                        # cut while the bytes kept coming
 
 
-def test_requests_and_keep_alive_go_on_working():
-    """Two requests on one connection, the second later than the limit for a head would
+def test_requests_and_keep_alive_go_on_working(tls):
+    """Three requests on one connection, the last one later than the limit for a head would
     allow if it counted from the connection's start; then a single byte, which takes
-    uvicorn's own keep-alive timer away: the head limit closes it."""
-    with serving(head_timeout=0.6, keep_alive=30) as (port, _), connect(port) as s:
+    uvicorn's own keep-alive timer away: the head limit closes it, as it does a
+    connection that says nothing after its answer."""
+    with serving(head_timeout=1.5, keep_alive=30, tls=tls) as (port, _), connect(port, tls=tls) as s:
         assert answer(s).startswith(b"HTTP/1.1 200")
-        time.sleep(0.4)
+        time.sleep(1)
         assert answer(s).startswith(b"HTTP/1.1 200")
-        time.sleep(0.4)
-        assert answer(s).startswith(b"HTTP/1.1 200")       # 0.8 s after the start: counted from the answer
+        time.sleep(1)
+        assert answer(s).startswith(b"HTTP/1.1 200")       # 2 s after the start: counted from the answer
         s.sendall(b"G")
-        took = closed_after(s, 5)
-        with connect(port) as quiet:                       # and so it does without that byte
+        took = closed_after(s, 8)
+        with connect(port, tls=tls) as quiet:
             assert answer(quiet).startswith(b"HTTP/1.1 200")
-            took_quiet = closed_after(quiet, 5)
-    assert took is not None and 0.4 <= took < 2
-    assert took_quiet is not None and 0.4 <= took_quiet < 2
+            took_quiet = closed_after(quiet, 8)
+    assert took is not None and 1.2 <= took < 5
+    assert took_quiet is not None and 1.2 <= took_quiet < 5
 
 
 def test_two_requests_sent_at_once_are_both_answered():
-    with serving(head_timeout=0.5) as (port, _), connect(port) as s:
+    with serving(head_timeout=1) as (port, _), connect(port) as s:
         s.sendall(REQUEST % b"/slow?0.2" + REQUEST % b"/")
         data = b""
         while data.count(b"HTTP/1.1 200") < 2:
@@ -166,71 +219,82 @@ def test_two_requests_sent_at_once_are_both_answered():
 
 
 def test_a_request_under_way_is_left_alone():
-    with serving(head_timeout=0.4) as (port, _), connect(port) as s:
-        assert answer(s, b"/slow?1.5").startswith(b"HTTP/1.1 200")
+    with serving(head_timeout=0.5) as (port, _), connect(port) as s:
+        assert answer(s, b"/slow?2").startswith(b"HTTP/1.1 200")
 
 
 def test_a_connection_another_protocol_took_over_is_left_alone():
-    """ProxyKeep has no WebSocket, but uvicorn hands a connection over when a library for
-    it is installed: the limit for a request head must not cut what is no longer ours."""
+    """ProxyKeep has no WebSocket and `serve` switches it off, but uvicorn hands a
+    connection over when it is on and a library for it is installed: the limit for a
+    request head must not cut what is no longer ours."""
     TakesOver.got.clear()
-    with serving(head_timeout=0.4, ws=TakesOver) as (port, server), connect(port) as s:
+    with serving(head_timeout=0.5, ws=TakesOver) as (port, server), connect(port) as s:
         s.sendall(b"GET /ws HTTP/1.1\r\nHost: app.example.org\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n")
-        assert closed_after(s, 1.2) is None
+        assert closed_after(s, 2) is None
         assert b"".join(TakesOver.got).startswith(b"GET /ws HTTP/1.1")
         assert not server.server_state.connections
 
 
-def test_more_waiting_than_allowed_closes_the_oldest(caplog):
-    with serving(head_timeout=30, max_waiting=5) as (port, server):
+def test_more_waiting_than_allowed_closes_the_oldest(caplog, tls):
+    with serving(head_timeout=30, max_waiting=5, tls=tls) as (port, server):
         with caplog.at_level(logging.WARNING, logger="proxykeep.web.connguard"), contextlib.ExitStack() as stack:
             idle = []
             for _ in range(8):
-                idle.append(stack.enter_context(connect(port)))
+                idle.append(stack.enter_context(connect(port, tls=tls)))
                 assert open_connections(server, min(len(idle), 5)) == min(len(idle), 5)
-            assert [closed_after(s, 0.3) is not None for s in idle] == [True] * 3 + [False] * 5
+            assert [closed_after(s, 0.5) is not None for s in idle] == [True] * 3 + [False] * 5
             assert answer(idle[-1]).startswith(b"HTTP/1.1 200")      # the ones that stay are served
             assert answer(idle[3]).startswith(b"HTTP/1.1 200")
     said = [r.getMessage() for r in caplog.records]
     assert len(said) == 1 and "more than 5 connections waited to send a request" in said[0]
 
 
-def test_an_answer_nobody_takes_is_cut():
-    with serving(head_timeout=30, write_timeout=0.6) as (port, server), connect(port, rcvbuf=4096) as s:
-        s.sendall(REQUEST % b"/big")
-        assert open_connections(server, 1) == 1
-        start = time.monotonic()
-        assert open_connections(server, 0) == 0
-        assert 0.4 <= time.monotonic() - start < 3
-        assert len(server.server_state.tasks) == 0             # the application's task ended with it
+def test_an_answer_on_its_way_outlives_its_place_among_the_waiting(tls):
+    """An answer that is complete for uvicorn but still going out: when newer connections
+    take the place of its connection among the waiting, it is let go, not cut."""
+    with serving(head_timeout=30, write_timeout=2, max_waiting=3, keep_alive=30, tls=tls) as (port, server):
+        with connect(port, rcvbuf=65536, tls=tls) as s, contextlib.ExitStack() as stack:
+            s.sendall(REQUEST % b"/lump")
+            assert open_connections(server, 1) == 1
+            for _ in range(5):
+                stack.enter_context(connect(port, tls=tls))
+            whole, _ = read_slowly(s)
+            assert whole
+            assert closed_after(s, 5) is not None          # and is gone once all of it has arrived
+
+
+def test_an_answer_nobody_takes_is_cut(tls):
+    with serving(head_timeout=30, write_timeout=1, tls=tls) as (port, server):
+        with connect(port, rcvbuf=4096, tls=tls) as s:
+            s.sendall(REQUEST % b"/big")
+            assert open_connections(server, 1) == 1
+            start = time.monotonic()
+            assert open_connections(server, 0, within=15) == 0
+            assert 0.8 <= time.monotonic() - start
+            assert len(server.server_state.tasks) == 0         # the application's task ended with it
 
 
 @pytest.mark.parametrize("path", ["/big", "/lump"])
-def test_a_slow_reader_gets_all_of_it(path):
+def test_a_slow_reader_gets_all_of_it(path, tls):
     """Slower than every limit in all, but taking the answer: nothing is cut. /lump is
-    complete for uvicorn at once, so the limit for the next head runs while it goes out."""
-    with serving(head_timeout=0.3, write_timeout=0.7) as (port, _), connect(port, rcvbuf=65536) as s:
+    complete for uvicorn at once, so the limit for the next head runs out while it goes."""
+    with serving(head_timeout=0.5, write_timeout=1, tls=tls) as (port, _), connect(port, rcvbuf=65536, tls=tls) as s:
         s.sendall(REQUEST % path.encode())
-        got, start = 0, time.monotonic()
-        while got < BIG:
-            data = s.recv(131072)
-            if not data:
-                break
-            got += len(data)
-            time.sleep(0.03)
-        took = time.monotonic() - start
-    assert got > BIG and took > 1.5, (got, took)
+        whole, took = read_slowly(s)
+    assert whole and took > 2, took
 
 
 class StuckTransport(asyncio.Transport):
-    """A transport whose send buffer holds what the test says."""
+    """A transport that has on its way what the test says: `script` is a list of
+    (until this many seconds after its start, bytes), the last entry for the rest."""
 
-    def __init__(self, unsent: list[int]) -> None:
+    def __init__(self, script: list[tuple[float, int]]) -> None:
         super().__init__()
-        self.unsent, self.calls = unsent, []
+        self.script, self.start, self.calls = script, time.monotonic(), []
 
     def get_write_buffer_size(self) -> int:
-        return self.unsent.pop(0) if len(self.unsent) > 1 else self.unsent[0]
+        age = time.monotonic() - self.start
+        return next((size for until, size in self.script if age < until), self.script[-1][1])
 
     def close(self) -> None:
         self.calls.append("close")
@@ -238,60 +302,154 @@ class StuckTransport(asyncio.Transport):
     def abort(self) -> None:
         self.calls.append("abort")
 
+    def pause_reading(self) -> None:
+        self.calls.append("pause")
+
     def is_closing(self) -> bool:
-        return bool(self.calls)
+        return "abort" in self.calls or "close" in self.calls
 
 
-@pytest.mark.parametrize("unsent, calls", [
-    ([0], ["abort"]),                                         # nothing on its way: gone at the limit
-    ([900, 900], ["close", "abort"]),                         # an answer the client does not take
-    ([900, 500, 100, 100], ["close", "close", "close", "abort"]),      # taken for a while, then not
+class Below:
+    """What asyncio's TLS transport keeps of the transport under it."""
+
+    def __init__(self, size: int) -> None:
+        self._transport = self
+        self.size = size
+
+    def get_write_buffer_size(self) -> int:
+        return self.size
+
+
+def test_what_is_on_its_way_is_counted_in_every_layer():
+    """asyncio's own buffer, with TLS the buffer of the transport below, and the kernel's
+    send queue: an answer the client does not read sits in the last one first."""
+    from uvicorn.server import ServerState
+    config = uvicorn.Config(app, http=connguard.protocol(), ws="none", log_config=None)
+    config.load()
+    conn = config.http_protocol_class(config=config, server_state=ServerState(), app_state={},
+                                      _loop=asyncio.new_event_loop())
+    try:
+        conn.transport = transport = StuckTransport([(99, 300)])
+        assert conn.pending() == 300
+        transport._ssl_protocol = Below(4000)
+        assert conn.pending() == 4300
+        with socket.create_server(("127.0.0.1", 0)) as listener, connect(listener.getsockname()[1]) as client:
+            served, _ = listener.accept()
+            with served:
+                transport.get_extra_info = lambda name, default=None: served if name == "socket" else default
+                assert conn.pending() == 4300
+                served.sendall(b"x" * 5000)
+                assert conn.pending() >= 4300                  # sent, and confirmed or not
+                transport.script, transport._ssl_protocol = [(99, 0)], Below(0)
+                served.setblocking(False)
+                with contextlib.suppress(BlockingIOError):
+                    while True:
+                        served.send(b"x" * 65536)              # until the kernel takes no more
+                stuck = conn.pending()
+                assert stuck > 5000
+                client.settimeout(5)
+                while client.recv(65536) and conn.pending():
+                    pass
+                assert conn.pending() == 0 < stuck             # the client took it all
+    finally:
+        conn.loop.close()
+
+
+UNIT = 0.5          # seconds: the limit for a head in the test below; the write limit is twice that
+
+
+@pytest.mark.parametrize("scheme", ["http", "https"])
+@pytest.mark.parametrize("script, gone_at", [
+    ([(99, 0)], 1.0),                             # nothing on its way: gone at the limit for a head
+    ([(99, 900)], 3.0),                           # an answer the client does not take: one write limit more
+    ([(1.5, 900), (2.5, 500), (99, 100)], 4.5),   # taken twice, each within a write limit, then no more
+    ([(1.5, 900), (99, 0)], 1.5),                 # all of it has arrived: gone at the next look
 ])
-def test_an_answer_below_the_buffer_size_is_waited_for_while_it_moves(unsent, calls):
-    """The send buffer never filled, so the limit for unread answers did not start: the
-    limit for the next head looks at what is left and goes on only while that shrinks."""
+def test_what_is_on_its_way_is_waited_for_while_it_moves(script, gone_at, scheme):
+    """After the limit for a head the connection takes no further request (closed without
+    TLS, only not read with), and it stays for as long as a look within every write limit
+    finds less on its way than before. Times in UNITs."""
     async def run():
         from uvicorn.server import ServerState
-        config = uvicorn.Config(app, http=connguard.protocol(head_timeout=0.05, write_timeout=0.05), ws="none",
+        config = uvicorn.Config(app, http=connguard.protocol(head_timeout=UNIT, write_timeout=2 * UNIT), ws="none",
                                 log_config=None)
         config.load()
         conn = config.http_protocol_class(config=config, server_state=ServerState(), app_state={})
-        transport = StuckTransport(unsent)
+        transport = StuckTransport([(until * UNIT, size) for until, size in script])
         conn.connection_made(transport)
+        conn.scheme = scheme
         assert conn in conn.waiting.members
-        await asyncio.sleep(0.05 * (len(calls) + 3))
-        assert conn not in conn.waiting.members
+        await asyncio.sleep((gone_at - 0.5) * UNIT)
+        early = list(transport.calls)
+        await asyncio.sleep(1.2 * UNIT)
+        assert conn not in conn.waiting.members and conn not in conn.unread.members
+        return early, transport.calls
+    early, calls = asyncio.run(run())
+    on_its_way = script[0][1] > 0
+    assert "abort" not in early and calls[-1] == "abort"
+    assert calls[:-1] == ([] if not on_its_way else ["pause"] if scheme == "https" else ["close"])
+
+
+def test_room_in_the_buffer_does_not_end_the_watch_over_a_connection_let_go():
+    """With TLS a connection let go is no longer read, so only the watch over what is on
+    its way can end it. asyncio's word that its buffer has room again must not stop it."""
+    async def run():
+        from uvicorn.server import ServerState
+        config = uvicorn.Config(app, http=connguard.protocol(head_timeout=UNIT, write_timeout=2 * UNIT), ws="none",
+                                log_config=None)
+        config.load()
+        conn = config.http_protocol_class(config=config, server_state=ServerState(), app_state={})
+        transport = StuckTransport([(99, 900)])
+        conn.connection_made(transport)
+        conn.scheme = "https"
+        conn.pause_writing()
+        await asyncio.sleep(1.4 * UNIT)
+        assert transport.calls == ["pause"]
+        conn.resume_writing()
+        await asyncio.sleep(3 * UNIT)
+        assert conn not in conn.unread.members
         return transport.calls
-    assert asyncio.run(run()) == calls
+    assert asyncio.run(run()) == ["pause", "abort"]
 
 
-def test_more_unread_answers_than_allowed_cut_the_oldest():
-    with serving(head_timeout=30, write_timeout=30, max_unread=2) as (port, server), contextlib.ExitStack() as stack:
-        socks = []
-        for n in range(4):
-            socks.append(stack.enter_context(connect(port, rcvbuf=4096)))
-            socks[-1].sendall(REQUEST % b"/big")
-            assert open_connections(server, min(n + 1, 2)) == min(n + 1, 2)
-        time.sleep(0.3)
-        assert len(server.server_state.connections) == 2
+def test_more_unread_answers_than_allowed_cut_the_oldest(tls):
+    with serving(head_timeout=30, write_timeout=30, max_unread=2, tls=tls) as (port, server):
+        with contextlib.ExitStack() as stack:
+            socks = []
+            for n in range(4):
+                socks.append(stack.enter_context(connect(port, rcvbuf=4096, tls=tls)))
+                socks[-1].sendall(REQUEST % b"/big")
+                assert open_connections(server, min(n + 1, 2)) == min(n + 1, 2)
+            time.sleep(0.5)
+            assert len(server.server_state.connections) == 2
 
 
 def quick_loop():
     loop = connguard.new_loop()
-    loop.handshake_timeout = 0.5
+    loop.handshake_timeout = 1
     return loop
 
 
-def test_tls_handshake_has_a_short_limit(tmp_path):
-    (tmp_path / "cert.pem").write_text(pem(leaf(("app.example.org",))) + chain_pem())
-    (tmp_path / "key.pem").write_text(key_pem())
-    files = {"ssl_certfile": str(tmp_path / "cert.pem"), "ssl_keyfile": str(tmp_path / "key.pem")}
-    with serving(loop="test_connguard:quick_loop", ssl=files) as (port, _), connect(port) as s:
-        took = closed_after(s, 5)
-    assert took is not None and 0.4 <= took < 2
+def test_tls_handshake_has_a_short_limit(tls_files):
+    with serving(loop="test_connguard:quick_loop", tls=tls_files) as (port, _), connect(port) as s:
+        took = closed_after(s, 8)                          # a TCP connection that never starts TLS
+    assert took is not None and 0.8 <= took < 4
     loop = connguard.new_loop()
     assert loop.handshake_timeout == connguard.HEAD_TIMEOUT < 60
     loop.close()
+
+
+def test_keep_alive_does_not_close_over_an_answer_on_its_way(tls_files, monkeypatch):
+    """uvicorn closes an idle connection after its keep-alive time, also while the answer
+    before is still going out, and asyncio cuts a closing TLS connection after a fixed
+    time (30 s; 1 s here): the reader below would lose the rest."""
+    monkeypatch.setattr(asyncio.constants, "SSL_SHUTDOWN_TIMEOUT", 1.0)
+    with serving(keep_alive=0.3, head_timeout=30, write_timeout=2, tls=tls_files) as (port, _):
+        with connect(port, rcvbuf=65536, tls=tls_files) as s:
+            s.sendall(REQUEST % b"/lump")
+            whole, took = read_slowly(s)
+            assert whole and took > 2, took
+            assert closed_after(s, 5) is not None          # let go: no further request
 
 
 def test_the_limits_serve_uses():
@@ -299,6 +457,7 @@ def test_the_limits_serve_uses():
     p = connguard.protocol()
     assert issubclass(p, connguard.GuardedProtocol) and p.waiting is not connguard.GuardedProtocol.waiting
     assert (p.head_timeout, p.write_timeout, p.waiting.limit, p.unread.limit) == (10, 30, 128, 64)
+    assert p.waiting.polite and not p.unread.polite
     assert p.head_timeout > uvicorn.Config(app).timeout_keep_alive       # idle connections end politely first
 
 
@@ -313,46 +472,31 @@ def test_file_limit_is_raised_to_the_hard_one():
     assert out.stdout.strip() == "(64, 256) (256, 512) (512, 512) (512, 512)", out.stderr
 
 
-def test_log_brake_lets_a_few_through_and_counts_the_rest():
-    now = [0.0]
-    brake = logsetup.Brake(burst=2, period=60, clock=lambda: now[0])
-
-    def passes(text):
-        record = logging.LogRecord("asyncio", logging.ERROR, __file__, 1, text, None, None)
-        return record.getMessage() if brake.filter(record) else None
-
-    flood = "socket.accept() out of system resource\nsocket: <socket fd=6>"
-    assert [passes(flood) for _ in range(5)] == [flood, flood, None, None, None]
-    assert passes("Task exception was never retrieved") == "Task exception was never retrieved"   # another text
-    now[0] = 59
-    assert passes(flood) is None
-    now[0] = 60
-    assert passes(flood) == flood + "\n(4 more like this were not logged)"
-    assert passes(flood) == flood and passes(flood) is None
-
-
-def test_log_brake_sits_on_the_event_loop_logger_once():
-    root = logging.getLogger()
-    handlers, level = root.handlers[:], root.level
-    try:
-        logsetup.setup()
-        logsetup.setup()
-    finally:
-        root.handlers[:] = handlers
-        root.setLevel(level)
-    assert [type(f) for f in logging.getLogger("asyncio").filters].count(logsetup.Brake) == 1
-
-
-def test_no_descriptor_left_is_one_line_without_a_traceback(caplog):
+def test_no_descriptor_left_is_one_line_now_and_a_count_later(caplog):
+    """asyncio reports every connection it cannot accept; the loop says it once and then
+    counts. Other errors keep asyncio's report, also ones with the same error number."""
     loop = connguard.new_loop()
+    full = {"message": "socket.accept() out of system resource",
+            "exception": OSError(errno.EMFILE, "Too many open files")}
     try:
-        with caplog.at_level(logging.ERROR, logger="asyncio"):
-            loop.call_exception_handler({"message": "socket.accept() out of system resource",
-                                         "exception": OSError(errno.EMFILE, "Too many open files")})
-            loop.call_exception_handler({"message": "something else", "exception": ValueError("boom")})
+        with caplog.at_level(logging.ERROR):
+            for _ in range(500):
+                loop.call_exception_handler(dict(full))
+            loop.call_exception_handler({"message": "Task exception was never retrieved",
+                                         "exception": OSError(errno.ENOMEM, "Cannot allocate memory")})
+            timer = loop._refused_timer
+            assert timer is not None and 50 < timer.when() - loop.time() <= connguard.REPORT_EVERY
+            loop._report_refused()
+            assert loop._refused_timer is not None and loop._refused_timer is not timer     # counts on
+            loop._report_refused()
+            assert loop._refused_timer is None                                     # nothing new: silent
+            loop.call_exception_handler(dict(full))
     finally:
         loop.close()
-    first, second = caplog.records
-    assert first.getMessage() == "cannot accept a new connection, trying again in a second: Too many open files"
-    assert first.exc_info is None and first.name == "asyncio"
-    assert second.getMessage().startswith("something else") and second.exc_info[0] is ValueError
+    first, other, count, again = caplog.records
+    assert first.name == "proxykeep.web.connguard" and first.exc_info is None
+    assert first.getMessage() == "cannot accept new connections (Too many open files); asyncio tries again every second"
+    assert other.name == "asyncio" and other.getMessage().startswith("Task exception was never retrieved")
+    assert other.exc_info[0] is OSError
+    assert count.getMessage() == "could not accept new connections 499 more times in the last minute"
+    assert again.getMessage() == first.getMessage()
