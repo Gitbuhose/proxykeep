@@ -19,8 +19,10 @@ The rules here apply before the application sees anything:
   is the idle ones that go.
 - An answer the client does not take: while the send buffer is full, or after the
   connection was let go, the client must take some of what is on its way in every
-  WRITE_TIMEOUT seconds, or the connection is cut. At most MAX_UNREAD connections are in
-  that state at a time; one more cuts the oldest.
+  WRITE_TIMEOUT seconds, or the connection is cut. An answer that has not moved for a
+  tenth of that time counts as not taken: at most MAX_UNREAD connections are in that
+  state at a time, and one more cuts the one that got there first. A client that takes
+  its answer, however slowly, is not cut for what others do.
 - With TLS, the handshake has HEAD_TIMEOUT seconds instead of asyncio's 60.
 
 "On its way" is counted over all layers (`pending()`): asyncio's buffers, with TLS also
@@ -34,9 +36,9 @@ here counts by client address (behind a reverse proxy all clients share one), so
 of new connections still costs service while it lasts; and unfinished TLS handshakes are
 limited in time only, not in number.
 
-The class builds on uvicorn's h11 protocol and on five of its members: `cycle` with
-`response_complete`, `transport`, `on_response_complete`, `timeout_keep_alive_handler`
-and `handle_websocket_upgrade`, and it reads `scheme`; `pending()` also reads two
+The class builds on uvicorn's h11 protocol and on these of its members: `cycle` with
+`response_complete`, `transport`, `loop`, `scheme`, `on_response_complete`,
+`timeout_keep_alive_handler` and `handle_websocket_upgrade`; `pending()` also reads two
 private members of asyncio's TLS transport. tests/test_connguard.py runs all of it
 against a real server, with and without TLS, so a uvicorn or a Python that changed them
 fails there and not in production.
@@ -48,7 +50,6 @@ import asyncio
 import errno
 import logging
 import struct
-import time
 
 from uvicorn.protocols.http.h11_impl import H11Protocol
 
@@ -65,13 +66,15 @@ WRITE_TIMEOUT = 30.0     # seconds in which a client must take some of an answer
 MAX_WAITING = 128
 MAX_UNREAD = 64
 LOOKS = 60               # looks at an answer on its way per WRITE_TIMEOUT
+STILL = 0.1              # of WRITE_TIMEOUT without progress, and an answer counts as not taken
 FILE_LIMIT = 65536       # the soft limit of open files is raised to the hard one, at most to this
 REPORT_EVERY = 60.0      # seconds between two log lines about dropped or refused connections
 
 
 class Row:
     """Connections in the order they came, at most `limit`; one more drops the oldest:
-    lets it go (`polite`) or cuts it."""
+    lets it go (`polite`) or cuts it. The log gets one line for the first one dropped and
+    then one a minute with the count."""
 
     def __init__(self, limit: int, what: str, *, polite: bool) -> None:
         self.limit = limit
@@ -79,7 +82,8 @@ class Row:
         self.polite = polite
         self.members: dict[GuardedProtocol, None] = {}
         self.dropped = 0
-        self.reported = -REPORT_EVERY
+        self._timer: asyncio.TimerHandle | None = None
+        self._loop: asyncio.AbstractEventLoop | None = None
 
     def add(self, conn: GuardedProtocol) -> None:
         self.members[conn] = None
@@ -90,12 +94,20 @@ class Row:
                 oldest.let_go()
             else:
                 oldest.cut()
-            self.dropped += 1
-        now = time.monotonic()
-        if self.dropped and now - self.reported >= REPORT_EVERY:
-            log.warning("more than %d connections %s at a time; closed the oldest (%d since the last report)",
+            if self._timer is None:
+                log.warning("more than %d connections %s at a time; closed the oldest", self.limit, self.what)
+                self._loop = conn.loop
+                self._timer = self._loop.call_later(REPORT_EVERY, self._report)
+            else:
+                self.dropped += 1
+
+    def _report(self) -> None:
+        self._timer = None
+        if self.dropped:
+            log.warning("more than %d connections %s at a time; closed the oldest %d more times in the last minute",
                         self.limit, self.what, self.dropped)
-            self.dropped, self.reported = 0, now
+            self.dropped = 0
+            self._timer = self._loop.call_later(REPORT_EVERY, self._report)
 
     def discard(self, conn: GuardedProtocol) -> None:
         self.members.pop(conn, None)
@@ -103,7 +115,7 @@ class Row:
 
 def _rows(max_waiting: int, max_unread: int) -> dict:
     return {"waiting": Row(max_waiting, "waited to send a request", polite=True),
-            "unread": Row(max_unread, "did not take their answer", polite=False)}
+            "unread": Row(max_unread, "took nothing of their answer", polite=False)}
 
 
 class GuardedProtocol(H11Protocol):
@@ -220,17 +232,20 @@ class GuardedProtocol(H11Protocol):
         if self._write_timer is None and not self._gone:
             self._stuck, self._stuck_since = self.pending(), self.loop.time()
             self._write_timer = self.loop.call_later(self.write_timeout / LOOKS, self._look)
-            self.unread.add(self)
 
     def _look(self) -> None:
         self._write_timer = None
         left, now = self.pending(), self.loop.time()
         if left < self._stuck:                # the client takes it, if slowly
             self._stuck, self._stuck_since = left, now
-        if (self._let_go and not left) or now - self._stuck_since >= self.write_timeout:
+            self.unread.discard(self)
+        still = now - self._stuck_since
+        if (self._let_go and not left) or still >= self.write_timeout:
             self.cut()                        # all of it has arrived, or none of it for too long
-        else:
-            self._write_timer = self.loop.call_later(self.write_timeout / LOOKS, self._look)
+            return
+        self._write_timer = self.loop.call_later(self.write_timeout / LOOKS, self._look)
+        if still >= self.write_timeout * STILL:
+            self.unread.add(self)             # may cut the one that has stood still longest
 
     def pause_writing(self) -> None:
         super().pause_writing()

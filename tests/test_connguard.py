@@ -320,6 +320,7 @@ class Below:
         return self.size
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="the kernel's send queue is read the Linux way")
 def test_what_is_on_its_way_is_counted_in_every_layer():
     """asyncio's own buffer, with TLS the buffer of the transport below, and the kernel's
     send queue: an answer the client does not read sits in the last one first."""
@@ -404,7 +405,7 @@ def test_room_in_the_buffer_does_not_end_the_watch_over_a_connection_let_go():
         conn.scheme = "https"
         conn.pause_writing()
         await asyncio.sleep(1.4 * UNIT)
-        assert transport.calls == ["pause"]
+        assert transport.calls == ["pause"] and conn not in conn.waiting.members
         conn.resume_writing()
         await asyncio.sleep(3 * UNIT)
         assert conn not in conn.unread.members
@@ -412,16 +413,133 @@ def test_room_in_the_buffer_does_not_end_the_watch_over_a_connection_let_go():
     assert asyncio.run(run()) == ["pause", "abort"]
 
 
-def test_more_unread_answers_than_allowed_cut_the_oldest(tls):
-    with serving(head_timeout=30, write_timeout=30, max_unread=2, tls=tls) as (port, server):
+def test_more_answers_not_taken_than_allowed_cut_the_one_that_stood_still_longest(tls):
+    """An answer counts as not taken once it has not moved for a tenth of the write limit
+    (0.8 s here); two may be in that state, the others go, oldest first."""
+    with serving(head_timeout=30, write_timeout=8, max_unread=2, tls=tls) as (port, server):
         with contextlib.ExitStack() as stack:
             socks = []
-            for n in range(4):
+            for _ in range(4):
                 socks.append(stack.enter_context(connect(port, rcvbuf=4096, tls=tls)))
                 socks[-1].sendall(REQUEST % b"/big")
-                assert open_connections(server, min(n + 1, 2)) == min(n + 1, 2)
+                time.sleep(0.1)
+            assert open_connections(server, 4) == 4            # not yet: none has stood still for long
+            assert open_connections(server, 2) == 2
             time.sleep(0.5)
             assert len(server.server_state.connections) == 2
+            assert closed_after(socks[0], 2) is not None and closed_after(socks[1], 2) is not None
+            whole, _ = read_slowly(socks[3], pause=0)          # the ones that stay can still take theirs
+            assert whole
+
+
+def test_a_reader_is_not_cut_for_answers_that_others_do_not_take(tls):
+    """A slow download is under the same watch as an answer nobody takes, but it moves:
+    however many others stand still, it arrives whole."""
+    with serving(head_timeout=30, write_timeout=6, max_unread=2, tls=tls) as (port, server):
+        with connect(port, rcvbuf=65536, tls=tls) as s, contextlib.ExitStack() as stack:
+            s.sendall(REQUEST % b"/big")
+            result = []
+            reader = threading.Thread(target=lambda: result.append(read_slowly(s, pause=0.08)), daemon=True)
+            reader.start()
+            time.sleep(0.3)                                    # the download is under way and has paused the server
+            for _ in range(6):
+                other = stack.enter_context(connect(port, rcvbuf=4096, tls=tls))
+                other.sendall(REQUEST % b"/big")
+            assert open_connections(server, 7) == 7
+            assert open_connections(server, 3) == 3            # four of the six were cut
+            reader.join(30)
+            assert result and result[0][0] and result[0][1] > 2, result
+
+
+def guarded(script, scheme="https", **limits):
+    """A connection of the guarded protocol on a StuckTransport; call it in a running loop."""
+    from uvicorn.server import ServerState
+    config = uvicorn.Config(app, http=connguard.protocol(**limits), ws="none", log_config=None)
+    config.load()
+    conn = config.http_protocol_class(config=config, server_state=ServerState(), app_state={})
+    transport = StuckTransport(script)
+    conn.connection_made(transport)
+    conn.scheme = scheme
+    return conn, transport
+
+
+def test_a_connection_that_ends_leaves_its_rows_and_timers():
+    async def run():
+        conn, transport = guarded([(99, 900)], head_timeout=30, write_timeout=2)
+        conn.pause_writing()
+        await asyncio.sleep(0.4)                               # a tenth of the write limit, twice
+        assert conn in conn.waiting.members and conn in conn.unread.members
+        assert conn._head_timer is not None and conn._write_timer is not None
+        conn.connection_lost(None)
+        assert conn not in conn.waiting.members and conn not in conn.unread.members
+        assert conn._head_timer is None and conn._write_timer is None
+        return transport.calls
+    assert asyncio.run(run()) in ([], ["close"])               # uvicorn closes what is closed already
+
+
+def test_room_in_the_buffer_ends_the_watch_over_a_connection_in_use():
+    """asyncio says its buffer is full, later that it has room again: the answer moves,
+    the connection is not among the ones that take nothing, and nothing cuts it later."""
+    async def run():
+        conn, transport = guarded([(99, 900)], head_timeout=30, write_timeout=2)
+        conn.pause_writing()
+        await asyncio.sleep(0.4)
+        assert conn in conn.unread.members
+        conn.resume_writing()
+        assert conn not in conn.unread.members and conn._write_timer is None
+        await asyncio.sleep(2.2)
+        return transport.calls
+    assert asyncio.run(run()) == []
+
+
+def test_an_answer_that_moves_again_no_longer_counts_as_not_taken():
+    async def run():
+        conn, transport = guarded([(0.8, 900), (99, 500)], head_timeout=30, write_timeout=2)
+        conn.pause_writing()
+        await asyncio.sleep(0.5)
+        assert conn in conn.unread.members                     # stood still for a tenth of the write limit
+        await asyncio.sleep(0.5)
+        assert conn not in conn.unread.members                 # the client took some
+        await asyncio.sleep(0.4)
+        assert conn in conn.unread.members                     # and then no more
+        return transport.calls
+    assert asyncio.run(run()) == []
+
+
+def test_keep_alive_lets_go_and_frees_the_place_among_the_waiting():
+    """uvicorn's keep-alive timer with an answer on its way: let go, as after the limit
+    for a head, so the connection no longer counts among the ones waiting for a request."""
+    async def run():
+        conn, transport = guarded([(99, 900)], head_timeout=30, write_timeout=2)
+        assert conn in conn.waiting.members and conn._head_timer is not None
+        conn.timeout_keep_alive_handler()
+        assert conn not in conn.waiting.members and conn._head_timer is None
+        return transport.calls
+    assert asyncio.run(run()) == ["pause"]
+
+
+def test_a_row_says_it_once_and_then_counts(caplog):
+    async def run():
+        made = [guarded([(99, 0)], head_timeout=30, max_waiting=1)]
+        row = type(made[0][0]).waiting
+        for _ in range(3):
+            conn, transport = guarded([(99, 0)])
+            type(conn).waiting = row                           # all four in the row of the first
+            conn.waiting.discard(conn)
+            row.add(conn)
+            made.append((conn, transport))
+        timer = row._timer
+        assert timer is not None and 50 < timer.when() - asyncio.get_running_loop().time() <= connguard.REPORT_EVERY
+        row._report()
+        assert row._timer is not None and row._timer is not timer         # counts on
+        row._report()
+        assert row._timer is None                                          # nothing new: silent
+        return [t.calls for _, t in made]
+    with caplog.at_level(logging.WARNING, logger="proxykeep.web.connguard"):
+        assert asyncio.run(run()) == [["abort"], ["abort"], ["abort"], []]
+    assert [r.getMessage() for r in caplog.records] == [
+        "more than 1 connections waited to send a request at a time; closed the oldest",
+        "more than 1 connections waited to send a request at a time; closed the oldest 2 more times in the last minute"]
 
 
 def quick_loop():
