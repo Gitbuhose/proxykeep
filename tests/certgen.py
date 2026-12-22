@@ -52,8 +52,47 @@ def _leaf_key(kind: str):
     return rsa.generate_private_key(65537, 2048) if kind == "rsa" else ec.generate_private_key(ec.SECP256R1())
 
 
+def key_usage(*on: str) -> x509.KeyUsage:
+    """A key usage extension with only the named bits set."""
+    bits = ("digital_signature", "content_commitment", "key_encipherment", "data_encipherment", "key_agreement",
+            "key_cert_sign", "crl_sign", "encipher_only", "decipher_only")
+    return x509.KeyUsage(**{b: b in on for b in bits})
+
+
+ANY_EKU = x509.ObjectIdentifier("2.5.29.37.0")
+SERVER, CLIENT = x509.ExtendedKeyUsageOID.SERVER_AUTH, x509.ExtendedKeyUsageOID.CLIENT_AUTH
+# (label, extended key usage or None, key usage bits or None, a client takes it as a server's)
+USES = [
+    ("neither", None, None, True),
+    ("eku server", [SERVER], None, True),
+    ("eku server and client", [SERVER, CLIENT], None, True),
+    ("eku client", [CLIENT], None, False),
+    ("eku any", [ANY_EKU], None, False),
+    ("eku any and client", [ANY_EKU, CLIENT], None, False),
+    ("ku signature", None, ("digital_signature",), True),
+    ("ku key encipherment", None, ("key_encipherment",), True),
+    ("ku key agreement", None, ("key_agreement",), True),
+    ("ku content commitment", None, ("content_commitment",), False),
+    ("ku data encipherment", None, ("data_encipherment",), False),
+    ("ku crl sign", None, ("crl_sign",), False),
+    ("ku signature, eku client", [CLIENT], ("digital_signature",), False),
+    ("ku crl sign, eku server", [SERVER], ("crl_sign",), False),
+]
+
+
+def used_leaf(eku, ku, **kw) -> x509.Certificate:
+    """leaf() with an extended key usage and/or a key usage (one row of USES)."""
+    extra = []
+    if eku is not None:
+        extra.append(x509.ExtendedKeyUsage(eku))
+    if ku is not None:
+        extra.append(key_usage(*ku))
+    return leaf(extensions=tuple(extra), **kw)
+
+
 def leaf(names=("*.example.org", "example.org"), *, days_left: float = 90, days_valid: float = 199,
-         policy: str | None = DV, key: str = "rsa", self_signed: bool = False) -> x509.Certificate:
+         policy: str | None = DV, key: str = "rsa", self_signed: bool = False,
+         extensions: tuple = ()) -> x509.Certificate:
     now = datetime.now(UTC)
     not_after = (now + timedelta(days=days_left)).replace(microsecond=0)
     _root, inter, int_key = ca()
@@ -66,6 +105,8 @@ def leaf(names=("*.example.org", "example.org"), *, days_left: float = 90, days_
     if policy:
         b = b.add_extension(x509.CertificatePolicies([x509.PolicyInformation(x509.ObjectIdentifier(policy), None)]),
                             critical=False)
+    for ext in extensions:
+        b = b.add_extension(ext, critical=False)
     if self_signed:
         return b.issuer_name(_name(names[0] if names else "unnamed")).sign(k, hashes.SHA256())
     return b.issuer_name(inter.subject).sign(int_key, hashes.SHA256())

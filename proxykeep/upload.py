@@ -204,6 +204,8 @@ def check(name: str, certificate: str, chain: str, key: Secret, trust: certcheck
         return Checked([*problems, Problem("cert_unreadable")])
     if _marked_ca(leaf):
         problems.append(Problem("cert_is_ca"))
+    elif not certcheck.for_servers(leaf):
+        problems.append(Problem("not_server"))
     if private is not None:
         p = _key_problem(private)
         if p:

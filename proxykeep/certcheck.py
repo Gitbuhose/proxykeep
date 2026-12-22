@@ -127,6 +127,29 @@ def _can_sign(cert: x509.Certificate) -> bool:
         return False
 
 
+def for_servers(cert: x509.Certificate) -> bool:
+    """Whether clients take the certificate as a TLS server's: an extended key usage, if
+    given, names serverAuth, and a key usage, if given, has digitalSignature,
+    keyEncipherment or keyAgreement. This is the rule of OpenSSL's purpose "sslserver",
+    which browsers and the receiver on SSH targets apply (measured against the receiver:
+    anyExtendedKeyUsage alone does not pass). An extension that cannot be read counts as
+    "not for servers"."""
+    try:
+        try:
+            eku = cert.extensions.get_extension_for_class(x509.ExtendedKeyUsage).value
+            if x509.ExtendedKeyUsageOID.SERVER_AUTH not in eku:
+                return False
+        except x509.ExtensionNotFound:
+            pass
+        try:
+            ku = cert.extensions.get_extension_for_class(x509.KeyUsage).value
+            return bool(ku.digital_signature or ku.key_encipherment or ku.key_agreement)
+        except x509.ExtensionNotFound:
+            return True
+    except certs.BROKEN:
+        return False
+
+
 def _path_len(cert: x509.Certificate) -> int | None:
     try:
         return cert.extensions.get_extension_for_class(x509.BasicConstraints).value.path_length
@@ -279,6 +302,7 @@ def check_target(target, current, trust: TrustStore, now: datetime | None = None
     if (not undo and current is not None and current.not_after is not None and current.npm.id != target.npm.id
             and info.not_after <= current.not_after):
         problems.append(Problem("shorter", {"date": info.not_after, "current": current.not_after}))
+    leaf = None
     try:
         leaf, pool = chain_of(target.npm.certificate_pem, target.npm.chain_pem)
         result = verify_chain(leaf, pool, trust, now) if leaf is not None else ChainResult("unreadable")
@@ -286,4 +310,6 @@ def check_target(target, current, trust: TrustStore, now: datetime | None = None
         result = ChainResult("unreadable")
     if result.state != "ok":
         problems.append(Problem(f"chain_{result.state}", {"path": " → ".join(result.path)}))
+    if leaf is not None and not for_servers(leaf):
+        problems.append(Problem("not_server"))
     return problems, result

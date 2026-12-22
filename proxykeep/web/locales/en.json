@@ -305,6 +305,7 @@
   "problem.chain_constraints": "The chain breaks a CA's path length limit ({path}).",
   "problem.chain_expired": "A certificate of the chain has expired ({path}).",
   "problem.chain_unreadable": "The chain cannot be read.",
+  "problem.not_server": "The certificate is not one for servers: its key usage or extended key usage does not allow TLS server authentication, so browsers refuse it.",
   "mark.probe": "probe",
   "mark.probe.help": "First host; afterwards ProxyKeep checks over TLS that NPM serves the new certificate.",
   "mark.own": "ProxyKeep",

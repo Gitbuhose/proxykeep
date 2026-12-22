@@ -14,14 +14,14 @@ from proxykeep import inventory, upload
 from proxykeep.secret import Secret
 
 import scenario
-from certgen import ca, chain_pem, key_pem, leaf, pem, root_pem
+from certgen import USES, ca, chain_pem, key_pem, key_usage, leaf, pem, root_pem, used_leaf
 from switchhelp import trust
 
 NOW = datetime.now(UTC)
 
 
 def keyed_leaf(key, names=("*.example.org", "example.org"), *, issuer=None, issuer_key=None, days=200,
-               ca_flag=False, start=-1):
+               ca_flag=False, start=-1, usage=None):
     _root, inter, int_key = ca()
     issuer, issuer_key = issuer or inter, issuer_key or int_key
     b = (x509.CertificateBuilder().subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, names[0])]))
@@ -30,6 +30,8 @@ def keyed_leaf(key, names=("*.example.org", "example.org"), *, issuer=None, issu
          .add_extension(x509.SubjectAlternativeName([x509.DNSName(n) for n in names]), critical=False))
     if ca_flag:
         b = b.add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
+    if usage is not None:
+        b = b.add_extension(usage, critical=True)
     return b.sign(issuer_key, hashes.SHA256())
 
 
@@ -144,6 +146,18 @@ def test_certificate_problems():
     broken = "-----BEGIN CERTIFICATE-----\nbm90IGEgY2VydA==\n-----END CERTIFICATE-----\n"
     assert keys(check(broken, chain_pem(), key_pem())) == ["cert_unreadable"]
     assert "cert_unreadable" in keys(check(pem(leaf(days_left=150)), broken, key_pem()))
+
+
+@pytest.mark.parametrize("label, eku, ku, ok", USES, ids=[u[0] for u in USES])
+def test_certificate_must_be_one_for_servers(label, eku, ku, ok):
+    c = check(pem(used_leaf(eku, ku, days_left=150)), chain_pem(), key_pem())
+    assert keys(c) == ([] if ok else ["not_server"]) and c.ok is ok
+
+
+def test_a_ca_as_first_certificate_is_named_once():
+    k = rsa.generate_private_key(65537, 2048)
+    assert keys(check(pem(keyed_leaf(k, ca_flag=True, usage=key_usage("key_cert_sign", "crl_sign"))), chain_pem(),
+                      key_text(k))) == ["cert_is_ca"]
 
 
 def test_chain_problems():

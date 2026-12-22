@@ -16,7 +16,7 @@ from proxykeep.certcheck import TrustStore, load_trust, verify_chain
 from proxykeep.config import ConfigError
 from proxykeep.providers.npm import parse_certificate
 
-from certgen import ca, chain_pem, leaf, pem
+from certgen import CLIENT, SERVER, USES, ca, chain_pem, leaf, pem, used_leaf
 from fakes.npm import FakeNpm
 
 NOW = datetime.now(UTC)
@@ -266,3 +266,21 @@ def test_lets_encrypt_without_pem_cannot_be_checked():
     c["provider"], c["meta"] = "letsencrypt", {}
     _, certs, _ = inventory.build([], [parse_certificate(c)])
     assert [p.key for p in certcheck.check_target(certs[1], None, store(ca()[0]))[0]] == ["no_pem"]
+
+
+@pytest.mark.parametrize("label, eku, ku, ok", USES, ids=[u[0] for u in USES])
+def test_for_servers(label, eku, ku, ok):
+    assert certcheck.for_servers(used_leaf(eku, ku)) is ok
+
+
+def test_target_must_be_a_server_certificate():
+    """A certificate for clients only passes every other check; hosts must never get it."""
+    trust = store(ca()[0])
+    cv = views((1, pem(leaf(days_left=90)), chain_pem()),
+               (2, pem(used_leaf([CLIENT], None, days_left=150)), chain_pem()),
+               (3, pem(used_leaf([SERVER], ("digital_signature",), days_left=150)), chain_pem()),
+               (4, pem(used_leaf(None, ("crl_sign",), days_left=150)), chain_pem()))
+    keys = lambda target, **kw: [p.key for p in certcheck.check_target(target, cv[1], trust, **kw)[0]]  # noqa: E731
+    assert keys(cv[2]) == ["not_server"] and keys(cv[4]) == ["not_server"]
+    assert keys(cv[2], undo=True) == ["not_server"]
+    assert keys(cv[3]) == []

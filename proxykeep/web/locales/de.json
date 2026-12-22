@@ -305,6 +305,7 @@
   "problem.chain_constraints": "Die Kette verletzt die Pfadlängen-Grenze einer CA ({path}).",
   "problem.chain_expired": "Ein Zertifikat der Kette ist abgelaufen ({path}).",
   "problem.chain_unreadable": "Die Kette ist nicht lesbar.",
+  "problem.not_server": "Das Zertifikat ist keines für Server: Seine Schlüsselverwendung (Key Usage oder Extended Key Usage) erlaubt keine TLS-Server-Authentifizierung, Browser lehnen es ab.",
   "mark.probe": "Probe",
   "mark.probe.help": "Erster Host; danach prüft ProxyKeep per TLS, ob der NPM das neue Zertifikat ausliefert.",
   "mark.own": "ProxyKeep",

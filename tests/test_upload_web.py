@@ -16,7 +16,7 @@ from proxykeep.db.tables import cert_action
 from proxykeep.providers.npm import NpmClient
 
 import scenario
-from certgen import chain_pem, key_pem, leaf, pem, root_pem
+from certgen import CLIENT, chain_pem, key_pem, leaf, pem, root_pem, used_leaf
 from conftest import ALL_TABLES
 from fakes.npm import SECRET_IN_BODY
 from switchhelp import FakeProbe, trust
@@ -123,6 +123,14 @@ def test_problems_come_back_without_the_key(site):
     assert KEY_LINE not in r.text and "PRIVATE KEY" not in r.text
     assert "<details class=\"card mb-3\" open" in r.text
     assert npm.calls.count("POST /api/nginx/certificates") == 0 and actions(c) == []
+
+
+def test_certificate_for_clients_only_never_reaches_npm(site):
+    c, npm = site
+    r = post(c, form(c, certificate=pem(used_leaf([CLIENT], None, days_left=150))))
+    assert r.status_code == 400 and 'id="upload-problems"' in r.text and "not one for servers" in r.text
+    assert KEY_LINE not in r.text
+    assert npm.calls.count("POST /api/nginx/certificates") == 0 and npm.keys == [] and actions(c) == []
 
 
 @pytest.mark.parametrize("case", ["refused", "refused_and_stuck", "read_back", "mismatch", "exception",
