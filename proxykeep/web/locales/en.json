@@ -303,6 +303,7 @@
   "problem.chain_foreign": "The chain holds certificates that do not belong to it ({path}).",
   "problem.chain_untrusted": "The chain ends at a CA nobody trusts here ({path}): an intermediate is missing, or it is an own CA – then add it with EXTRA_CA_FILE.",
   "problem.chain_constraints": "The chain breaks a CA's path length limit ({path}).",
+  "problem.chain_purpose": "A CA certificate of the chain is not one for TLS servers: its extended key usage does not allow server authentication ({path}).",
   "problem.chain_expired": "A certificate of the chain has expired ({path}).",
   "problem.chain_unreadable": "The chain cannot be read.",
   "problem.not_server": "The certificate is not one for servers: its key usage or extended key usage does not allow TLS server authentication, so browsers refuse it.",

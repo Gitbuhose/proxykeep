@@ -16,7 +16,7 @@ from proxykeep.certcheck import TrustStore, load_trust, verify_chain
 from proxykeep.config import ConfigError
 from proxykeep.providers.npm import parse_certificate
 
-from certgen import CLIENT, PURPOSES, SERVER, ca, chain_pem, leaf, pem, used_leaf
+from certgen import CA_USES, CLIENT, PURPOSES, SERVER, ca, chain_pem, leaf, pem, used_chain, used_leaf
 from fakes.npm import FakeNpm
 
 NOW = datetime.now(UTC)
@@ -274,7 +274,19 @@ def test_for_servers(label, eku, ku, ns, ok):
     assert certcheck.for_servers(used_leaf(eku, ku, ns=ns, key="ec")) is ok
 
 
-@pytest.mark.parametrize("broken", ["", "0302", "04020640", "030100"])
+@pytest.mark.parametrize("at", ["inter", "root"])
+@pytest.mark.parametrize("label, eku, ok", CA_USES, ids=[u[0] for u in CA_USES])
+def test_a_ca_of_the_path_must_be_one_for_servers_too(label, eku, ok, at):
+    """OpenSSL holds every certificate of the path against its purpose, also the anchor
+    (tests/test_receiver.py compares); a CA without an extended key usage is for all."""
+    cert, inter, root = used_chain(eku, at)
+    assert certcheck.for_servers(cert)
+    result = verify_chain(cert, [inter], store(root), NOW)
+    assert result.state == ("ok" if ok else "purpose")
+    assert result.path == ("app.example.org", "Purpose CA", "Purpose Root")
+
+
+@pytest.mark.parametrize("broken", ["", "0302", "04020640", "030100", "0303084000", "0382000206", "038102064000"])
 def test_a_certificate_type_that_cannot_be_read_is_not_for_servers(broken):
     assert certcheck.for_servers(used_leaf(None, None, ns=bytes.fromhex(broken))) is False
 

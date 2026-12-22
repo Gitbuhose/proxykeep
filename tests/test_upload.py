@@ -14,7 +14,7 @@ from proxykeep import inventory, upload
 from proxykeep.secret import Secret
 
 import scenario
-from certgen import USES, ca, chain_pem, key_pem, key_usage, leaf, pem, root_pem, used_leaf
+from certgen import CLIENT, SERVER, USES, ca, chain_pem, key_pem, key_usage, leaf, pem, root_pem, used_chain, used_leaf
 from switchhelp import trust
 
 NOW = datetime.now(UTC)
@@ -167,6 +167,16 @@ def test_chain_problems():
     assert keys(check(cert, chain_pem() + foreign, key_pem())) == ["chain_foreign"]
     selfsigned = leaf(days_left=150, key="ec", self_signed=True)
     assert keys(check(pem(selfsigned), "", key_pem("ec"))) == ["chain_untrusted"]
+
+
+def test_a_ca_for_clients_only_in_the_chain_is_a_problem():
+    """The server certificate itself is fine; clients refuse the path for its CA."""
+    from proxykeep.certcheck import TrustStore
+    for at in ("inter", "root"):
+        cert, inter, root = used_chain([CLIENT], at)
+        assert keys(check(pem(cert), pem(inter), key_pem("rsa"), tr=TrustStore((root,), 0, 1))) == ["chain_purpose"]
+    cert, inter, root = used_chain([SERVER], "inter")
+    assert keys(check(pem(cert), pem(inter), key_pem("rsa"), tr=TrustStore((root,), 0, 1))) == []
 
 
 def test_key_in_a_certificate_field():

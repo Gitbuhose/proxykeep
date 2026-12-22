@@ -303,6 +303,7 @@
   "problem.chain_foreign": "Die Kette enthält Zertifikate, die nicht dazugehören ({path}).",
   "problem.chain_untrusted": "Die Kette endet bei einer CA ohne Vertrauen ({path}): ein Zwischenzertifikat fehlt, oder es ist eine eigene CA – dann per EXTRA_CA_FILE eintragen.",
   "problem.chain_constraints": "Die Kette verletzt die Pfadlängen-Grenze einer CA ({path}).",
+  "problem.chain_purpose": "Ein CA-Zertifikat der Kette ist keines für TLS-Server: Seine erweiterte Schlüsselverwendung (Extended Key Usage) erlaubt keine Server-Authentifizierung ({path}).",
   "problem.chain_expired": "Ein Zertifikat der Kette ist abgelaufen ({path}).",
   "problem.chain_unreadable": "Die Kette ist nicht lesbar.",
   "problem.not_server": "Das Zertifikat ist keines für Server: Seine Schlüsselverwendung (Key Usage oder Extended Key Usage) erlaubt keine TLS-Server-Authentifizierung, Browser lehnen es ab.",

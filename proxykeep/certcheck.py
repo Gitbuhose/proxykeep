@@ -134,6 +134,31 @@ SERVER_USES = (x509.ExtendedKeyUsageOID.SERVER_AUTH, x509.ObjectIdentifier("2.16
 NETSCAPE_CERT_TYPE = x509.ObjectIdentifier("2.16.840.1.113730.1.1")
 
 
+def _use_for_servers(cert: x509.Certificate) -> bool:
+    """An extended key usage, if the certificate has one, names one of SERVER_USES."""
+    try:
+        eku = cert.extensions.get_extension_for_class(x509.ExtendedKeyUsage).value
+    except x509.ExtensionNotFound:
+        return True
+    return any(use in eku for use in SERVER_USES)
+
+
+def _first_bits(der: bytes) -> int | None:
+    """The first eight bits of a DER bit string, None if it is not one. OpenSSL reads a
+    length in the long form too and drops the bits that are marked unused (measured)."""
+    if len(der) < 3 or der[0] != 0x03:
+        return None
+    start, length = 2, der[1]
+    if length & 0x80:
+        start += length & 0x7f
+        length = int.from_bytes(der[2:start])
+    if length < 1 or len(der) != start + length or der[start] > 7:
+        return None
+    if length == 1:
+        return 0
+    return der[start + 1] & (0xff << der[start] if length == 2 else 0xff) & 0xff
+
+
 def for_servers(cert: x509.Certificate) -> bool:
     """Whether the certificate may identify a TLS server, by the rule of OpenSSL's purpose
     "sslserver" (the receiver on SSH targets applies it, and tests/test_receiver.py holds
@@ -143,18 +168,14 @@ def for_servers(cert: x509.Certificate) -> bool:
     given, has the bit for SSL servers. Browsers ask for more in one point that is not
     checked here: with a key usage they want digitalSignature (TLS 1.3, RFC 8446
     4.4.2.2; not measured with a browser). An extension that cannot be read counts as
-    "not for servers"."""
+    "not for servers". OpenSSL holds the extended key usage of every CA of the path
+    against the same purpose; verify_chain does that ("purpose")."""
     try:
+        if not _use_for_servers(cert):
+            return False
         try:
-            eku = cert.extensions.get_extension_for_class(x509.ExtendedKeyUsage).value
-            if not any(use in eku for use in SERVER_USES):
-                return False
-        except x509.ExtensionNotFound:
-            pass
-        try:
-            kind = cert.extensions.get_extension_for_oid(NETSCAPE_CERT_TYPE).value.value
-            # a DER bit string: tag 3, length, unused bits, then the bits; 0x40 is "SSL server"
-            if len(kind) < 4 or kind[0] != 0x03 or not kind[3] & 0x40:
+            kind = _first_bits(cert.extensions.get_extension_for_oid(NETSCAPE_CERT_TYPE).value.value)
+            if not (kind or 0) & 0x40:                # the bit for "SSL server"
                 return False
         except x509.ExtensionNotFound:
             pass
@@ -188,7 +209,7 @@ def _expired(cert: x509.Certificate, now: datetime) -> bool:
 
 @dataclass(frozen=True)
 class ChainResult:
-    state: str           # ok, missing, broken, foreign, untrusted, constraints, expired, unreadable
+    state: str           # ok, missing, broken, foreign, untrusted, constraints, purpose, expired, unreadable
     path: tuple[str, ...] = ()       # common names from the server certificate up to the anchor
     reordered: bool = False
     root_dropped: bool = False
@@ -196,7 +217,7 @@ class ChainResult:
 
 
 # How good a failed attempt got: the most telling one is reported.
-_RANK = {"missing": 0, "untrusted": 1, "broken": 2, "constraints": 3, "expired": 4, "foreign": 5}
+_RANK = {"missing": 0, "untrusted": 1, "broken": 2, "constraints": 3, "purpose": 4, "expired": 5, "foreign": 6}
 
 
 def verify_chain(leaf: x509.Certificate, pool: list[x509.Certificate], trust: TrustStore,
@@ -205,9 +226,11 @@ def verify_chain(leaf: x509.Certificate, pool: list[x509.Certificate], trust: Tr
 
     Every step needs the right name, a valid signature and an issuer that may sign
     certificates (CA:TRUE, keyCertSign if key usage is given); path length constraints
-    hold. All candidates are tried (depth-first), so the order of the chain never
-    decides; the search stops after MAX_STEPS nodes ("broken"), and every signature is
-    checked once. Not checked: name constraints and policies (see docs/design.md)."""
+    hold, and a CA with an extended key usage has one for servers (OpenSSL applies its
+    purpose to every certificate of the path, the anchor included; measured). All
+    candidates are tried (depth-first), so the order of the chain never decides; the
+    search stops after MAX_STEPS nodes ("broken"), and every signature is checked once.
+    Not checked: name constraints and policies (see docs/design.md)."""
     now = now or datetime.now(UTC)
     leaf_fp = leaf.fingerprint(hashes.SHA256())
     pool = [c for c in _unique(pool) if c.fingerprint(hashes.SHA256()) != leaf_fp]
@@ -274,6 +297,11 @@ def _finish(leaf, path: list[x509.Certificate], anchor, pool, now: datetime) -> 
             return ChainResult("constraints", names)
         if ca.subject != ca.issuer:                   # self-issued certificates (key rollover) do not count
             below += 1
+    try:
+        if not all(_use_for_servers(ca) for ca in issuers):
+            return ChainResult("purpose", names)
+    except certs.BROKEN:
+        return ChainResult("purpose", names)
     if any(_expired(c, now) for c in issuers):
         return ChainResult("expired", names)
     used = path[1:]

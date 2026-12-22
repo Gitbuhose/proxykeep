@@ -11,6 +11,7 @@ import os
 import re
 import runpy
 import select
+import ssl
 import stat
 import subprocess
 import sys
@@ -28,7 +29,7 @@ from test_sshpush_sshd import SSHD, _target, sshd  # noqa: F401 - fixture
 from proxykeep import certcheck, sshpush
 from proxykeep.secret import Secret
 
-from certgen import PURPOSES, ca, chain_pem, key_pem, leaf, pem, root_pem, used_leaf
+from certgen import CA_USES, PURPOSES, ca, chain_pem, key_pem, leaf, pem, root_pem, used_chain, used_leaf
 
 SCRIPT = Path(__file__).parent.parent / "receiver" / "proxykeep-receive"
 PYTHON = os.environ.get("PROXYKEEP_TEST_RECEIVER_PYTHON") or sys.executable
@@ -800,3 +801,29 @@ def test_sender_and_receiver_agree_on_certificates_for_servers(label, eku, ku, n
         assert "not one for servers" in str(exc)
         accepted = False
     assert accepted is ok and certcheck.for_servers(cert) is ok
+
+
+
+@pytest.mark.parametrize("at", ["inter", "root"])
+@pytest.mark.parametrize("label, eku, ok", CA_USES, ids=[u[0] for u in CA_USES])
+def test_sender_and_receiver_agree_on_the_cas_of_a_path(label, eku, ok, at):
+    """OpenSSL applies the purpose to every certificate of the path, the anchor included.
+    ProxyKeep's chain check says the same (certcheck.verify_chain, state "purpose"), and
+    the receiver, which gets the path without its root, refuses the intermediate."""
+    cert, inter, root = used_chain(eku, at, key="rsa")
+    try:
+        MODULE["handshake"](pem(cert) + pem(inter), key_pem("rsa"), pem(root))
+        accepted = True
+    except ssl.SSLCertVerificationError as exc:
+        assert exc.verify_code == MODULE["WRONG_PURPOSE"]
+        accepted = False
+    state = certcheck.verify_chain(cert, [inter], certcheck.TrustStore((root,), 1, 0), datetime.now(UTC)).state
+    assert accepted is ok and state == ("ok" if ok else "purpose")
+    key = serialization.load_pem_private_key(key_pem("rsa").encode(), None).private_bytes(
+        serialization.Encoding.DER, serialization.PrivateFormat.PKCS8, serialization.NoEncryption())
+    der = [c.public_bytes(serialization.Encoding.DER) for c in (cert, inter)]
+    if ok or at == "root":
+        MODULE["check_pair"](der, ("PRIVATE KEY", key), ["app.example.org"])
+    else:
+        with pytest.raises(MODULE["Refused"], match="not one for servers"):
+            MODULE["check_pair"](der, ("PRIVATE KEY", key), ["app.example.org"])
