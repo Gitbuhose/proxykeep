@@ -91,6 +91,7 @@ NS_TYPES = [
     ("ns email", bytes.fromhex("03020520"), False),
     ("ns server, long length", bytes.fromhex("0381020640"), True),
     ("ns server among the unused bits", bytes.fromhex("03020740"), False),
+    ("ns server, unused bits in a second byte", bytes.fromhex("0303074080"), True),
 ]
 
 

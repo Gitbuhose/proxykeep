@@ -143,9 +143,20 @@ def _use_for_servers(cert: x509.Certificate) -> bool:
     return any(use in eku for use in SERVER_USES)
 
 
+def ca_for_servers(cert: x509.Certificate) -> bool:
+    """What OpenSSL's purpose asks of a CA in a path for a server: an extended key usage,
+    if it has one, for servers. One that cannot be read counts as "not for servers"."""
+    try:
+        return _use_for_servers(cert)
+    except certs.BROKEN:
+        return False
+
+
 def _first_bits(der: bytes) -> int | None:
     """The first eight bits of a DER bit string, None if it is not one. OpenSSL reads a
-    length in the long form too and drops the bits that are marked unused (measured)."""
+    length in the long form too and drops the bits that are marked unused (measured). It
+    also takes three forms that are refused here: bytes after the string, a constructed
+    string and the long form of the tag (measured by the review; no CA writes those)."""
     if len(der) < 3 or der[0] != 0x03:
         return None
     start, length = 2, der[1]
@@ -297,10 +308,7 @@ def _finish(leaf, path: list[x509.Certificate], anchor, pool, now: datetime) -> 
             return ChainResult("constraints", names)
         if ca.subject != ca.issuer:                   # self-issued certificates (key rollover) do not count
             below += 1
-    try:
-        if not all(_use_for_servers(ca) for ca in issuers):
-            return ChainResult("purpose", names)
-    except certs.BROKEN:
+    if not all(ca_for_servers(ca) for ca in issuers):
         return ChainResult("purpose", names)
     if any(_expired(c, now) for c in issuers):
         return ChainResult("expired", names)

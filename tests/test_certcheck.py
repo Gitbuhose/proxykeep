@@ -27,7 +27,7 @@ def _name(cn):
 
 
 def make_ca(cn, issuer=None, issuer_key=None, *, days_left=3000, key=None, ca_flag=True, subject=None,
-            path_length=None, cert_sign=None):
+            path_length=None, cert_sign=None, eku=None):
     key = key or ec.generate_private_key(ec.SECP256R1())
     subj = subject or _name(cn)
     b = (x509.CertificateBuilder().subject_name(subj).issuer_name(issuer.subject if issuer else subj)
@@ -41,6 +41,8 @@ def make_ca(cn, issuer=None, issuer_key=None, *, days_left=3000, key=None, ca_fl
                                           data_encipherment=False, key_agreement=False, key_cert_sign=cert_sign,
                                           crl_sign=cert_sign, encipher_only=False, decipher_only=False),
                             critical=True)
+    if eku is not None:
+        b = b.add_extension(x509.ExtendedKeyUsage(eku), critical=False)
     return b.sign(issuer_key or key, hashes.SHA256()), key
 
 
@@ -284,6 +286,39 @@ def test_a_ca_of_the_path_must_be_one_for_servers_too(label, eku, ok, at):
     result = verify_chain(cert, [inter], store(root), NOW)
     assert result.state == ("ok" if ok else "purpose")
     assert result.path == ("app.example.org", "Purpose CA", "Purpose Root")
+
+
+def test_the_most_telling_fault_of_a_path_for_clients_is_named(pki):
+    """One CA with two faults, and several candidates of which none is good: "purpose"
+    comes before "expired" on one path, and after it when the paths differ."""
+    key = ec.generate_private_key(ec.SECP256R1())
+    for_clients, _ = make_ca("Inter P", pki["root"], pki["root_key"], key=key, eku=[CLIENT])
+    old_and_for_clients, _ = make_ca("Inter P", pki["root"], pki["root_key"], key=key, eku=[CLIENT], days_left=-1)
+    old, _ = make_ca("Inter P", pki["root"], pki["root_key"], key=key, days_left=-1)
+    elsewhere, _ = make_ca("Inter P", pki["other_root"], pki["other_key"], key=key)
+    short_root, short_key = make_ca("Root 0", path_length=0)
+    short, _ = make_ca("Inter P", short_root, short_key, key=key)
+    cert = make_leaf(for_clients, key)
+    state = lambda *pool, roots=(pki["root"],): verify_chain(cert, list(pool), store(*roots), NOW).state  # noqa: E731
+    assert state(old_and_for_clients) == "purpose"
+    assert state(for_clients, old) == state(old, for_clients) == "expired"
+    assert state(for_clients, elsewhere) == state(elsewhere, for_clients) == "purpose"
+    sub_key = ec.generate_private_key(ec.SECP256R1())
+    sub, _ = make_ca("Sub P", short, key, key=sub_key)
+    sub_for_clients, _ = make_ca("Sub P", for_clients, key, key=sub_key, eku=[CLIENT])
+    below = make_leaf(sub, sub_key)
+    both = verify_chain(below, [sub, sub_for_clients, short, for_clients], store(short_root, pki["root"]), NOW)
+    assert both.state == "purpose"                     # one path breaks a path length, the other is for clients
+
+
+def test_every_chain_state_has_its_text():
+    import json
+    from pathlib import Path
+    locales = Path(certcheck.__file__).parent / "web" / "locales"
+    for lang in ("en", "de"):
+        texts = json.loads((locales / f"{lang}.json").read_text(encoding="utf-8"))
+        for state in [*certcheck._RANK, "unreadable"]:
+            assert "{path}" in texts[f"problem.chain_{state}"] or state in ("missing", "unreadable"), (lang, state)
 
 
 @pytest.mark.parametrize("broken", ["", "0302", "04020640", "030100", "0303084000", "0382000206", "038102064000"])

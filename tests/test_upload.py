@@ -254,6 +254,15 @@ def test_extra_certificates_must_be_cross_signs():
     assert c.ok and c.chain_pem == pem(a) and [h.key for h in c.hints] == ["extra_dropped"]
     c = check(pem(lf), pem(a) + pem(cross), key_text(lk), tr=tr)
     assert c.ok and c.chain_pem == pem(a) + pem(cross) and c.hints == []
+    # a cross-sign for clients only: a client that needs it refuses the path, and so does the receiver
+    for_clients = (x509.CertificateBuilder().subject_name(root.subject).issuer_name(old_root.subject)
+                   .public_key(rk.public_key()).serial_number(x509.random_serial_number())
+                   .not_valid_before(NOW - timedelta(days=1)).not_valid_after(NOW + timedelta(days=300))
+                   .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
+                   .add_extension(x509.ExtendedKeyUsage([CLIENT]), critical=False)
+                   .sign(oldk, hashes.SHA256()))
+    c = check(pem(lf), pem(a) + pem(for_clients), key_text(lk), tr=tr)
+    assert c.ok and c.chain_pem == pem(a) and [h.key for h in c.hints] == ["extra_dropped"]
 
 
 def test_key_size_limits():

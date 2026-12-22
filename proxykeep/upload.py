@@ -237,10 +237,12 @@ def check(name: str, certificate: str, chain: str, key: Secret, trust: certcheck
                 continue
             if c.issuer == c.subject:
                 dropped = True                        # a root: the anchor takes its place
-            elif _key_of(c) is not None and (c.subject, _key_of(c)) in path_keys and not certcheck._expired(c, now):
+            elif (_key_of(c) is not None and (c.subject, _key_of(c)) in path_keys
+                  and not certcheck._expired(c, now) and certcheck.ca_for_servers(c)):
                 used.append(c)                        # a cross-sign of a CA on the path: kept, after it
             else:
-                extra = True                          # same name as a CA, but not its key, or expired
+                extra = True                          # same name as a CA, but not its key, expired,
+                                                      # or not for servers (the receiver refuses that)
         send_chain = used
         if result.reordered:
             hints.append(Problem("reordered"))
