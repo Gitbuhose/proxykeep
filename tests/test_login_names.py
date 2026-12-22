@@ -58,10 +58,13 @@ def test_start_names_admin_user_for_another_spelling(settings_factory, monkeypat
     env_settings = settings_factory(DNS_PROVIDER="none", ADMIN_USER="Admin", ADMIN_PASSWORD_HASH=good)
     monkeypatch.setattr(config, "load", lambda *a, **k: env_settings)
     started = []
-    monkeypatch.setattr(uvicorn, "run", lambda *a, **k: started.append(1))     # never serve in a test
+    monkeypatch.setattr(uvicorn, "run", lambda *a, **k: started.append(k))     # never serve in a test
     if mysql:                     # one name for MySQL's unique index: refused with the right variable
         assert cli.main(["serve"]) == cli.EXIT_CONFIG
         assert started == []
         assert "configuration error: ADMIN_USER: an account exists as 'admin'" in capsys.readouterr().err
     else:                         # SQLite compares exactly: a second account, the server starts
-        assert cli.main(["serve"]) == 0 and started == [1]
+        assert cli.main(["serve"]) == 0 and len(started) == 1       # and it runs with the connection limits
+        from proxykeep.web import connguard
+        assert issubclass(started[0]["http"], connguard.GuardedProtocol)
+        assert uvicorn.importer.import_from_string(started[0]["loop"]) is connguard.new_loop

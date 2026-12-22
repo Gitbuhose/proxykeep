@@ -46,6 +46,7 @@ def cmd_serve(settings: config.Settings, _args) -> int:
     import uvicorn
 
     from proxykeep import transport
+    from proxykeep.web import connguard
     from proxykeep.web.app import create_app
     log = logging.getLogger("proxykeep")
     ssl: dict[str, str] = {}
@@ -62,8 +63,12 @@ def cmd_serve(settings: config.Settings, _args) -> int:
     app = create_app(settings)
     for hint in transport.hints(settings):
         (log.info if hint.level == "info" else log.warning)("%s", transport.LOG_TEXT[hint.key] % hint.params)
+    before, now = connguard.raise_file_limit()
+    if now != before:
+        log.info("limit of open files raised from %d to %d", before, now)
     uvicorn.run(app, host=settings.listen_host, port=settings.listen_port, log_config=None, access_log=True,
-                proxy_headers=False, server_header=False, **ssl)
+                proxy_headers=False, server_header=False, http=connguard.protocol(),
+                loop="proxykeep.web.connguard:new_loop", **ssl)
     return 0
 
 
