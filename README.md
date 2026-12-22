@@ -363,7 +363,8 @@ reached its end of life in April 2026 and gets no more fixes. MariaDB is not pro
 fixes for it are welcome.
 
 ProxyKeep gives up on a MySQL server that cannot be reached within 10 seconds or that
-does not answer a statement within 60 (also the first one after connecting). Other
+does not answer a statement within 60 (also the first one after connecting; a request
+can meet that limit twice). Other
 limits go into the URL, for example `?read_timeout=120&write_timeout=120`; keep them at
 5 seconds or more.
 

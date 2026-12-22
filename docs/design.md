@@ -210,7 +210,10 @@ Tables: `schema_version`, `account`, `setting` (stage 0); `run`, `run_host`, `ru
   than that ends as error 2013 "lost connection" – a metadata lock, a backup's global
   read lock, a statement that simply takes longer (none of ProxyKeep's does). The server
   goes on with a statement the client gave up on, and holds what its session holds until
-  then (measured with the migration lock). A value in `DATABASE_URL`
+  then (measured with the migration lock). The limit is per statement, not per
+  request: a pooled connection is checked first (`pool_pre_ping`), and when that check
+  runs into the limit SQLAlchemy connects once more, so a request can wait for two
+  limits on a silent host (read from the code, not measured). A value in `DATABASE_URL`
   (`?read_timeout=…`) wins; below 5 s it would cut the wait for the migration lock.
   SQLite has its 15 s busy timeout.
 - **Times in the database are always UTC**, displayed in the zone from `TZ`.
@@ -224,7 +227,11 @@ MySQL and an flock next to the SQLite file keep two processes from migrating at 
 On MySQL the wait for the other process (60 s in all) is asked in calls of 2 s, so that
 no single statement comes near the connection's read limit. A migration that dies with
 its connection shows that error; the release of the lock on the dead connection, which
-fails too, is not what the user sees (measured: it was).
+fails too, is not what the user sees (measured: it was). With the read limit "the
+client gave up, the server finished the statement" is a path of its own: the next run
+takes a column that is there already as done (error 1060). An index or a constraint
+added that way would not be recognised; no migration has one so far, and the first
+that does needs its own rule here (read from the code by the review, not measured).
 
 - `DB_MIGRATE=auto` (default): apply at start-up; the database user needs `CREATE`,
   `ALTER`, `INDEX`.
@@ -339,7 +346,9 @@ minutes with ten – and `/switch` checks every certificate in NPM); at each ste
 cross-signed root does not lead away to an old root. Duplicates fall away, a root at the
 end is not needed; a certificate that belongs to no step ("foreign") is an error, except
 another certificate with the subject of an issuer (a cross-signed root, as Let's Encrypt
-ships it) – a second certificate with the leaf's subject is foreign. **Not checked:**
+ships it) – a second certificate with the leaf's subject is foreign. A CA of the path
+that has an extended key usage must have one for servers ("purpose", added 2026-12-22;
+see "One for servers"). **Not checked:**
 name constraints, certificate policies, revocation. A self-signed certificate listed in
 `EXTRA_CA_FILE` itself is trusted as it is.
 Whether the key fits a certificate already in NPM cannot be checked (NPM never hands
@@ -350,15 +359,22 @@ purpose `sslserver`, which the receiver on SSH targets applies. An extended key 
 if the certificate has one, must name `serverAuth` (or one of the two "server gated
 crypto" uses of the 1990s; `anyExtendedKeyUsage` alone does not pass); a key usage, if
 it has one, must allow `digitalSignature`, `keyEncipherment` or `keyAgreement`; a
-Netscape certificate type, if it has one, must have the bit for SSL servers. Measured
-against the receiver with 20 combinations, RSA and EC, and a test holds the two against
-each other. Before, a certificate for clients only, with the right names and a good
+Netscape certificate type, if it has one, must have the bit for SSL servers (read as
+OpenSSL reads the bit string: a length in the long form counts, bits marked unused do
+not). Measured against the receiver with 22 combinations, RSA and EC, and a test holds
+the two against each other. OpenSSL applies the purpose to every certificate of the
+path, so a CA with an extended key usage for clients only spoils a good server
+certificate below it (measured by the second review: `openssl verify -purpose sslserver`
+and the receiver refuse, the first version here let it pass). `verify_chain` now refuses
+such a path with the state "purpose", for intermediates and for the anchor; a test
+holds it against OpenSSL for seven usages in both places. Before, a certificate for clients only, with the right names and a good
 chain, passed the upload and every check of the switch (measured against the stand-in
 NPM: upload 303, preview green, six of six hosts switched), and clients would have
 refused every host. The TLS probe does not catch it: it compares which certificate NPM
 serves, not whether a client would take it. The same check runs in `upload.check`
 (`not_server`; a CA as first certificate keeps its own message) and for the certificate
-of a new proxy host (`hostcreate`: not offered, and refused on the POST); it applies to
+of a new proxy host (`hostcreate`: not offered, and refused on the POST; the certificate
+itself only, its chain is the matter of upload and switch); it applies to
 undo as well, like "expired". **Not checked:** browsers want more than OpenSSL in one
 point – with a key usage they ask for `digitalSignature` (TLS 1.3, RFC 8446 section
 4.4.2.2). A key with `keyAgreement` alone fails a TLS 1.2 handshake in OpenSSL too
@@ -1303,8 +1319,14 @@ real setup.
       has waited longest.
     - An answer on its way – while the send buffer is full, or after the connection was
       let go: the client must take some of it in every 30 s (looked at twice a second), or
-      the connection is cut. At most 64 connections are in that state; one more cuts
-      the oldest.
+      the connection is cut. An answer that has not moved for 3 s counts as not taken:
+      at most 64 connections are in that state, and one more cuts the one that got
+      there first. An answer that moves, however slowly, is not counted. The first
+      version counted every answer under watch and cut the oldest – measured by the
+      second review with a 16 KiB send buffer: of 30 downloads at 20 kB/s none arrived
+      whole once 70 connections asked for the same file and never read (on `main`: all
+      30), and of 100 downloads at once 36 were cut. After the change: 30 of 30 and
+      100 of 100, with and without TLS.
     - "On its way" is counted over all layers: asyncio's buffer, with TLS also the
       buffer of the transport below it, and the kernel's send queue (`TIOCOUTQ`).
       asyncio's own figure is not enough, measured by the review of the first version:
@@ -1319,8 +1341,11 @@ real setup.
       232,315 bytes, without TLS it arrives whole. So with TLS a connection that is let
       go only stops reading and is cut once all has arrived, and the keep-alive timer
       lets go as well when something is on its way (it closes as before when nothing
-      is). Measured after the change: the same download arrives whole over TLS (56.9 s)
-      and without (60.3 s). An answer with `Connection: close` is closed by uvicorn
+      is). Measured after the change: the same download arrives whole over TLS (56.8 s)
+      and without (60.3 s). The cut at the end comes up to half a second after the
+      last byte and without a TLS closing alert; the answers on such a connection are
+      delimited by their length, and a further request on it is lost with and without
+      the change (measured by the second review). An answer with `Connection: close` is closed by uvicorn
       itself and keeps asyncio's 30 s over TLS.
     - A TLS handshake has 10 s instead of asyncio's 60 (through a loop factory, the only
       way uvicorn offers; this is why `pyproject.toml` asks for uvicorn 0.36), and
@@ -1334,7 +1359,8 @@ real setup.
     pages are answered (before: none); the log has 21 kB. 400 requests for the biggest
     file (232 kB) whose answer is never read: 138 descriptors after 2 s, 10 after 15 s
     (the kernel holds what is left of the answers; with TLS, or when an answer is bigger
-    than the kernel's buffers, up to 64 such connections stay for the 30 s).
+    than the kernel's buffers, such connections stay for 3 s and up to 64 of them for
+    the 30 s).
     With TLS and a hard limit above the soft one the same (20 of 20; the limit is
     raised, the silent handshakes end after 10 s).
   - What that does not cover, measured:
@@ -1351,15 +1377,19 @@ real setup.
       reverse proxy does that to an interface for a few people.
     - Nothing counts by client address, because behind a reverse proxy all clients
       share one.
-    - A client that takes a few bytes of its answer in every 30 s keeps its connection;
-      64 of them at a time.
+    - A client that takes a few bytes of its answer every few seconds keeps its
+      connection, as on `main`, and nothing but the file limit bounds their number; one
+      that takes less often than every 3 s is among the 64.
   - **The log when descriptors run out.** asyncio reports every connection it cannot
     accept through its exception handler, with a traceback, up to 2048 times per pass,
     and on Python 3.15 the traceback cannot even be written in that state (the log then
     holds `--- Logging error ---` alone, 278,155 times in the measurement above). The
     loop of `connguard` writes one line when it starts and one a minute with the count
-    (measured: "could not accept new connections 1081 more times in the last minute");
-    every other error keeps asyncio's report, also one with the same error number.
+    (measured: "could not accept new connections 1034 more times in the last minute");
+    every other error keeps asyncio's report, also one with the same error number. The
+    two rows report the same way: one line for the first connection dropped, then one a
+    minute with the count (measured: "closed the oldest 2515 more times in the last
+    minute"; the first version wrote the count only with the next burst).
   - **MySQL without an end.** PyMySQL waits for an answer without a limit unless it is
     told one. Measured against a listener that takes the connection and never answers:
     the call was still waiting after 90 s, and so would a web worker or the holder of
@@ -1376,7 +1406,10 @@ real setup.
     nowhere; the image job in CI does not wait for the receiver job; `tools/private.py`
     knows RFC 1918 addresses only. Seen by the second review and not part of this
     change: the access log has one line per request, also for requests refused with
-    503 (43,532 lines, 3.9 MB, in a flood of 25 s).
+    503 (43,532 lines, 3.9 MB, in a flood of 25 s); and sender and receiver do not agree on
+  what a CA is in two odd cases (a first certificate with `keyCertSign` but without basic
+  constraints, or with Netscape CA bits, passes the upload and is refused by the
+  receiver).
 - **First start:** setup page protected by a setup code from the container log.
 - **Switch runs in the background** (decided 2026-12-03, instead of the request as in
   HomeKeep): the run page refreshes itself (`<meta http-equiv="refresh">`, no script).
