@@ -58,7 +58,7 @@ browser): **Blueprint** (light, the default), **Vault** (dark, menu in a side ba
 ## Create a proxy host with its DNS rewrite
 
 "New proxy host" on the proxy hosts page: names, where NPM forwards to, certificate
-(default: the main certificate; it must cover every name), options (force SSL, HTTP/2,
+(default: the main certificate; it must cover every name and be one for servers), options (force SSL, HTTP/2,
 HSTS, block exploits and websockets on by default; HSTS for subdomains is never set),
 access list (if the NPM user may read them). ProxyKeep checks the form before NPM sees it,
 reads the new host back and removes it again if NPM did not store it as sent or its nginx
@@ -81,7 +81,7 @@ created host is deleted together with the rewrites you tick.
   a file" (a file with key and certificates is split into the fields; the file itself is
   never sent). Checked before NPM sees anything: exactly one key without a password, RSA
   from 2048 bits or EC P-256/P-384, matching the certificate; valid now; a certificate
-  for servers (key usage and extended key usage, as browsers read them); the chain leads
+  for servers (key usage and extended key usage, by OpenSSL's rule); the chain leads
   to a trusted CA (see below). A whole `fullchain.pem` may go into one field: the chain
   goes to NPM in the right order, a root at the end is left out. ProxyKeep keeps the key
   in memory only – never in its database, a log or a file. The new entry is read back;
@@ -300,10 +300,10 @@ proxy host in NPM, then `ADGUARD_URL=https://…`.
   proxy (rootless Docker, Docker Desktop, some IPv6 set-ups), ProxyKeep sees the Docker
   gateway as the client address for everyone; use host networking or a macvlan address
   if you rely on per-address limits.
-- **Connections that send nothing are closed.** A connection has 10 seconds to send a
-  complete request, at most 128 wait for one at a time (one more closes the oldest), and
-  an answer nobody takes is cut after 30 seconds without progress. This keeps a client
-  that only opens connections from blocking the interface for everyone; it is no
+- **Connections that send nothing are closed.** A connection has 10 seconds to send the
+  head of a request, at most 128 wait for one at a time (one more closes the oldest), and
+  an answer is cut when the client takes nothing of it for 30 seconds. This keeps a
+  client that only opens connections from blocking the interface for everyone; it is no
   protection against a flood from many sides, which is one more reason not to expose
   ProxyKeep. At start ProxyKeep raises its limit of open files to what the container
   allows; if you set `ulimits: nofile` yourself, keep it at 4096 or more.
@@ -362,9 +362,10 @@ MySQL 8.0 and newer work; the CI tests 8.4 (LTS) and `compose.mysql.yaml` uses i
 reached its end of life in April 2026 and gets no more fixes. MariaDB is not promised;
 fixes for it are welcome.
 
-ProxyKeep gives up on a MySQL server that does not answer: after 10 seconds when
-connecting and after 60 seconds for a single statement. Other limits go into the URL,
-for example `?read_timeout=120&write_timeout=120`.
+ProxyKeep gives up on a MySQL server that cannot be reached within 10 seconds or that
+does not answer a statement within 60 (also the first one after connecting). Other
+limits go into the URL, for example `?read_timeout=120&write_timeout=120`; keep them at
+5 seconds or more.
 
 ### Command line
 

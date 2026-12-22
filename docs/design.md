@@ -204,9 +204,15 @@ Tables: `schema_version`, `account`, `setting` (stage 0); `run`, `run_host`, `ru
   60 s for one read or write). PyMySQL's default is to wait for an answer without an end;
   a database host that went silent without closing the connection (measured against a
   listener that accepts and never answers) then held the calling thread for good, and
-  with it a web worker or the run lock. The 60 s lie above InnoDB's default lock wait
-  (50 s), so a lock wait still ends with the server's own error. A value in
-  `DATABASE_URL` (`?read_timeout=…`) wins. SQLite has its 15 s busy timeout.
+  with it a web worker or the run lock. Such a host ends in the read limit, not the one
+  for connecting: it takes the connection. The 60 s lie above InnoDB's default lock wait
+  (50 s), so a row lock still ends with the server's own error; every other wait longer
+  than that ends as error 2013 "lost connection" – a metadata lock, a backup's global
+  read lock, a statement that simply takes longer (none of ProxyKeep's does). The server
+  goes on with a statement the client gave up on, and holds what its session holds until
+  then (measured with the migration lock). A value in `DATABASE_URL`
+  (`?read_timeout=…`) wins; below 5 s it would cut the wait for the migration lock.
+  SQLite has its 15 s busy timeout.
 - **Times in the database are always UTC**, displayed in the zone from `TZ`.
 
 **Migrations:** numbered SQL files, only adding, one folder per database
@@ -216,7 +222,9 @@ holds either only `CREATE ... IF NOT EXISTS` statements or exactly one `ALTER TA
 ADD` – a file that failed half-way can run again (enforced by a test). `GET_LOCK` on
 MySQL and an flock next to the SQLite file keep two processes from migrating at once.
 On MySQL the wait for the other process (60 s in all) is asked in calls of 2 s, so that
-no single statement comes near the connection's read limit.
+no single statement comes near the connection's read limit. A migration that dies with
+its connection shows that error; the release of the lock on the dead connection, which
+fails too, is not what the user sees (measured: it was).
 
 - `DB_MIGRATE=auto` (default): apply at start-up; the database user needs `CREATE`,
   `ALTER`, `INDEX`.
@@ -337,18 +345,26 @@ name constraints, certificate policies, revocation. A self-signed certificate li
 Whether the key fits a certificate already in NPM cannot be checked (NPM never hands
 out keys): the TLS probe covers it.
 
-**One for servers** (`certcheck.for_servers`, added 2026-12-22): an extended key usage,
-if the certificate has one, must name `serverAuth`, and a key usage, if it has one, must
-allow `digitalSignature`, `keyEncipherment` or `keyAgreement`. That is the rule of
-OpenSSL's purpose `sslserver`, which the receiver on SSH targets applies – measured
-against the receiver with 14 combinations, RSA and EC (`anyExtendedKeyUsage` alone does
-not pass there, so it does not pass here); a test keeps the two in step. Before, a
-certificate for clients only, with the right names and a good chain, passed the upload
-and every check of the switch (measured against the stand-in NPM: upload 303, preview
-green, six of six hosts switched), and browsers would have refused every host. The TLS
-probe does not catch it: it compares which certificate NPM serves, not whether a client
-would take it. The same check runs in `upload.check` (`not_server`; a CA as first
-certificate keeps its own message).
+**One for servers** (`certcheck.for_servers`, added 2026-12-22): the rule of OpenSSL's
+purpose `sslserver`, which the receiver on SSH targets applies. An extended key usage,
+if the certificate has one, must name `serverAuth` (or one of the two "server gated
+crypto" uses of the 1990s; `anyExtendedKeyUsage` alone does not pass); a key usage, if
+it has one, must allow `digitalSignature`, `keyEncipherment` or `keyAgreement`; a
+Netscape certificate type, if it has one, must have the bit for SSL servers. Measured
+against the receiver with 20 combinations, RSA and EC, and a test holds the two against
+each other. Before, a certificate for clients only, with the right names and a good
+chain, passed the upload and every check of the switch (measured against the stand-in
+NPM: upload 303, preview green, six of six hosts switched), and clients would have
+refused every host. The TLS probe does not catch it: it compares which certificate NPM
+serves, not whether a client would take it. The same check runs in `upload.check`
+(`not_server`; a CA as first certificate keeps its own message) and for the certificate
+of a new proxy host (`hostcreate`: not offered, and refused on the POST); it applies to
+undo as well, like "expired". **Not checked:** browsers want more than OpenSSL in one
+point – with a key usage they ask for `digitalSignature` (TLS 1.3, RFC 8446 section
+4.4.2.2). A key with `keyAgreement` alone fails a TLS 1.2 handshake in OpenSSL too
+(measured by the review of this change); with a browser nothing was measured. Public
+CAs and the usual private ones set `digitalSignature`, so this was left as it is in
+OpenSSL rather than refuse on a rule that was not measured.
 
 **Hosts and order** (taken over from HomeKeep): all hosts on "from". A host is
 selectable only if "to" covers every one of its names; a host with an nginx error is not
@@ -1268,7 +1284,8 @@ real setup.
     services under the same name. ProxyKeep in the LAN is reached by name or address on
     a port of its own.
 - **Review of `main` before v0.3.0** (2026-12-22, an independent review of the whole
-  code at `v0.3.0-rc.2`; three of its findings were fixed before the release):
+  code at `v0.3.0-rc.2`; three of its findings were fixed before the release, and the
+  fixes were reviewed again by an agent that had not written them):
   - **Connections before the application** (`web/connguard.py`). uvicorn closes a
     connection only after an answer (keep-alive, 5 s) and drops that timer with the first
     byte that arrives; a connection that sends nothing, sends its request head in drops
@@ -1277,41 +1294,72 @@ real setup.
     1100 connections that never send a byte, and no page answered for as long as they
     were held (`/healthz` timed out after 1, 6, 13 and 22 s); the log grew to 16 MB in
     under two minutes (on Python 3.13: 96 MB in 23 s). Now, as a subclass of uvicorn's
-    h11 protocol: a connection without a request under way has 10 s for a complete
-    request head, counted from its start or from the end of the answer before, and bytes
-    that arrive do not prolong it; at most 128 connections wait for a head at a time, one
-    more closes the one that has waited longest; while the send buffer is full the client
-    must take some of the answer in every 30 s, and at most 64 connections are in that
-    state at a time; a TLS handshake has 10 s instead of asyncio's 60 (through a loop
-    factory, the only way uvicorn offers; this is why `pyproject.toml` asks for uvicorn
-    0.36). `serve` raises the soft limit of open files to the hard one (at most 65536):
-    Docker often starts containers with 1024 and a far higher hard limit. Measured after
-    the change, same set-up: with the 1100 silent connections `/healthz` answers at once
-    and throughout, the server holds 138 descriptors after a second and 10 after 13 s;
-    during a flood of about 400 new silent connections a second 20 of 20 pages are
-    answered (before: none); the log has 21 kB. With TLS and a hard limit above the
-    soft one the same (20 of 20; the limit is raised, the silent handshakes end after
-    10 s).
-  - What that does not cover, measured: with TLS **and** a hard limit of 1024, silent
-    handshakes still use up the descriptors, for 10 s instead of 60 after a single wave
-    and for as long as a flood lasts (8 of 20 pages answered) – unfinished handshakes
-    are limited in time only, asyncio offers no hook for their number. So do not set
-    `ulimits: nofile` for the container below 4096. More than 128 connections that
-    arrive in the same instant lose the surplus even if their requests are on the way
-    (400 at once: 176 answered); no browser and no reverse proxy does that to an
-    interface for a few people. Nothing counts by client address, because behind a
-    reverse proxy all clients share one. And an answer that fits into the kernel's
-    buffers is gone for uvicorn at once: on loopback that holds for the biggest file
-    there is (232 kB), so the limit for unread answers is shown by the tests with an
-    8 MiB answer, not on the real server.
+    h11 protocol:
+    - A connection without a request under way has 10 s for a complete request head,
+      counted from its start or from the end of the answer before; bytes that arrive do
+      not prolong it. Then it is *let go*: cut if nothing is on its way to the client,
+      otherwise it takes no further request and stays under the rule for answers.
+    - At most 128 connections wait for a head at a time; one more lets the one go that
+      has waited longest.
+    - An answer on its way – while the send buffer is full, or after the connection was
+      let go: the client must take some of it in every 30 s (looked at twice a second), or
+      the connection is cut. At most 64 connections are in that state; one more cuts
+      the oldest.
+    - "On its way" is counted over all layers: asyncio's buffer, with TLS also the
+      buffer of the transport below it, and the kernel's send queue (`TIOCOUTQ`).
+      asyncio's own figure is not enough, measured by the review of the first version:
+      with TLS it said 0 while 56 kB still waited below, and a download at 15 kB/s was
+      cut after 11 s (163,840 of 232,315 bytes).
+    - Letting go differs with TLS. Without it the connection is closed: asyncio sends
+      what it still holds, the kernel the rest, and the client sees the end with the
+      last byte. With TLS that would cut slow readers: asyncio gives a closing TLS
+      connection 30 s and then cuts it, however well the client reads, and uvicorn's
+      keep-alive closes after 5 s whether an answer is still going out or not –
+      measured on `main`: a download over TLS at 4 kB/s ends after 41 s with 163,840 of
+      232,315 bytes, without TLS it arrives whole. So with TLS a connection that is let
+      go only stops reading and is cut once all has arrived, and the keep-alive timer
+      lets go as well when something is on its way (it closes as before when nothing
+      is). Measured after the change: the same download arrives whole over TLS (56.9 s)
+      and without (60.3 s). An answer with `Connection: close` is closed by uvicorn
+      itself and keeps asyncio's 30 s over TLS.
+    - A TLS handshake has 10 s instead of asyncio's 60 (through a loop factory, the only
+      way uvicorn offers; this is why `pyproject.toml` asks for uvicorn 0.36), and
+      `serve` switches uvicorn's WebSocket hand-over off, which would lead around the
+      limits.
+    - `serve` raises the soft limit of open files to the hard one (at most 65536):
+      Docker often starts containers with 1024 and a far higher hard limit.
+    Measured after the change, same set-up: with the 1100 silent connections `/healthz`
+    answers at 1, 6, 13 and 22 s, the server holds 138 descriptors after a second and 10
+    after 13 s; during a flood of about 400 new silent connections a second 20 of 20
+    pages are answered (before: none); the log has 21 kB. 400 requests for the biggest
+    file (232 kB) whose answer is never read: 138 descriptors after 2 s, 10 after 15 s
+    (the kernel holds what is left of the answers; with TLS, or when an answer is bigger
+    than the kernel's buffers, up to 64 such connections stay for the 30 s).
+    With TLS and a hard limit above the soft one the same (20 of 20; the limit is
+    raised, the silent handshakes end after 10 s).
+  - What that does not cover, measured:
+    - A hard limit of 1024 files. asyncio accepts up to 2048 connections in one pass,
+      before the first of them reaches the rules above, so a wave bigger than the limit
+      still runs into it: without TLS for one second (asyncio's pause before it accepts
+      again; the review measured `/healthz` at 1.04 s during such a wave, and eight
+      waves in a row the same), with TLS for the 10 s of the silent handshakes and for
+      as long as a flood lasts (8 of 20 pages answered) – unfinished handshakes are
+      limited in time only, asyncio offers no hook for their number. So do not set
+      `ulimits: nofile` for the container below 4096.
+    - More than 128 connections that arrive in the same instant lose the surplus even if
+      their requests are on the way (400 at once: 176 answered); no browser and no
+      reverse proxy does that to an interface for a few people.
+    - Nothing counts by client address, because behind a reverse proxy all clients
+      share one.
+    - A client that takes a few bytes of its answer in every 30 s keeps its connection;
+      64 of them at a time.
   - **The log when descriptors run out.** asyncio reports every connection it cannot
-    accept through its exception handler, up to 2048 times per wake-up, and on Python
-    3.15 the traceback cannot even be written in that state (the log then holds
-    `--- Logging error ---` alone, 278,155 times in the measurement above). The loop of
-    `connguard` writes one line without a traceback instead, and `logsetup.Brake` on the
-    logger `asyncio` lets five records with the same first line through per minute and
-    says with the next one how many it held back (measured in the TLS case above:
-    4.9 kB of log, with "3061156 more like this were not logged").
+    accept through its exception handler, with a traceback, up to 2048 times per pass,
+    and on Python 3.15 the traceback cannot even be written in that state (the log then
+    holds `--- Logging error ---` alone, 278,155 times in the measurement above). The
+    loop of `connguard` writes one line when it starts and one a minute with the count
+    (measured: "could not accept new connections 1081 more times in the last minute");
+    every other error keeps asyncio's report, also one with the same error number.
   - **MySQL without an end.** PyMySQL waits for an answer without a limit unless it is
     told one. Measured against a listener that takes the connection and never answers:
     the call was still waiting after 90 s, and so would a web worker or the holder of
@@ -1326,7 +1374,9 @@ real setup.
     loop; deleting an orphaned rewrite fails when a disabled twin comes first; a database
     error after NPM created a host leaves it unlogged; a push that cannot start shows
     nowhere; the image job in CI does not wait for the receiver job; `tools/private.py`
-    knows RFC 1918 addresses only.
+    knows RFC 1918 addresses only. Seen by the second review and not part of this
+    change: the access log has one line per request, also for requests refused with
+    503 (43,532 lines, 3.9 MB, in a flood of 25 s).
 - **First start:** setup page protected by a setup code from the container log.
 - **Switch runs in the background** (decided 2026-12-03, instead of the request as in
   HomeKeep): the run page refreshes itself (`<meta http-equiv="refresh">`, no script).
