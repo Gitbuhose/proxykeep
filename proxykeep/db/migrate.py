@@ -28,6 +28,7 @@ other process is asked in short calls, each far below the connection's read limi
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 import re
@@ -38,7 +39,7 @@ from dataclasses import dataclass
 from importlib import resources
 
 from sqlalchemy import Connection, Engine, func, insert, inspect, select, text
-from sqlalchemy.exc import OperationalError
+from sqlalchemy.exc import OperationalError, SQLAlchemyError
 
 from proxykeep.db.engine import utcnow
 from proxykeep.db.tables import schema_version
@@ -181,8 +182,11 @@ def migrate(engine: Engine) -> list[int]:
                 log.info("database migration %s applied", mg.name)
         finally:
             if dialect == "mysql":
-                conn.execute(text("SELECT RELEASE_LOCK(:n)"), {"n": LOCK_NAME})
-                conn.commit()
+                # a connection that died on the way (the read limit, a restart) has lost the
+                # lock with its session; the error that ended it must not be hidden by this one
+                with contextlib.suppress(SQLAlchemyError):
+                    conn.execute(text("SELECT RELEASE_LOCK(:n)"), {"n": LOCK_NAME})
+                    conn.commit()
     return applied
 
 

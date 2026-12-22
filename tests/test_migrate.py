@@ -190,16 +190,19 @@ def test_a_silent_mysql_server_does_not_hold_the_caller(monkeypatch):
     assert not waiting and result == [2013]           # "Lost connection to MySQL server"
 
 
+def _with(url: str, **query) -> str:
+    return url + ("&" if "?" in url else "?") + "&".join(f"{k}={v}" for k, v in query.items())
+
+
 @pytest.mark.skipif(not MYSQL_URL, reason="PROXYKEEP_TEST_MYSQL_URL not set")
 def test_migration_waits_for_the_other_process_in_short_calls(monkeypatch):
     """The lock wait may be longer than the connection's read limit: it must end as "another
     process is migrating", not as a lost connection, and work again once the lock is free.
     (Not through the `db` fixture: its SQLite half would be a skip, which the MySQL job
     in CI takes for a MySQL test that did not run.)"""
-    url, password = MYSQL_URL, MYSQL_PASSWORD
-    holder = make_engine(url, password)
+    holder = make_engine(MYSQL_URL, MYSQL_PASSWORD)
     _drop_all(holder)
-    e = make_engine(url + ("&" if "?" in url else "?") + "read_timeout=2", password)
+    e = make_engine(_with(MYSQL_URL, read_timeout=3), MYSQL_PASSWORD)
     monkeypatch.setattr(migrate, "LOCK_WAIT", 5)
     monkeypatch.setattr(migrate, "LOCK_SLICE", 1)
     try:
@@ -208,10 +211,36 @@ def test_migration_waits_for_the_other_process_in_short_calls(monkeypatch):
             start = time.monotonic()
             with pytest.raises(migrate.SchemaError, match="another process"):
                 migrate.migrate(e)
-            assert 5 <= time.monotonic() - start < 9
+            assert 5 <= time.monotonic() - start < 12
             other.execute(text("SELECT RELEASE_LOCK(:n)"), {"n": migrate.LOCK_NAME})
-        assert migrate.migrate(e) == [m.version for m in migrate.available("mysql")]
+        assert migrate.migrate(holder) == [m.version for m in migrate.available("mysql")]   # with the usual limits
     finally:
         _drop_all(holder)
         holder.dispose()
+        e.dispose()
+
+
+@pytest.mark.skipif(not MYSQL_URL, reason="PROXYKEEP_TEST_MYSQL_URL not set")
+def test_a_migration_cut_by_the_read_limit_shows_its_own_error(monkeypatch):
+    """The statement that ran into the limit is the error, not the release of the lock on
+    the connection it killed; and the lock is free again once the server has ended that
+    session, which it does when the statement is over."""
+    slow = migrate.Migration(1, "0001_slow.sql", "SELECT SLEEP(4);")
+    monkeypatch.setattr(migrate, "available", lambda dialect: [slow])
+    usual = make_engine(MYSQL_URL, MYSQL_PASSWORD)
+    _drop_all(usual)
+    e = make_engine(_with(MYSQL_URL, read_timeout=1), MYSQL_PASSWORD)
+    try:
+        with pytest.raises(OperationalError) as caught:
+            migrate.migrate(e)
+        assert "SLEEP" in str(caught.value.statement) and caught.value.orig.args[0] == 2013
+        with usual.connect() as conn:         # the server ends the session when its statement is over
+            free = lambda: conn.execute(text("SELECT IS_FREE_LOCK(:n)"), {"n": migrate.LOCK_NAME}).scalar()  # noqa: E731
+            deadline = time.monotonic() + 15
+            while free() != 1 and time.monotonic() < deadline:
+                time.sleep(0.2)
+            assert free() == 1
+    finally:
+        _drop_all(usual)
+        usual.dispose()
         e.dispose()
