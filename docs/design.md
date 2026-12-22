@@ -367,8 +367,15 @@ path, so a CA with an extended key usage for clients only spoils a good server
 certificate below it (measured by the second review: `openssl verify -purpose sslserver`
 and the receiver refuse, the first version here let it pass). `verify_chain` now refuses
 such a path with the state "purpose", for intermediates and for the anchor; a test
-holds it against OpenSSL for seven usages in both places. Before, a certificate for clients only, with the right names and a good
-chain, passed the upload and every check of the switch (measured against the stand-in
+holds it against OpenSSL for seven usages in both places. A cross-sign that the upload
+would keep in the chain it sends is held to the same rule and left out otherwise (the
+receiver refused such a chain, measured by the third review). Where several paths are
+possible the search takes a good one also when OpenSSL, which does not go back, stops
+at one for clients (measured, with a trust anchor that is itself for clients only); and
+three encodings of the Netscape type that no CA writes are refused here and taken by
+OpenSSL (bytes after the bit string, a constructed string, the long form of the tag).
+Before, a certificate for clients only, with the right names and a good chain, passed
+the upload and every check of the switch (measured against the stand-in
 NPM: upload 303, preview green, six of six hosts switched), and clients would have
 refused every host. The TLS probe does not catch it: it compares which certificate NPM
 serves, not whether a client would take it. The same check runs in `upload.check`
@@ -1321,7 +1328,7 @@ real setup.
       let go: the client must take some of it in every 30 s (looked at twice a second), or
       the connection is cut. An answer that has not moved for 3 s counts as not taken:
       at most 64 connections are in that state, and one more cuts the one that got
-      there first. An answer that moves, however slowly, is not counted. The first
+      there first. An answer that moves every few seconds is not counted. The first
       version counted every answer under watch and cut the oldest – measured by the
       second review with a 16 KiB send buffer: of 30 downloads at 20 kB/s none arrived
       whole once 70 connections asked for the same file and never read (on `main`: all
@@ -1345,8 +1352,8 @@ real setup.
       and without (60.3 s). The cut at the end comes up to half a second after the
       last byte and without a TLS closing alert; the answers on such a connection are
       delimited by their length, and a further request on it is lost with and without
-      the change (measured by the second review). An answer with `Connection: close` is closed by uvicorn
-      itself and keeps asyncio's 30 s over TLS.
+      the change (measured by the second review). An answer with `Connection: close`
+      is closed by uvicorn itself and keeps asyncio's 30 s over TLS.
     - A TLS handshake has 10 s instead of asyncio's 60 (through a loop factory, the only
       way uvicorn offers; this is why `pyproject.toml` asks for uvicorn 0.36), and
       `serve` switches uvicorn's WebSocket hand-over off, which would lead around the
@@ -1358,9 +1365,12 @@ real setup.
     after 13 s; during a flood of about 400 new silent connections a second 20 of 20
     pages are answered (before: none); the log has 21 kB. 400 requests for the biggest
     file (232 kB) whose answer is never read: 138 descriptors after 2 s, 10 after 15 s
-    (the kernel holds what is left of the answers; with TLS, or when an answer is bigger
-    than the kernel's buffers, such connections stay for 3 s and up to 64 of them for
-    the 30 s).
+    (the kernel holds what is left of the answers). With TLS the watch over such an
+    answer starts only when the connection is let go, because asyncio buffers about half
+    a megabyte before it calls its buffer full: until then the connection counts among
+    the 128 that wait, so up to 128 + 64 answers can stand still at once. Measured by
+    the third review with 400 such connections over TLS: all held for 3 s, 199 until
+    8 s, 64 until 35 s.
     With TLS and a hard limit above the soft one the same (20 of 20; the limit is
     raised, the silent handshakes end after 10 s).
   - What that does not cover, measured:
@@ -1379,7 +1389,10 @@ real setup.
       share one.
     - A client that takes a few bytes of its answer every few seconds keeps its
       connection, as on `main`, and nothing but the file limit bounds their number; one
-      that takes less often than every 3 s is among the 64.
+      that takes less often than every 3 s is among the 64 and can be cut for newer
+      ones (measured by the third review: readers that pause for 5 s between pieces,
+      under 150 new connections a second that never read, all cut; at 500 bytes a
+      second and more, or with pauses of 4 s under 30 a second, none).
   - **The log when descriptors run out.** asyncio reports every connection it cannot
     accept through its exception handler, with a traceback, up to 2048 times per pass,
     and on Python 3.15 the traceback cannot even be written in that state (the log then
@@ -1406,10 +1419,13 @@ real setup.
     nowhere; the image job in CI does not wait for the receiver job; `tools/private.py`
     knows RFC 1918 addresses only. Seen by the second review and not part of this
     change: the access log has one line per request, also for requests refused with
-    503 (43,532 lines, 3.9 MB, in a flood of 25 s); and sender and receiver do not agree on
-  what a CA is in two odd cases (a first certificate with `keyCertSign` but without basic
-  constraints, or with Netscape CA bits, passes the upload and is refused by the
-  receiver).
+    503 (43,532 lines, 3.9 MB, in a flood of 25 s); sender and receiver do not agree on
+    what a CA is in odd cases (a first certificate with `keyCertSign` but without basic
+    constraints, or with Netscape CA bits, passes the upload and is refused by the
+    receiver; an intermediate without basic constraints is refused here and taken by
+    the receiver); a root without any extension counts as a CA here and not for
+    OpenSSL; and a certificate in `EXTRA_CA_FILE` is trusted as it is also when it is
+    not self-signed.
 - **First start:** setup page protected by a setup code from the container log.
 - **Switch runs in the background** (decided 2026-12-03, instead of the request as in
   HomeKeep): the run page refreshes itself (`<meta http-equiv="refresh">`, no script).

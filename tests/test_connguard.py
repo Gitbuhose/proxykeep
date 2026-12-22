@@ -473,6 +473,8 @@ def test_a_connection_that_ends_leaves_its_rows_and_timers():
         conn.connection_lost(None)
         assert conn not in conn.waiting.members and conn not in conn.unread.members
         assert conn._head_timer is None and conn._write_timer is None
+        conn.pause_writing()                                   # a late word from asyncio starts no new watch
+        assert conn._write_timer is None
         return transport.calls
     assert asyncio.run(run()) in ([], ["close"])               # uvicorn closes what is closed already
 
@@ -494,14 +496,14 @@ def test_room_in_the_buffer_ends_the_watch_over_a_connection_in_use():
 
 def test_an_answer_that_moves_again_no_longer_counts_as_not_taken():
     async def run():
-        conn, transport = guarded([(0.8, 900), (99, 500)], head_timeout=30, write_timeout=2)
+        conn, transport = guarded([(1.0, 900), (99, 500)], head_timeout=30, write_timeout=4)
         conn.pause_writing()
+        await asyncio.sleep(0.7)
+        assert conn in conn.unread.members                     # stood still for a tenth of the write limit (0.4 s)
         await asyncio.sleep(0.5)
-        assert conn in conn.unread.members                     # stood still for a tenth of the write limit
+        assert conn not in conn.unread.members                 # the client took some after 1.0 s
         await asyncio.sleep(0.5)
-        assert conn not in conn.unread.members                 # the client took some
-        await asyncio.sleep(0.4)
-        assert conn in conn.unread.members                     # and then no more
+        assert conn in conn.unread.members                     # and then no more: back from 1.4 s on
         return transport.calls
     assert asyncio.run(run()) == []
 
