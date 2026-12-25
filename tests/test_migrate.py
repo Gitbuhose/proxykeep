@@ -1,16 +1,23 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Migrations from empty, repeatable, both folders in step, tables.py matches the schema."""
 
+import contextlib
 import re
+import socket
+import threading
+import time
 from importlib import resources
 
 import pytest
-from sqlalchemy import inspect
+from sqlalchemy import inspect, text
+from sqlalchemy.exc import OperationalError
 
 from proxykeep.config import ConfigError
 from proxykeep.db import migrate
-from proxykeep.db.engine import make_engine
+from proxykeep.db.engine import MYSQL_TIMEOUTS, make_engine
 from proxykeep.db.tables import metadata
+
+from conftest import MYSQL_PASSWORD, MYSQL_URL, _drop_all
 
 
 def test_from_empty_and_again(engine):
@@ -146,3 +153,94 @@ def test_engine_password_stays_out_of_repr():
     e = make_engine("mysql+pymysql://u@db.example.org/proxykeep", "hidden-db-pw")
     assert "hidden-db-pw" not in repr(e) and "hidden-db-pw" not in str(e.url)
     assert e.url.password == "hidden-db-pw" and e.url.query["charset"] == "utf8mb4"
+    assert {k: e.url.query[k] for k in MYSQL_TIMEOUTS} == {"connect_timeout": "10", "read_timeout": "60",
+                                                           "write_timeout": "60"}
+    e = make_engine("mysql+pymysql://u@db.example.org/proxykeep?read_timeout=7", "hidden-db-pw")
+    assert e.url.query["read_timeout"] == "7" and e.url.query["write_timeout"] == "60"      # the URL wins
+
+
+def test_a_silent_mysql_server_does_not_hold_the_caller(monkeypatch):
+    """A host that takes the connection and then says nothing, as after a power cut: the
+    call must come back with an error instead of waiting for good."""
+    monkeypatch.setitem(MYSQL_TIMEOUTS, "read_timeout", 1)
+    held, result = [], []
+    with socket.create_server(("127.0.0.1", 0)) as listener:
+        def accept():
+            with contextlib.suppress(OSError):
+                while True:
+                    held.append(listener.accept()[0])
+        threading.Thread(target=accept, daemon=True).start()
+        e = make_engine(f"mysql+pymysql://u@127.0.0.1:{listener.getsockname()[1]}/proxykeep", "pw")
+
+        def call():
+            try:
+                with e.connect():
+                    result.append("connected")
+            except OperationalError as exc:
+                result.append(exc.orig.args[0])
+        caller = threading.Thread(target=call, daemon=True)
+        caller.start()
+        caller.join(10)
+        waiting = caller.is_alive()
+        listener.shutdown(socket.SHUT_RDWR)
+        for s in held:
+            s.close()                     # without the limit: lets the caller go, so the test ends
+        caller.join(10)
+        e.dispose()
+    assert not waiting and result == [2013]           # "Lost connection to MySQL server"
+
+
+def _with(url: str, **query) -> str:
+    return url + ("&" if "?" in url else "?") + "&".join(f"{k}={v}" for k, v in query.items())
+
+
+@pytest.mark.skipif(not MYSQL_URL, reason="PROXYKEEP_TEST_MYSQL_URL not set")
+def test_migration_waits_for_the_other_process_in_short_calls(monkeypatch):
+    """The lock wait may be longer than the connection's read limit: it must end as "another
+    process is migrating", not as a lost connection, and work again once the lock is free.
+    (Not through the `db` fixture: its SQLite half would be a skip, which the MySQL job
+    in CI takes for a MySQL test that did not run.)"""
+    holder = make_engine(MYSQL_URL, MYSQL_PASSWORD)
+    _drop_all(holder)
+    e = make_engine(_with(MYSQL_URL, read_timeout=3), MYSQL_PASSWORD)
+    monkeypatch.setattr(migrate, "LOCK_WAIT", 5)
+    monkeypatch.setattr(migrate, "LOCK_SLICE", 1)
+    try:
+        with holder.connect() as other:
+            assert other.execute(text("SELECT GET_LOCK(:n, 0)"), {"n": migrate.LOCK_NAME}).scalar() == 1
+            start = time.monotonic()
+            with pytest.raises(migrate.SchemaError, match="another process"):
+                migrate.migrate(e)
+            assert 5 <= time.monotonic() - start < 12
+            other.execute(text("SELECT RELEASE_LOCK(:n)"), {"n": migrate.LOCK_NAME})
+        assert migrate.migrate(holder) == [m.version for m in migrate.available("mysql")]   # with the usual limits
+    finally:
+        _drop_all(holder)
+        holder.dispose()
+        e.dispose()
+
+
+@pytest.mark.skipif(not MYSQL_URL, reason="PROXYKEEP_TEST_MYSQL_URL not set")
+def test_a_migration_cut_by_the_read_limit_shows_its_own_error(monkeypatch):
+    """The statement that ran into the limit is the error, not the release of the lock on
+    the connection it killed; and the lock is free again once the server has ended that
+    session, which it does when the statement is over."""
+    slow = migrate.Migration(1, "0001_slow.sql", "SELECT SLEEP(4);")
+    monkeypatch.setattr(migrate, "available", lambda dialect: [slow])
+    usual = make_engine(MYSQL_URL, MYSQL_PASSWORD)
+    _drop_all(usual)
+    e = make_engine(_with(MYSQL_URL, read_timeout=1), MYSQL_PASSWORD)
+    try:
+        with pytest.raises(OperationalError) as caught:
+            migrate.migrate(e)
+        assert "SLEEP" in str(caught.value.statement) and caught.value.orig.args[0] == 2013
+        with usual.connect() as conn:         # the server ends the session when its statement is over
+            free = lambda: conn.execute(text("SELECT IS_FREE_LOCK(:n)"), {"n": migrate.LOCK_NAME}).scalar()  # noqa: E731
+            deadline = time.monotonic() + 15
+            while free() != 1 and time.monotonic() < deadline:
+                time.sleep(0.2)
+            assert free() == 1
+    finally:
+        _drop_all(usual)
+        usual.dispose()
+        e.dispose()

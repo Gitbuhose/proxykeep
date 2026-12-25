@@ -21,21 +21,25 @@ transaction), and MySQL 8.0 has no `ADD COLUMN IF NOT EXISTS`. So a file holds e
 only `CREATE ... IF NOT EXISTS` statements (safe to repeat) or exactly one `ALTER TABLE
 ... ADD` statement; a file that failed half-way can then simply run again.
 tests/test_migrate.py enforces this. Two processes never migrate at once: MySQL uses
-GET_LOCK, SQLite an flock on `<database file>.migrate-lock`.
+GET_LOCK, SQLite an flock on `<database file>.migrate-lock`. On MySQL the wait for the
+other process is asked in short calls, each far below the connection's read limit
+(db/engine.py), which would otherwise cut the wait off as a lost connection.
 """
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 import re
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from importlib import resources
 
 from sqlalchemy import Connection, Engine, func, insert, inspect, select, text
-from sqlalchemy.exc import OperationalError
+from sqlalchemy.exc import OperationalError, SQLAlchemyError
 
 from proxykeep.db.engine import utcnow
 from proxykeep.db.tables import schema_version
@@ -43,6 +47,8 @@ from proxykeep.db.tables import schema_version
 log = logging.getLogger(__name__)
 FILE_RE = re.compile(r"^(\d{4})_[a-z0-9_]+\.sql$")
 LOCK_NAME = "proxykeep_migrate"
+LOCK_WAIT = 60       # seconds in all for another process's migration
+LOCK_SLICE = 2       # seconds one GET_LOCK call waits
 
 
 class SchemaError(RuntimeError):
@@ -130,6 +136,17 @@ def _sqlite_lock(engine: Engine) -> Iterator[None]:
         os.close(fd)
 
 
+def _mysql_lock(conn: Connection) -> None:
+    """Take the migration lock or raise after LOCK_WAIT seconds."""
+    deadline = time.monotonic() + LOCK_WAIT
+    while True:
+        got = conn.execute(text("SELECT GET_LOCK(:n, :s)"), {"n": LOCK_NAME, "s": LOCK_SLICE}).scalar()
+        if got == 1:
+            return
+        if got != 0 or time.monotonic() >= deadline:        # NULL: an error, not "taken"
+            raise SchemaError("another process is migrating the database; try again later")
+
+
 def _already_added(exc: OperationalError) -> bool:
     """MySQL error 1060 / SQLite 'duplicate column name': an ALTER ... ADD that ran before."""
     orig = exc.orig
@@ -143,9 +160,7 @@ def migrate(engine: Engine) -> list[int]:
     applied: list[int] = []
     with _sqlite_lock(engine), engine.connect() as conn:
         if dialect == "mysql":
-            got = conn.execute(text("SELECT GET_LOCK(:n, 60)"), {"n": LOCK_NAME}).scalar()
-            if got != 1:
-                raise SchemaError("another process is migrating the database; try again later")
+            _mysql_lock(conn)
         try:
             have = current_version(conn)
             conn.commit()
@@ -167,8 +182,11 @@ def migrate(engine: Engine) -> list[int]:
                 log.info("database migration %s applied", mg.name)
         finally:
             if dialect == "mysql":
-                conn.execute(text("SELECT RELEASE_LOCK(:n)"), {"n": LOCK_NAME})
-                conn.commit()
+                # a connection that died on the way (the read limit, a restart) has lost the
+                # lock with its session; the error that ended it must not be hidden by this one
+                with contextlib.suppress(SQLAlchemyError):
+                    conn.execute(text("SELECT RELEASE_LOCK(:n)"), {"n": LOCK_NAME})
+                    conn.commit()
     return applied
 
 

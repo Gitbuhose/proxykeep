@@ -14,14 +14,14 @@ from proxykeep import inventory, upload
 from proxykeep.secret import Secret
 
 import scenario
-from certgen import ca, chain_pem, key_pem, leaf, pem, root_pem
+from certgen import CLIENT, SERVER, USES, ca, chain_pem, key_pem, key_usage, leaf, pem, root_pem, used_chain, used_leaf
 from switchhelp import trust
 
 NOW = datetime.now(UTC)
 
 
 def keyed_leaf(key, names=("*.example.org", "example.org"), *, issuer=None, issuer_key=None, days=200,
-               ca_flag=False, start=-1):
+               ca_flag=False, start=-1, usage=None):
     _root, inter, int_key = ca()
     issuer, issuer_key = issuer or inter, issuer_key or int_key
     b = (x509.CertificateBuilder().subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, names[0])]))
@@ -30,6 +30,8 @@ def keyed_leaf(key, names=("*.example.org", "example.org"), *, issuer=None, issu
          .add_extension(x509.SubjectAlternativeName([x509.DNSName(n) for n in names]), critical=False))
     if ca_flag:
         b = b.add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
+    if usage is not None:
+        b = b.add_extension(usage, critical=True)
     return b.sign(issuer_key, hashes.SHA256())
 
 
@@ -146,6 +148,18 @@ def test_certificate_problems():
     assert "cert_unreadable" in keys(check(pem(leaf(days_left=150)), broken, key_pem()))
 
 
+@pytest.mark.parametrize("label, eku, ku, ok", USES, ids=[u[0] for u in USES])
+def test_certificate_must_be_one_for_servers(label, eku, ku, ok):
+    c = check(pem(used_leaf(eku, ku, days_left=150)), chain_pem(), key_pem())
+    assert keys(c) == ([] if ok else ["not_server"]) and c.ok is ok
+
+
+def test_a_ca_as_first_certificate_is_named_once():
+    k = rsa.generate_private_key(65537, 2048)
+    assert keys(check(pem(keyed_leaf(k, ca_flag=True, usage=key_usage("key_cert_sign", "crl_sign"))), chain_pem(),
+                      key_text(k))) == ["cert_is_ca"]
+
+
 def test_chain_problems():
     cert = pem(leaf(days_left=150))
     assert keys(check(cert, "", key_pem())) == ["chain_missing"]
@@ -153,6 +167,16 @@ def test_chain_problems():
     assert keys(check(cert, chain_pem() + foreign, key_pem())) == ["chain_foreign"]
     selfsigned = leaf(days_left=150, key="ec", self_signed=True)
     assert keys(check(pem(selfsigned), "", key_pem("ec"))) == ["chain_untrusted"]
+
+
+def test_a_ca_for_clients_only_in_the_chain_is_a_problem():
+    """The server certificate itself is fine; clients refuse the path for its CA."""
+    from proxykeep.certcheck import TrustStore
+    for at in ("inter", "root"):
+        cert, inter, root = used_chain([CLIENT], at)
+        assert keys(check(pem(cert), pem(inter), key_pem("rsa"), tr=TrustStore((root,), 0, 1))) == ["chain_purpose"]
+    cert, inter, root = used_chain([SERVER], "inter")
+    assert keys(check(pem(cert), pem(inter), key_pem("rsa"), tr=TrustStore((root,), 0, 1))) == []
 
 
 def test_key_in_a_certificate_field():
@@ -230,6 +254,27 @@ def test_extra_certificates_must_be_cross_signs():
     assert c.ok and c.chain_pem == pem(a) and [h.key for h in c.hints] == ["extra_dropped"]
     c = check(pem(lf), pem(a) + pem(cross), key_text(lk), tr=tr)
     assert c.ok and c.chain_pem == pem(a) + pem(cross) and c.hints == []
+    # a cross-sign for clients only: the receiver, and a client that follows OpenSSL's rule, refuse the chain with it
+    for_clients = (x509.CertificateBuilder().subject_name(root.subject).issuer_name(old_root.subject)
+                   .public_key(rk.public_key()).serial_number(x509.random_serial_number())
+                   .not_valid_before(NOW - timedelta(days=1)).not_valid_after(NOW + timedelta(days=300))
+                   .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
+                   .add_extension(x509.ExtendedKeyUsage([CLIENT]), critical=False)
+                   .sign(oldk, hashes.SHA256()))
+    c = check(pem(lf), pem(a) + pem(for_clients), key_text(lk), tr=tr)
+    assert c.ok and c.chain_pem == pem(a) and [h.key for h in c.hints] == ["extra_dropped"]
+    # and one whose extended key usage cannot be read: left out, never a crash
+    unreadable = (x509.CertificateBuilder().subject_name(root.subject).issuer_name(old_root.subject)
+                  .public_key(rk.public_key()).serial_number(x509.random_serial_number())
+                  .not_valid_before(NOW - timedelta(days=1)).not_valid_after(NOW + timedelta(days=300))
+                  .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
+                  .add_extension(x509.UnrecognizedExtension(x509.ObjectIdentifier("2.5.29.37"), b"\x04\x01\x00"),
+                                 critical=False)
+                  .sign(oldk, hashes.SHA256()))
+    with pytest.raises(ValueError):
+        unreadable.extensions                              # noqa: B018 - what cryptography raises for it
+    c = check(pem(lf), pem(a) + pem(unreadable), key_text(lk), tr=tr)
+    assert c.ok and c.chain_pem == pem(a) and [h.key for h in c.hints] == ["extra_dropped"]
 
 
 def test_key_size_limits():

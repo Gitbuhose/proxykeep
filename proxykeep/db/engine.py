@@ -12,6 +12,13 @@ from sqlalchemy.exc import ArgumentError
 
 from proxykeep.config import ConfigError
 
+# Seconds, for MySQL. PyMySQL waits without an end for an answer unless it is told a limit,
+# so a database host that goes silent (power cut, dropped route: no FIN, no RST) would hold
+# the calling thread for good, and with it a web worker or the run lock. The read limit
+# lies above InnoDB's default lock wait of 50 s, so a lock wait still ends with the server's
+# own error. A value in DATABASE_URL (`?read_timeout=...`) wins.
+MYSQL_TIMEOUTS = {"connect_timeout": 10, "read_timeout": 60, "write_timeout": 60}
+
 
 def utcnow() -> dt.datetime:
     """Current time as naive UTC, the form stored in the database."""
@@ -57,6 +64,8 @@ def make_engine(url: str, password: str | None = None) -> Engine:
             u = u.set(password=password)
         query = dict(u.query)
         query.setdefault("charset", "utf8mb4")
+        for name, seconds in MYSQL_TIMEOUTS.items():
+            query.setdefault(name, str(seconds))
         u = u.set(query=query)
         return create_engine(
             u,

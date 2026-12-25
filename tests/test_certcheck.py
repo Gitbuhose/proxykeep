@@ -16,7 +16,7 @@ from proxykeep.certcheck import TrustStore, load_trust, verify_chain
 from proxykeep.config import ConfigError
 from proxykeep.providers.npm import parse_certificate
 
-from certgen import ca, chain_pem, leaf, pem
+from certgen import CA_USES, CLIENT, PURPOSES, SERVER, ca, chain_pem, leaf, pem, used_chain, used_leaf
 from fakes.npm import FakeNpm
 
 NOW = datetime.now(UTC)
@@ -27,7 +27,7 @@ def _name(cn):
 
 
 def make_ca(cn, issuer=None, issuer_key=None, *, days_left=3000, key=None, ca_flag=True, subject=None,
-            path_length=None, cert_sign=None):
+            path_length=None, cert_sign=None, eku=None):
     key = key or ec.generate_private_key(ec.SECP256R1())
     subj = subject or _name(cn)
     b = (x509.CertificateBuilder().subject_name(subj).issuer_name(issuer.subject if issuer else subj)
@@ -41,6 +41,8 @@ def make_ca(cn, issuer=None, issuer_key=None, *, days_left=3000, key=None, ca_fl
                                           data_encipherment=False, key_agreement=False, key_cert_sign=cert_sign,
                                           crl_sign=cert_sign, encipher_only=False, decipher_only=False),
                             critical=True)
+    if eku is not None:
+        b = b.add_extension(x509.ExtendedKeyUsage(eku), critical=False)
     return b.sign(issuer_key or key, hashes.SHA256()), key
 
 
@@ -266,3 +268,72 @@ def test_lets_encrypt_without_pem_cannot_be_checked():
     c["provider"], c["meta"] = "letsencrypt", {}
     _, certs, _ = inventory.build([], [parse_certificate(c)])
     assert [p.key for p in certcheck.check_target(certs[1], None, store(ca()[0]))[0]] == ["no_pem"]
+
+
+@pytest.mark.parametrize("label, eku, ku, ns, ok", PURPOSES, ids=[u[0] for u in PURPOSES])
+def test_for_servers(label, eku, ku, ns, ok):
+    assert certcheck.for_servers(used_leaf(eku, ku, ns=ns)) is ok
+    assert certcheck.for_servers(used_leaf(eku, ku, ns=ns, key="ec")) is ok
+
+
+@pytest.mark.parametrize("at", ["inter", "root"])
+@pytest.mark.parametrize("label, eku, ok", CA_USES, ids=[u[0] for u in CA_USES])
+def test_a_ca_of_the_path_must_be_one_for_servers_too(label, eku, ok, at):
+    """OpenSSL holds every certificate of the path against its purpose, also the anchor
+    (tests/test_receiver.py compares); a CA without an extended key usage is for all."""
+    cert, inter, root = used_chain(eku, at)
+    assert certcheck.for_servers(cert)
+    result = verify_chain(cert, [inter], store(root), NOW)
+    assert result.state == ("ok" if ok else "purpose")
+    assert result.path == ("app.example.org", "Purpose CA", "Purpose Root")
+
+
+def test_the_most_telling_fault_of_a_path_for_clients_is_named(pki):
+    """One CA with two faults, and several candidates of which none is good: "purpose"
+    comes before "expired" on one path, and after it when the paths differ."""
+    key = ec.generate_private_key(ec.SECP256R1())
+    for_clients, _ = make_ca("Inter P", pki["root"], pki["root_key"], key=key, eku=[CLIENT])
+    old_and_for_clients, _ = make_ca("Inter P", pki["root"], pki["root_key"], key=key, eku=[CLIENT], days_left=-1)
+    old, _ = make_ca("Inter P", pki["root"], pki["root_key"], key=key, days_left=-1)
+    elsewhere, _ = make_ca("Inter P", pki["other_root"], pki["other_key"], key=key)
+    short_root, short_key = make_ca("Root 0", path_length=0)
+    short, _ = make_ca("Inter P", short_root, short_key, key=key)
+    cert = make_leaf(for_clients, key)
+    state = lambda *pool, roots=(pki["root"],): verify_chain(cert, list(pool), store(*roots), NOW).state  # noqa: E731
+    assert state(old_and_for_clients) == "purpose"
+    assert state(for_clients, old) == state(old, for_clients) == "expired"
+    assert state(for_clients, elsewhere) == state(elsewhere, for_clients) == "purpose"
+    sub_key = ec.generate_private_key(ec.SECP256R1())
+    sub, _ = make_ca("Sub P", short, key, key=sub_key)
+    sub_for_clients, _ = make_ca("Sub P", for_clients, key, key=sub_key, eku=[CLIENT])
+    below = make_leaf(sub, sub_key)
+    both = verify_chain(below, [sub, sub_for_clients, short, for_clients], store(short_root, pki["root"]), NOW)
+    assert both.state == "purpose"                     # one path breaks a path length, the other is for clients
+
+
+def test_every_chain_state_has_its_text():
+    import json
+    from pathlib import Path
+    locales = Path(certcheck.__file__).parent / "web" / "locales"
+    for lang in ("en", "de"):
+        texts = json.loads((locales / f"{lang}.json").read_text(encoding="utf-8"))
+        for state in [*certcheck._RANK, "unreadable"]:
+            assert "{path}" in texts[f"problem.chain_{state}"] or state in ("missing", "unreadable"), (lang, state)
+
+
+@pytest.mark.parametrize("broken", ["", "0302", "04020640", "030100", "0303084000", "0382000206", "038102064000"])
+def test_a_certificate_type_that_cannot_be_read_is_not_for_servers(broken):
+    assert certcheck.for_servers(used_leaf(None, None, ns=bytes.fromhex(broken))) is False
+
+
+def test_target_must_be_a_server_certificate():
+    """A certificate for clients only passes every other check; hosts must never get it."""
+    trust = store(ca()[0])
+    cv = views((1, pem(leaf(days_left=90)), chain_pem()),
+               (2, pem(used_leaf([CLIENT], None, days_left=150)), chain_pem()),
+               (3, pem(used_leaf([SERVER], ("digital_signature",), days_left=150)), chain_pem()),
+               (4, pem(used_leaf(None, ("crl_sign",), days_left=150)), chain_pem()))
+    keys = lambda target, **kw: [p.key for p in certcheck.check_target(target, cv[1], trust, **kw)[0]]  # noqa: E731
+    assert keys(cv[2]) == ["not_server"] and keys(cv[4]) == ["not_server"]
+    assert keys(cv[2], undo=True) == ["not_server"]
+    assert keys(cv[3]) == []

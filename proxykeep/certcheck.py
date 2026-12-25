@@ -127,6 +127,79 @@ def _can_sign(cert: x509.Certificate) -> bool:
         return False
 
 
+# What OpenSSL's purpose "sslserver" lets an extended key usage be: serverAuth and the two
+# "server gated crypto" uses of the 1990s (Netscape, Microsoft).
+SERVER_USES = (x509.ExtendedKeyUsageOID.SERVER_AUTH, x509.ObjectIdentifier("2.16.840.1.113730.4.1"),
+               x509.ObjectIdentifier("1.3.6.1.4.1.311.10.3.3"))
+NETSCAPE_CERT_TYPE = x509.ObjectIdentifier("2.16.840.1.113730.1.1")
+
+
+def _use_for_servers(cert: x509.Certificate) -> bool:
+    """An extended key usage, if the certificate has one, names one of SERVER_USES."""
+    try:
+        eku = cert.extensions.get_extension_for_class(x509.ExtendedKeyUsage).value
+    except x509.ExtensionNotFound:
+        return True
+    return any(use in eku for use in SERVER_USES)
+
+
+def ca_for_servers(cert: x509.Certificate) -> bool:
+    """What OpenSSL's purpose asks of the extended key usage of a CA in a path for a
+    server: if there is one, it is for servers. One that cannot be read counts as "not
+    for servers". Whether the certificate is a CA at all is not looked at here."""
+    try:
+        return _use_for_servers(cert)
+    except certs.BROKEN:
+        return False
+
+
+def _first_bits(der: bytes) -> int | None:
+    """The first eight bits of a DER bit string, None if it is not one. OpenSSL reads a
+    length in the long form too and drops the bits that are marked unused (measured). It
+    also takes three forms that are refused here: bytes after the string, a constructed
+    string and the long form of the tag (measured by the review; no CA writes those)."""
+    if len(der) < 3 or der[0] != 0x03:
+        return None
+    start, length = 2, der[1]
+    if length & 0x80:
+        start += length & 0x7f
+        length = int.from_bytes(der[2:start])
+    if length < 1 or len(der) != start + length or der[start] > 7:
+        return None
+    if length == 1:
+        return 0
+    return der[start + 1] & (0xff << der[start] if length == 2 else 0xff) & 0xff
+
+
+def for_servers(cert: x509.Certificate) -> bool:
+    """Whether the certificate may identify a TLS server, by the rule of OpenSSL's purpose
+    "sslserver" (the receiver on SSH targets applies it, and tests/test_receiver.py holds
+    the two against each other): an extended key usage, if given, names serverAuth
+    (anyExtendedKeyUsage alone does not pass, measured); a key usage, if given, has
+    digitalSignature, keyEncipherment or keyAgreement; a Netscape certificate type, if
+    given, has the bit for SSL servers. Browsers ask for more in one point that is not
+    checked here: with a key usage they want digitalSignature (TLS 1.3, RFC 8446
+    4.4.2.2; not measured with a browser). An extension that cannot be read counts as
+    "not for servers". OpenSSL holds the extended key usage of every CA of the path
+    against the same purpose; verify_chain does that ("purpose")."""
+    try:
+        if not _use_for_servers(cert):
+            return False
+        try:
+            kind = _first_bits(cert.extensions.get_extension_for_oid(NETSCAPE_CERT_TYPE).value.value)
+            if not (kind or 0) & 0x40:                # the bit for "SSL server"
+                return False
+        except x509.ExtensionNotFound:
+            pass
+        try:
+            ku = cert.extensions.get_extension_for_class(x509.KeyUsage).value
+            return bool(ku.digital_signature or ku.key_encipherment or ku.key_agreement)
+        except x509.ExtensionNotFound:
+            return True
+    except certs.BROKEN:
+        return False
+
+
 def _path_len(cert: x509.Certificate) -> int | None:
     try:
         return cert.extensions.get_extension_for_class(x509.BasicConstraints).value.path_length
@@ -148,7 +221,7 @@ def _expired(cert: x509.Certificate, now: datetime) -> bool:
 
 @dataclass(frozen=True)
 class ChainResult:
-    state: str           # ok, missing, broken, foreign, untrusted, constraints, expired, unreadable
+    state: str           # ok, missing, broken, foreign, untrusted, constraints, purpose, expired, unreadable
     path: tuple[str, ...] = ()       # common names from the server certificate up to the anchor
     reordered: bool = False
     root_dropped: bool = False
@@ -156,7 +229,7 @@ class ChainResult:
 
 
 # How good a failed attempt got: the most telling one is reported.
-_RANK = {"missing": 0, "untrusted": 1, "broken": 2, "constraints": 3, "expired": 4, "foreign": 5}
+_RANK = {"missing": 0, "untrusted": 1, "broken": 2, "constraints": 3, "purpose": 4, "expired": 5, "foreign": 6}
 
 
 def verify_chain(leaf: x509.Certificate, pool: list[x509.Certificate], trust: TrustStore,
@@ -165,9 +238,11 @@ def verify_chain(leaf: x509.Certificate, pool: list[x509.Certificate], trust: Tr
 
     Every step needs the right name, a valid signature and an issuer that may sign
     certificates (CA:TRUE, keyCertSign if key usage is given); path length constraints
-    hold. All candidates are tried (depth-first), so the order of the chain never
-    decides; the search stops after MAX_STEPS nodes ("broken"), and every signature is
-    checked once. Not checked: name constraints and policies (see docs/design.md)."""
+    hold, and a CA with an extended key usage has one for servers (OpenSSL applies its
+    purpose to every certificate of the path, the anchor included; measured). All
+    candidates are tried (depth-first), so the order of the chain never decides; the
+    search stops after MAX_STEPS nodes ("broken"), and every signature is checked once.
+    Not checked: name constraints and policies (see docs/design.md)."""
     now = now or datetime.now(UTC)
     leaf_fp = leaf.fingerprint(hashes.SHA256())
     pool = [c for c in _unique(pool) if c.fingerprint(hashes.SHA256()) != leaf_fp]
@@ -234,6 +309,8 @@ def _finish(leaf, path: list[x509.Certificate], anchor, pool, now: datetime) -> 
             return ChainResult("constraints", names)
         if ca.subject != ca.issuer:                   # self-issued certificates (key rollover) do not count
             below += 1
+    if not all(ca_for_servers(ca) for ca in issuers):
+        return ChainResult("purpose", names)
     if any(_expired(c, now) for c in issuers):
         return ChainResult("expired", names)
     used = path[1:]
@@ -279,6 +356,7 @@ def check_target(target, current, trust: TrustStore, now: datetime | None = None
     if (not undo and current is not None and current.not_after is not None and current.npm.id != target.npm.id
             and info.not_after <= current.not_after):
         problems.append(Problem("shorter", {"date": info.not_after, "current": current.not_after}))
+    leaf = None
     try:
         leaf, pool = chain_of(target.npm.certificate_pem, target.npm.chain_pem)
         result = verify_chain(leaf, pool, trust, now) if leaf is not None else ChainResult("unreadable")
@@ -286,4 +364,6 @@ def check_target(target, current, trust: TrustStore, now: datetime | None = None
         result = ChainResult("unreadable")
     if result.state != "ok":
         problems.append(Problem(f"chain_{result.state}", {"path": " → ".join(result.path)}))
+    if leaf is not None and not for_servers(leaf):
+        problems.append(Problem("not_server"))
     return problems, result

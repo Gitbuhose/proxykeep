@@ -16,6 +16,7 @@ from proxykeep import runs
 from proxykeep.web.app import create_app
 
 import scenario
+from certgen import CLIENT, chain_pem, pem, used_leaf
 from fakes.npm import SECRET_IN_BODY
 from switchhelp import FakeProbe, trust
 from webhelp import ORIGIN, make_client, setup_account, token
@@ -110,6 +111,20 @@ def test_post_needs_form_token_and_origin(site):
     # Starlette parses at most 1000 form fields (measured): a larger form never reaches the handler
     assert c.post("/switch", data={**data, "host": [str(i) for i in range(1, 1000)]}).status_code == 400
     assert c.post("/switch", data={**data, "host": [str(i) for i in range(1, 990)]}).status_code == 409
+    assert npm.puts == []
+
+
+def test_certificate_for_clients_only_is_no_target(site):
+    """It has the right names, a good chain and lives longest: the preview must not offer
+    it and the POST must refuse it, or every host would serve what browsers refuse."""
+    c, npm, _ = site
+    npm.cert(31, "client-only", pem(used_leaf([CLIENT], None, days_left=300)), chain_pem())
+    html = c.get("/switch").text
+    assert 'name="cert_to" value="30"' in html           # the proposal is still the server certificate
+    html = c.get("/switch?from=26&to=31").text
+    assert 'id="sw-problems"' in html and "not one for servers" in html and 'id="sw-ok"' not in html
+    r = start(c, {"host": ["1"]}, to=31)
+    assert r.status_code == 400 and "does not pass the checks" in r.text
     assert npm.puts == []
 
 

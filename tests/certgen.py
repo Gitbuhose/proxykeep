@@ -52,8 +52,70 @@ def _leaf_key(kind: str):
     return rsa.generate_private_key(65537, 2048) if kind == "rsa" else ec.generate_private_key(ec.SECP256R1())
 
 
+def key_usage(*on: str) -> x509.KeyUsage:
+    """A key usage extension with only the named bits set."""
+    bits = ("digital_signature", "content_commitment", "key_encipherment", "data_encipherment", "key_agreement",
+            "key_cert_sign", "crl_sign", "encipher_only", "decipher_only")
+    return x509.KeyUsage(**{b: b in on for b in bits})
+
+
+ANY_EKU = x509.ObjectIdentifier("2.5.29.37.0")
+SERVER, CLIENT = x509.ExtendedKeyUsageOID.SERVER_AUTH, x509.ExtendedKeyUsageOID.CLIENT_AUTH
+# (label, extended key usage or None, key usage bits or None, a client takes it as a server's)
+USES = [
+    ("neither", None, None, True),
+    ("eku server", [SERVER], None, True),
+    ("eku server and client", [SERVER, CLIENT], None, True),
+    ("eku client", [CLIENT], None, False),
+    ("eku any", [ANY_EKU], None, False),
+    ("eku any and client", [ANY_EKU, CLIENT], None, False),
+    ("eku netscape sgc", [x509.ObjectIdentifier("2.16.840.1.113730.4.1")], None, True),
+    ("eku microsoft sgc", [x509.ObjectIdentifier("1.3.6.1.4.1.311.10.3.3")], None, True),
+    ("ku signature", None, ("digital_signature",), True),
+    ("ku key encipherment", None, ("key_encipherment",), True),
+    ("ku key agreement", None, ("key_agreement",), True),
+    ("ku content commitment", None, ("content_commitment",), False),
+    ("ku data encipherment", None, ("data_encipherment",), False),
+    ("ku crl sign", None, ("crl_sign",), False),
+    ("ku signature, eku client", [CLIENT], ("digital_signature",), False),
+    ("ku crl sign, eku server", [SERVER], ("crl_sign",), False),
+]
+
+
+# Netscape certificate types as DER bit strings, and whether OpenSSL takes a certificate
+# that carries one as a server's.
+NS_TYPES = [
+    ("ns client", bytes.fromhex("03020780"), False),
+    ("ns server", bytes.fromhex("03020640"), True),
+    ("ns server and client", bytes.fromhex("030206c0"), True),
+    ("ns email", bytes.fromhex("03020520"), False),
+    ("ns server, long length", bytes.fromhex("0381020640"), True),
+    ("ns server among the unused bits", bytes.fromhex("03020740"), False),
+    ("ns server, unused bits in a second byte", bytes.fromhex("0303074080"), True),
+]
+
+
+# Every row of both tables as (label, eku, ku, ns, expected).
+PURPOSES = [(label, eku, ku, None, ok) for label, eku, ku, ok in USES] + \
+           [(label, None, None, ns, ok) for label, ns, ok in NS_TYPES]
+
+
+def used_leaf(eku, ku, *, ns: bytes | None = None, **kw) -> x509.Certificate:
+    """leaf() with an extended key usage, a key usage (one row of USES) and/or a Netscape
+    certificate type (one row of NS_TYPES)."""
+    extra = []
+    if eku is not None:
+        extra.append(x509.ExtendedKeyUsage(eku))
+    if ku is not None:
+        extra.append(key_usage(*ku))
+    if ns is not None:
+        extra.append(x509.UnrecognizedExtension(x509.ObjectIdentifier("2.16.840.1.113730.1.1"), ns))
+    return leaf(extensions=tuple(extra), **kw)
+
+
 def leaf(names=("*.example.org", "example.org"), *, days_left: float = 90, days_valid: float = 199,
-         policy: str | None = DV, key: str = "rsa", self_signed: bool = False) -> x509.Certificate:
+         policy: str | None = DV, key: str = "rsa", self_signed: bool = False,
+         extensions: tuple = ()) -> x509.Certificate:
     now = datetime.now(UTC)
     not_after = (now + timedelta(days=days_left)).replace(microsecond=0)
     _root, inter, int_key = ca()
@@ -66,9 +128,50 @@ def leaf(names=("*.example.org", "example.org"), *, days_left: float = 90, days_
     if policy:
         b = b.add_extension(x509.CertificatePolicies([x509.PolicyInformation(x509.ObjectIdentifier(policy), None)]),
                             critical=False)
+    for ext in extensions:
+        b = b.add_extension(ext, critical=False)
     if self_signed:
         return b.issuer_name(_name(names[0] if names else "unnamed")).sign(k, hashes.SHA256())
     return b.issuer_name(inter.subject).sign(int_key, hashes.SHA256())
+
+
+# Extended key usages of a CA in the path, and whether OpenSSL then still takes the path
+# for a server.
+CA_USES = [
+    ("none", None, True),
+    ("server", [SERVER], True),
+    ("server and client", [SERVER, CLIENT], True),
+    ("netscape sgc", [x509.ObjectIdentifier("2.16.840.1.113730.4.1")], True),
+    ("client", [CLIENT], False),
+    ("any", [ANY_EKU], False),
+    ("ocsp", [x509.ExtendedKeyUsageOID.OCSP_SIGNING], False),
+]
+
+
+def used_chain(eku, at: str, *, names=("app.example.org",),
+               key: str = "rsa") -> tuple[x509.Certificate, x509.Certificate, x509.Certificate]:
+    """(leaf, intermediate, root) of a path of its own. The leaf is one for servers (key of
+    key_pem(key)); the CA named by `at` ("inter" or "root") has the extended key usage."""
+    now = datetime.now(UTC)
+
+    def made(cn, public, signer_name, signer_key, extensions, days):
+        b = (x509.CertificateBuilder().subject_name(_name(cn)).issuer_name(signer_name).public_key(public)
+             .serial_number(x509.random_serial_number())
+             .not_valid_before(now - timedelta(days=1)).not_valid_after(now + timedelta(days=days)))
+        for ext, critical in extensions:
+            b = b.add_extension(ext, critical=critical)
+        return b.sign(signer_key, hashes.SHA256())
+
+    def ca_extensions(here):
+        use = [(x509.ExtendedKeyUsage(eku), False)] if eku is not None and at == here else []
+        return [(x509.BasicConstraints(ca=True, path_length=None), True), *use]
+
+    root_key, inter_key = ec.generate_private_key(ec.SECP256R1()), ec.generate_private_key(ec.SECP256R1())
+    root = made("Purpose Root", root_key.public_key(), _name("Purpose Root"), root_key, ca_extensions("root"), 3000)
+    inter = made("Purpose CA", inter_key.public_key(), root.subject, root_key, ca_extensions("inter"), 2000)
+    leaf_ext = [(x509.SubjectAlternativeName([x509.DNSName(n) for n in names]), False),
+                (x509.ExtendedKeyUsage([SERVER]), False), (key_usage("digital_signature"), True)]
+    return made(names[0], _leaf_key(key).public_key(), inter.subject, inter_key, leaf_ext, 90), inter, root
 
 
 def chain_pem() -> str:
