@@ -10,6 +10,7 @@ before it listens.
 
 from __future__ import annotations
 
+import hashlib
 import ipaddress
 import logging
 import re
@@ -21,6 +22,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from importlib import resources
+from pathlib import Path
 from urllib.parse import parse_qsl, urlsplit
 from zoneinfo import ZoneInfo
 
@@ -108,6 +110,15 @@ class State:
     dns_transport: httpx.BaseTransport | None = None
     scan: Callable[[str, int], sshpush.Scanned | None] = sshpush.scan_host_key
     push: Callable[[sshpush.Target, sshpush.ClientKey, Secret], sshpush.Outcome] = sshpush.push
+
+
+def static_url(static_dir: Path, name: str) -> str:
+    """The address of an own static file with the version and a fingerprint of its content.
+    Without them a browser went on using the stylesheet of the previous release after an
+    update (seen from 0.3.0rc1 to rc3) until a forced reload. The version alone is not
+    enough: images built from `main` share it."""
+    digest = hashlib.sha256((static_dir / name).read_bytes()).hexdigest()[:12]
+    return f"/static/{name}?v={__version__}-{digest}"
 
 
 def _spawn_thread(work: Callable[[], object]) -> None:
@@ -221,6 +232,9 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
     static_dir = resources.files("proxykeep.web") / "static"
     app.mount("/static", StaticFiles(directory=str(static_dir)), name="static")
     templates = Jinja2Templates(directory=str(resources.files("proxykeep.web") / "templates"))
+    # read once at start-up: the files are part of the package and change only with an update
+    static_urls = {n: static_url(Path(str(static_dir)), n) for n in ("logo.svg", "proxykeep.css", "proxykeep.js")}
+    templates.env.globals["static_url"] = static_urls.__getitem__
 
     # --- helpers ---------------------------------------------------------------------------
 

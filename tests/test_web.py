@@ -5,9 +5,10 @@ security headers, connection test."""
 import logging
 import re
 
+from proxykeep import __version__
 from proxykeep.db import migrate
 from proxykeep.web import auth
-from proxykeep.web.app import create_app
+from proxykeep.web.app import create_app, static_url
 
 from fakes.adguard import FakeAdGuard
 from fakes.npm import SECRET_IN_BODY, TOKEN, FakeNpm
@@ -223,6 +224,31 @@ def test_static_files_and_logo(settings_factory):
     for path in fonts:
         r = c.get("/static/" + path)
         assert r.status_code == 200 and r.content[:4] == b"wOF2", path
+
+
+def test_static_files_get_a_new_address_with_an_update(settings_factory):
+    """Otherwise a browser keeps the stylesheet of the previous release until a forced reload."""
+    c = make_client(settings_factory())
+    r = c.get("/setup")
+    assert r.headers["cache-control"] == "no-store"          # so the page always names the current files
+    refs = re.findall(r'(?:href|src)="(/static/[^"]+)"', r.text)
+    assert len(refs) == 5
+    for ref in refs:
+        assert c.get(ref).status_code == 200, ref
+        if not re.match(r"/static/vendor/[a-z]+-\d+\.\d+\.\d+\.", ref):
+            assert re.fullmatch(rf"/static/[a-z]+\.(css|js|svg)\?v={re.escape(__version__)}-[0-9a-f]{{12}}", ref), ref
+
+
+def test_static_address_follows_version_and_content(tmp_path, monkeypatch):
+    css = tmp_path / "proxykeep.css"
+    css.write_text("a {}")
+    first = static_url(tmp_path, "proxykeep.css")
+    assert static_url(tmp_path, "proxykeep.css") == first
+    css.write_text("b {}")                                   # same version, other content: an image from `main`
+    second = static_url(tmp_path, "proxykeep.css")
+    monkeypatch.setattr("proxykeep.web.app.__version__", "9.9.9")
+    third = static_url(tmp_path, "proxykeep.css")
+    assert len({first, second, third}) == 3 and "?v=9.9.9-" in third
 
 
 def test_language_switch(settings_factory):
