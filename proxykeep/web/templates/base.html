@@ -4,10 +4,10 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{% block title %}{% endblock %} · ProxyKeep</title>
-  <link rel="icon" href="/static/logo.svg" type="image/svg+xml">
+  <link rel="icon" href="{{ static_url('logo.svg') }}" type="image/svg+xml">
   <link rel="stylesheet" href="/static/vendor/bootstrap-5.3.9.min.css">
-  <link rel="stylesheet" href="/static/proxykeep.css">
-  <script src="/static/proxykeep.js"></script>
+  <link rel="stylesheet" href="{{ static_url('proxykeep.css') }}">
+  <script src="{{ static_url('proxykeep.js') }}"></script>
   {% block head %}{% endblock %}
 </head>
 <body>

@@ -70,6 +70,11 @@ The tools above are a list of known problems only; nothing is copied from them.
   and one signal orange, heavy rules, big figures, the most urgent finding as a band).
   Only `proxykeep.css` and a few blocks of the overview differ; every page works in each.
   The fonts are bundled (latin subset, SIL OFL) – no CDN, the CSP stays `font-src 'self'`.
+- **Static files after an update (2026-12-27):** pages load `proxykeep.css`, `proxykeep.js` and
+  the logo with `?v=<version>-<start of the file's SHA-256>`. Without it a browser kept the
+  stylesheet of rc1 after the update to rc3 until a forced reload. The pages themselves are
+  `no-store`, so they always name the current address. Bootstrap has its version in the file
+  name; a changed font needs a new file name.
 - **Repository:** README, docs, code, comments and commit messages in English; a short
   `README.de.md` in addition.
 
