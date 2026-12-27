@@ -8,11 +8,12 @@
 # ProxyKeep
 
 > [!WARNING]
-> **Early version (v0.2).** ProxyKeep is tested against the automated tests and a test
-> instance of NPM 2.17.1, has had two security reviews and runs in a real setup (switches
-> with undo, an upload, a clean-up); wider use is still missing. It changes certificates
-> on live proxy hosts: try a switch on hosts you can afford to lose for a moment first,
-> keep a backup of NPM's `/data`, and please report what you find in the issues.
+> **Early version (v0.3).** ProxyKeep is tested against the automated tests and a test
+> instance of NPM 2.17.1, has had two security reviews and an independent review before
+> v0.3, and runs in a real setup (switches with undo, an upload, a clean-up, a push to an
+> SSH target); wider use is still missing. It changes certificates on live proxy hosts: try
+> a switch on hosts you can afford to lose for a moment first, keep a backup of NPM's
+> `/data`, and please report what you find in the issues.
 
 A small companion container for **Nginx Proxy Manager** (NPM) and **AdGuard Home** that
 does what neither interface can:
@@ -28,12 +29,14 @@ does what neither interface can:
 
 [Deutsche Kurzfassung](README.de.md)
 
-> **Status:** v0.2, an early version (stage 3 of the [design](docs/design.md) built).
+> **Status:** v0.3, an early version (stages 1 to 3c of the [design](docs/design.md) built).
 > ProxyKeep shows the overview, proxy hosts, certificates and the DNS comparison, uploads
-> an own certificate with key check, switches proxy hosts to it and cleans up expired
-> certificates; new in v0.2: it creates a proxy host together with its DNS rewrites,
-> repairs rewrites from the comparison and undoes host and rewrite changes. It runs in a
-> real setup; wider use is still missing.
+> an own certificate with key check, switches proxy hosts to it, cleans up expired
+> certificates, creates a proxy host together with its DNS rewrites, repairs rewrites from
+> the comparison and undoes host and rewrite changes; new in v0.3: it pushes certificate
+> and key to [SSH targets](#ssh-targets), with a setup block per target and a receiver for
+> services that have none, and has three looks to choose from. It runs in a real setup;
+> wider use is still missing.
 
 ## What it shows
 
@@ -181,8 +184,8 @@ server and their own domain.
 
 ```sh
 mkdir proxykeep && cd proxykeep
-curl -fsSLO https://raw.githubusercontent.com/gitbuhose/proxykeep/v0.2.0/compose.yaml
-curl -fsSL https://raw.githubusercontent.com/gitbuhose/proxykeep/v0.2.0/.env.example -o .env
+curl -fsSLO https://raw.githubusercontent.com/gitbuhose/proxykeep/v0.3.0/compose.yaml
+curl -fsSL https://raw.githubusercontent.com/gitbuhose/proxykeep/v0.3.0/.env.example -o .env
 mkdir -m 700 secrets
 printf '%s' 'the NPM password'     > secrets/npm_password
 printf '%s' 'the AdGuard password' > secrets/adguard_password
@@ -218,7 +221,7 @@ Find the network and fetch `compose.npm.yaml`:
 
 ```sh
 docker inspect <npm container> --format '{{range $name, $_ := .NetworkSettings.Networks}}{{$name}} {{end}}'
-curl -fsSLO https://raw.githubusercontent.com/gitbuhose/proxykeep/v0.2.0/compose.npm.yaml
+curl -fsSLO https://raw.githubusercontent.com/gitbuhose/proxykeep/v0.3.0/compose.npm.yaml
 ```
 
 Set `NPM_NETWORK=<that network>` and `NPM_URL=http://<npm container name>:81` in `.env`

@@ -8,12 +8,13 @@
 # ProxyKeep (Kurzfassung)
 
 > [!WARNING]
-> **Frühe Version (v0.2).** ProxyKeep ist gegen die automatischen Tests und eine
-> Testinstanz von NPM 2.17.1 geprüft, hatte zwei Sicherheitsprüfungen und läuft in einer
-> echten Umgebung (Wechsel mit Rückgängig, ein Upload, ein Aufräumen); breiterer Einsatz
-> fehlt noch. Es ändert Zertifikate an laufenden Proxy Hosts: einen Wechsel zuerst an
-> Hosts ausprobieren, die kurz ausfallen dürfen, eine Sicherung von NPMs `/data`
-> bereithalten und Auffälliges bitte in den Issues melden.
+> **Frühe Version (v0.3).** ProxyKeep ist gegen die automatischen Tests und eine
+> Testinstanz von NPM 2.17.1 geprüft, hatte zwei Sicherheitsprüfungen und vor v0.3 eine
+> unabhängige Prüfung und läuft in einer echten Umgebung (Wechsel mit Rückgängig, ein
+> Upload, ein Aufräumen, ein Versand an ein SSH-Ziel); breiterer Einsatz fehlt noch. Es
+> ändert Zertifikate an laufenden Proxy Hosts: einen Wechsel zuerst an Hosts ausprobieren,
+> die kurz ausfallen dürfen, eine Sicherung von NPMs `/data` bereithalten und Auffälliges
+> bitte in den Issues melden.
 
 Ein kleiner Container neben **Nginx Proxy Manager** und **AdGuard Home**:
 
@@ -24,12 +25,15 @@ Ein kleiner Container neben **Nginx Proxy Manager** und **AdGuard Home**:
 3. **Später: Zertifikate per ACME mit EAB** (gekaufte Zertifikate kommerzieller Anbieter) holen
    und automatisch verteilen.
 
-> **Stand:** v0.2, eine frühe Version (Stufe 3 gebaut). ProxyKeep zeigt Übersicht, Proxy
-> Hosts, Zertifikate und DNS-Abgleich, lädt ein eigenes Zertifikat mit Schlüsselprüfung
-> hoch, stellt Proxy Hosts darauf um (Prüfung, Protokoll je Host, TLS-Probe, Rückgängig)
-> und räumt abgelaufene Zertifikate auf; neu in v0.2: Proxy Host mit DNS-Rewrites anlegen,
-> Rewrites aus dem Abgleich reparieren, Änderungen an Hosts und Rewrites rückgängig
-> machen. Es läuft in einer echten Umgebung; breiterer Einsatz fehlt noch.
+> **Stand:** v0.3, eine frühe Version (Stufen 1 bis 3c gebaut). ProxyKeep zeigt Übersicht,
+> Proxy Hosts, Zertifikate und DNS-Abgleich, lädt ein eigenes Zertifikat mit
+> Schlüsselprüfung hoch, stellt Proxy Hosts darauf um (Prüfung, Protokoll je Host,
+> TLS-Probe, Rückgängig), räumt abgelaufene Zertifikate auf, legt Proxy Hosts mit
+> DNS-Rewrites an, repariert Rewrites aus dem Abgleich und macht Änderungen an Hosts und
+> Rewrites rückgängig; neu in v0.3: Zertifikat und Schlüssel per SSH an weitere Ziele
+> schicken (mit Einrichtungsblock je Ziel und einem Empfänger für Dienste ohne eigenen)
+> und drei Designs zur Auswahl. Es läuft in einer echten Umgebung; breiterer Einsatz
+> fehlt noch.
 
 Drei Designs sind eingebaut und unten auf jeder Seite umschaltbar (gilt je Browser):
 **Schaltplan** (hell, Standard), **Tresor** (dunkel, Menü in einer Seitenleiste) und
