@@ -59,6 +59,7 @@ class FakeAcme:
         self.payloads: list[object] = []
         self.hook = None                         # callable(method, path) -> httpx.Response or None
         self.extra_problem: dict = {}
+        self.accept = ""
 
     def transport(self) -> httpx.MockTransport:
         return httpx.MockTransport(self.handle)
@@ -99,6 +100,7 @@ class FakeAcme:
             assert path == "/nonce"
             return httpx.Response(200, headers={"Replay-Nonce": self.nonce()})
         assert request.method == "POST" and request.headers["content-type"] == "application/jose+json"
+        self.accept = request.headers["accept"]
         head, payload, thumb = self.verify(request)
         if path == "/new-account":
             return self.new_account(head, payload, thumb)
@@ -241,6 +243,6 @@ class FakeAcme:
         return leaf.public_bytes(serialization.Encoding.PEM).decode() + "\n" + certgen.chain_pem()
 
     def cert(self, order, payload) -> httpx.Response:
-        assert payload is None
+        assert payload is None and self.accept == "application/pem-certificate-chain"
         return httpx.Response(200, text=order["pem"], headers={
             "Content-Type": "application/pem-certificate-chain", "Replay-Nonce": self.nonce()})

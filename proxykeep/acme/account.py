@@ -67,7 +67,7 @@ def register(settings: Settings, *, accept_terms: bool, transport: httpx.BaseTra
             eab = (settings.acme_eab_kid, mac_key(settings.acme_eab_hmac)) if settings.acme_eab_kid else None
             account = client.register(email=settings.acme_email, eab=eab)
             log.info("ACME account registered at %s", directory)
-    keys.save_account_url(directory, account.url)
+    keys.save_account_url(directory, key, account.url)
     return account
 
 
@@ -76,7 +76,7 @@ def check(settings: Settings, transport: httpx.BaseTransport | None = None) -> l
     keys, key, url, problem = store(settings), None, None, None
     try:
         key = keys.account(settings.acme_directory)
-        url = keys.account_url(settings.acme_directory)
+        url = keys.account_url(settings.acme_directory, key)
     except KeyStoreError as exc:
         problem = exc.code
     out: list[Check] = []

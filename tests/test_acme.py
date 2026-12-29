@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import stat
+import threading
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -39,7 +40,8 @@ def registered(tmp_path, **kw):
     s = settings(tmp_path)
     account.register(s, accept_terms=True, transport=fake.transport())
     keys = account.store(s)
-    c = account.open_client(s, keys.account(DIRECTORY), keys.account_url(DIRECTORY), transport=fake.transport())
+    key = keys.account(DIRECTORY)
+    c = account.open_client(s, key, keys.account_url(DIRECTORY, key), transport=fake.transport())
     fake.calls.clear()
     return fake, keys, c
 
@@ -79,7 +81,8 @@ def test_mac_key_as_the_ca_shows_it(text, key):
     {"ACME_DIRECTORY": "https://user:secret-word@ca.example.org/"}, {"ACME_DIRECTORY": "https://ca.example.org/ x"},
     {"ACME_DIRECTORY": "https://[ca.example.org/"}, {"ACME_KEY_SECRET": "x" * 31}, {"ACME_EAB_HMAC": None},
     {"ACME_EAB_KID": None}, {"ACME_EAB_KID": "two words"}, {"ACME_EAB_HMAC": "secret-word!"},
-    {"ACME_EMAIL": "nobody"}, {"APP_SECRET": SECRET}])
+    {"ACME_EMAIL": "nobody"}, {"ACME_DIRECTORY": "https://ca.example.org/\x01dir"}, {"ACME_KEY_SECRET": " " * 40},
+    {"ACME_KEY_SECRET": "x" * 40 + "\udcff"}, {"APP_SECRET": SECRET}])
 def test_settings_refused(tmp_path, env):
     with pytest.raises(config.ConfigError) as exc:
         settings(tmp_path, **env)
@@ -91,6 +94,12 @@ def test_settings_show_no_secret_and_need_the_key_secret(tmp_path):
     assert s.acme_configured and SECRET not in repr(s) and HMAC not in repr(s) and KID not in repr(s)
     assert not settings(tmp_path, ACME_KEY_SECRET=None).acme_configured
     assert not settings(tmp_path, ACME_DIRECTORY=None).acme_configured
+
+
+def test_binary_secret_file_is_a_clear_error(tmp_path):
+    (tmp_path / "secret").write_bytes(b"\xff" * 40)
+    with pytest.raises(config.ConfigError, match="not text"):
+        settings(tmp_path, ACME_KEY_SECRET=None, ACME_KEY_SECRET_FILE=str(tmp_path / "secret"))
 
 
 # --- keys on the disk -----------------------------------------------------------------------------
@@ -164,6 +173,72 @@ def test_delete_order_key(tmp_path):
     assert list((tmp_path / "acme").iterdir()) == []
 
 
+def test_delete_takes_what_a_stop_while_writing_left(tmp_path, monkeypatch):
+    """Killed between link() and unlink(): the copy opens like the key itself."""
+    keys = KeyStore(str(tmp_path), SECRET)
+    keys.create_order("7")
+    keys.create_order("71")
+    folder = tmp_path / "acme"
+    (folder / ".order-7.pem.0123456789abcdef").write_bytes((folder / "order-7.pem").read_bytes())
+    keys.delete_order("7")
+    assert [f.name for f in folder.iterdir()] == ["order-71.pem"]
+
+
+def test_folder_is_private_and_no_link(tmp_path):
+    folder = tmp_path / "acme"
+    folder.mkdir(mode=0o755)
+    keys = KeyStore(str(tmp_path), SECRET)
+    keys.create_order("1")
+    assert stat.S_IMODE(folder.stat().st_mode) == 0o700
+    other = tmp_path / "other"
+    folder.rename(other)
+    folder.symlink_to(other)
+    with pytest.raises(KeyStoreError) as exc:
+        keys.create_order("2")
+    assert exc.value.code == keystore.UNWRITABLE and [f.name for f in other.iterdir()] == ["order-1.pem"]
+
+
+def test_only_a_plain_file_is_read(tmp_path):
+    keys = KeyStore(str(tmp_path), SECRET)
+    keys.create_order("1")
+    folder = tmp_path / "acme"
+    os.mkfifo(folder / "order-2.pem")
+    (folder / "order-3.pem").symlink_to(folder / "order-1.pem")
+    codes = []
+
+    def read():
+        for name in ("2", "3"):
+            try:
+                keys.order(name)
+            except KeyStoreError as exc:
+                codes.append(exc.code)
+    t = threading.Thread(target=read, daemon=True)             # would block on the pipe
+    t.start()
+    t.join(5)
+    assert codes == [keystore.UNREADABLE] * 2
+
+
+def test_key_of_another_type_is_refused(tmp_path):
+    keys = KeyStore(str(tmp_path), SECRET)
+    keys._create("order-1", ec.generate_private_key(ec.SECP256R1()))
+    keys._create(keystore.account_name(DIRECTORY), ec.generate_private_key(ec.SECP384R1()))
+    for call in (lambda: keys.order("1"), lambda: keys.account(DIRECTORY)):
+        with pytest.raises(KeyStoreError) as exc:
+            call()
+        assert exc.value.code == keystore.UNREADABLE
+
+
+def test_key_and_folder_are_synced(tmp_path, monkeypatch):
+    kinds, real = [], os.fsync
+
+    def fsync(fd):
+        kinds.append("folder" if stat.S_ISDIR(os.fstat(fd).st_mode) else "file")
+        real(fd)
+    monkeypatch.setattr(os, "fsync", fsync)
+    KeyStore(str(tmp_path), SECRET).create_account(DIRECTORY)
+    assert kinds == ["folder", "file", "folder"]               # /data for the new folder, the key, its name
+
+
 def test_failed_write_leaves_nothing(tmp_path, monkeypatch):
     keys = KeyStore(str(tmp_path), SECRET)
 
@@ -185,8 +260,10 @@ def test_key_and_request_for_the_upload():
     assert x509.load_der_x509_csr(keystore.csr_der(key, (long,))).subject.rfc4514_string() == ""
     assert x509.load_der_x509_csr(keystore.csr_der(key, (long, "example.org"))).subject.rfc4514_string() \
         == "CN=example.org"
-    with pytest.raises(ValueError):
-        keystore.csr_der(key, ())
+    for bad in ((), ("EXAMPLE.org",), ("a b.example.org",), ("example.org", "example.org"), ("bücher.example.org",),
+                ("a.*.example.org",), ("example.org\n",)):
+        with pytest.raises(ValueError):
+            keystore.csr_der(key, bad)
 
 
 # --- account --------------------------------------------------------------------------------------
@@ -223,7 +300,7 @@ def test_register_again_after_a_stop_uses_the_same_key(tmp_path):
     assert exc.value.kind == providers.TIMEOUT and len(fake.accounts) == 1
     again = account.register(s, accept_terms=False, transport=fake.transport())
     assert not again.created and len(fake.accounts) == 1
-    assert account.store(s).account_url(DIRECTORY) == again.url
+    assert account.store(s).account_url(DIRECTORY, account.store(s).account(DIRECTORY)) == again.url
 
 
 def test_register_needs_the_binding(tmp_path):
@@ -255,11 +332,47 @@ def test_damaged_address_file_is_found_again_and_repaired(tmp_path, content):
     fake, keys, c = registered(tmp_path)
     path = next((tmp_path / "acme").glob("*.json"))
     path.write_text(content)
-    assert keys.account_url(DIRECTORY) is None
+    assert keys.account_url(DIRECTORY, keys.account(DIRECTORY)) is None
     s = settings(tmp_path)
     assert [x.state for x in account.check(s, fake.transport())] == ["ok", "ok"]
     account.register(s, accept_terms=False, transport=fake.transport())
-    assert keys.account_url(DIRECTORY) == f"{BASE}/account/0"
+    assert keys.account_url(DIRECTORY, keys.account(DIRECTORY)) == f"{BASE}/account/0"
+
+
+@pytest.mark.parametrize("url", ["http://other.example.net/x", "https://user:pw@ca.example.org/account/0", 5])
+def test_saved_address_is_checked_like_one_from_the_ca(tmp_path, url):
+    fake, keys, _c = registered(tmp_path)
+    path = next((tmp_path / "acme").glob("*.json"))
+    path.write_text(json.dumps({**json.loads(path.read_text()), "url": url}))
+    assert keys.account_url(DIRECTORY, keys.account(DIRECTORY)) is None
+    assert [c.state for c in account.check(settings(tmp_path), fake.transport())] == ["ok", "ok"]
+
+
+def test_saved_address_of_another_key_is_not_used(tmp_path):
+    """A new key beside the old address (a stop after the key was written): no account yet,
+    not a refused signature."""
+    fake, keys, _c = registered(tmp_path)
+    next((tmp_path / "acme").glob("*.pem")).unlink()
+    keys.create_account(DIRECTORY)
+    s = settings(tmp_path)
+    assert [c.detail for c in account.check(s, fake.transport())][1] == "detail.acme.no_account"
+    assert account.register(s, accept_terms=True, transport=fake.transport()).url == f"{BASE}/account/1"
+    assert keys.account_url(DIRECTORY, keys.account(DIRECTORY)) == f"{BASE}/account/1"
+
+
+def test_terms_are_foreign_text(tmp_path):
+    fake = FakeAcme()
+    fake.terms = "https://ca.example.org/\x1b]0;x\x07terms"
+    with pytest.raises(account.TermsNotAccepted) as exc:
+        account.register(settings(tmp_path), accept_terms=False, transport=fake.transport())
+    assert exc.value.terms == "https://ca.example.org/ ]0;x terms"
+
+
+def test_known_account_may_be_answered_with_its_address_only(tmp_path):
+    fake, _keys, c = registered(tmp_path)
+    fake.hook = lambda m, p: httpx.Response(200, headers={"Location": f"{BASE}/account/0"}) \
+        if p == "/new-account" else None
+    assert c.find_account() == client.Account(f"{BASE}/account/0", "valid")
 
 
 def test_check_lines(tmp_path):
@@ -378,6 +491,44 @@ def test_only_a_bad_nonce_is_sent_again(tmp_path):
     assert fake.calls.count("POST /new-order") == 1
 
 
+def test_nonce_is_never_used_twice(tmp_path):
+    """An answer without a nonce: a fresh one is fetched instead of the last one."""
+    fake, _keys, c = registered(tmp_path)
+    c.new_order(NAMES)
+    fake.calls.clear()
+    fake.hook = lambda m, p: httpx.Response(200, json=fake.show(fake.orders[0])) if p == "/order/0" else None
+    for _ in range(2):
+        c.order(f"{BASE}/order/0")
+    assert fake.calls == ["POST /order/0", "HEAD /nonce", "POST /order/0"]
+
+
+def test_a_step_ends_in_time(tmp_path, monkeypatch):
+    """A CA that refuses every nonce, slowly: no new try after the budget."""
+    fake, _keys, c = registered(tmp_path)
+    clock = [0.0]
+    monkeypatch.setattr(client.time, "monotonic", lambda: clock[0])
+
+    def slow(method, path):
+        clock[0] += 35
+    fake.hook, fake.bad_nonces = slow, 1000
+    monkeypatch.setattr(client, "exchange", lambda http, _s, m, u, **kw: (http.request(m, u, **kw), 0))
+    with pytest.raises(AcmeError) as exc:
+        c.new_order(NAMES)
+    assert exc.value.kind == providers.TIMEOUT and clock[0] <= 105
+
+
+def test_reused_authorisation_needs_no_challenge(tmp_path):
+    """A CA may reuse a valid authorisation for days; what it says about its challenges then
+    does not matter."""
+    fake, _keys, c = registered(tmp_path)
+    c.new_order(NAMES)
+    base = {"status": "valid", "identifier": {"type": "dns", "value": "*.Example.org"}}
+    for more in ({}, {"challenges": []}, {"challenges": [{"type": "dns-01", "status": "valid"}]}):
+        fake.hook = lambda m, p, more=more: fake.answer(200, {**base, **more}) if p == "/authz/0/0" else None
+        a = c.authorisation(f"{BASE}/authz/0/0")
+        assert (a.name, a.wildcard, a.status, a.dns) == ("example.org", True, "valid", None)
+
+
 # --- a CA that answers strangely --------------------------------------------------------------------
 
 @pytest.mark.parametrize("url", ["http://ca.example.org/x", "https://", "ftp://ca.example.org/x", 5, None, "",
@@ -386,7 +537,7 @@ def test_only_a_bad_nonce_is_sent_again(tmp_path):
                                  "https://ca.example.org/" + "x" * 2000, "//ca.example.org/x"])
 def test_addresses_only_over_https(url):
     with pytest.raises(AcmeError) as exc:
-        client._url(url)
+        client.checked_url(url)
     assert exc.value.kind == providers.PROTOCOL
 
 
@@ -438,6 +589,30 @@ def test_strange_token(tmp_path, token):
     assert exc.value.kind == providers.PROTOCOL
 
 
+@pytest.mark.parametrize("where,value", [("status", "odd"), ("status", None), ("challenge", "odd"),
+                                         ("identifier", {"type": "ip", "value": "x"}), ("challenges", None)])
+def test_strange_authorisation(tmp_path, where, value):
+    fake, _keys, c = registered(tmp_path)
+    c.new_order(NAMES)
+    data = fake.show_auth(fake.orders[0], 0)
+    if where == "challenge":
+        data["challenges"][1]["status"] = value
+    else:
+        data[where] = value
+    fake.hook = lambda m, p: fake.answer(200, data) if p == "/authz/0/0" else None
+    with pytest.raises(AcmeError) as exc:
+        c.authorisation(f"{BASE}/authz/0/0")
+    assert exc.value.kind == providers.PROTOCOL
+
+
+def test_strange_account_state(tmp_path):
+    fake, _keys, c = registered(tmp_path)
+    next(iter(fake.accounts.values()))["status"] = "odd"
+    with pytest.raises(AcmeError) as exc:
+        c.read_account()
+    assert exc.value.kind == providers.PROTOCOL
+
+
 def test_authorisation_without_dns(tmp_path):
     fake, _keys, c = registered(tmp_path)
     c.new_order(NAMES)
@@ -447,7 +622,8 @@ def test_authorisation_without_dns(tmp_path):
     assert c.authorisation(f"{BASE}/authz/0/0").dns is None
 
 
-@pytest.mark.parametrize("body", [b"", b"no certificate", "ä".encode(), b"-----BEGIN PRIVATE KEY-----"])
+@pytest.mark.parametrize("body", [b"", b"no certificate", "ä".encode(), b"-----BEGIN PRIVATE KEY-----",
+                                  b"-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----\n" * 11])
 def test_strange_certificate(tmp_path, body):
     fake, _keys, c = registered(tmp_path)
     order = client.Order(f"{BASE}/order/0", "valid", (), f"{BASE}/f", f"{BASE}/cert/0", None, None)
@@ -484,6 +660,12 @@ def test_rate_limit(tmp_path):
     with pytest.raises(AcmeError) as exc:
         c.new_order(NAMES)
     assert (exc.value.kind, exc.value.retry_after) == (providers.RATE_LIMITED, 120)
+    # some CAs say it with another status, or as plain JSON
+    fake.hook = lambda m, p: httpx.Response(403, json={"type": client.PROBLEM_PREFIX + "rateLimited"}) \
+        if p == "/new-order" else None
+    with pytest.raises(AcmeError) as exc:
+        c.new_order(NAMES)
+    assert (exc.value.kind, exc.value.type) == (providers.RATE_LIMITED, "rateLimited")
 
 
 # --- command line -----------------------------------------------------------------------------------
@@ -559,4 +741,4 @@ def test_commands_without_acme(run, monkeypatch):
 def test_address_file_holds_no_secret(tmp_path):
     _fake, _keys, _c = registered(tmp_path)
     data = json.loads(next(Path(tmp_path, "acme").glob("*.json")).read_text())
-    assert data == {"directory": DIRECTORY, "url": f"{BASE}/account/0"}
+    assert data == {"directory": DIRECTORY, "key": jws.thumbprint(_keys.account(DIRECTORY)), "url": f"{BASE}/account/0"}

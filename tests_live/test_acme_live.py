@@ -91,7 +91,7 @@ class Pebble:
             "httpPort": 5002, "tlsPort": 5001, "ocspResponderURL": "", "externalAccountBindingRequired": True,
             "externalAccountMACKeys": {KID: HMAC}, "retryAfter": {"authz": 1, "order": 1}}}))
         self.url = f"https://localhost:{self.acme}/dir"
-        env = {**os.environ, "PEBBLE_VA_NOSLEEP": "1", "PEBBLE_WFE_NONCEREJECT": "20", "PEBBLE_AUTHZREUSE": "0"}
+        env = {**os.environ, "PEBBLE_VA_NOSLEEP": "1", "PEBBLE_WFE_NONCEREJECT": "10", "PEBBLE_AUTHZREUSE": "100"}
         self.log = open(folder / "pebble.log", "wb")
         self.procs = [
             subprocess.Popen([f"{FOLDER}/pebble-challtestsrv", "-dns01", f"127.0.0.1:{dns}", "-http01", "",  # noqa: S603
@@ -174,7 +174,8 @@ def test_wildcard_and_base_name_from_order_to_chain(settings, pebble):
     """The way of a real order: two TXT values at one name, finalise once, ask, fetch."""
     account.register(settings, accept_terms=True)
     keys = account.store(settings)
-    with account.open_client(settings, keys.account(pebble.url), keys.account_url(pebble.url)) as client:
+    key = keys.account(pebble.url)
+    with account.open_client(settings, key, keys.account_url(pebble.url, key)) as client:
         order = client.new_order(NAMES)
         assert order.status == "pending" and len(order.authorisations) == 2
         auths = [client.authorisation(a) for a in order.authorisations]
@@ -210,6 +211,10 @@ def test_wildcard_and_base_name_from_order_to_chain(settings, pebble):
             seen.append(done.status)
         print(f"measured: states {seen}, retry-after {done.retry_after}")
         chain = certs.load_all(client.certificate(done))
+        second = client.new_order(NAMES)                          # the authorisations are used again
+        reused = [client.authorisation(a) for a in second.authorisations]
+        print(f"measured: second order {second.status}, authorisations {[a.status for a in reused]}")
+        assert second.status == READY and [(a.status, a.dns) for a in reused] == [(VALID, None)] * 2
     leaf = chain[0]
     names = leaf.extensions.get_extension_for_class(x509.SubjectAlternativeName).value.get_values_for_type(x509.DNSName)
     assert sorted(names) == sorted(NAMES) and len(chain) >= 2
@@ -221,7 +226,8 @@ def test_wildcard_and_base_name_from_order_to_chain(settings, pebble):
 def test_wrong_txt_record_makes_the_order_invalid(settings, pebble):
     account.register(settings, accept_terms=True)
     keys = account.store(settings)
-    with account.open_client(settings, keys.account(pebble.url), keys.account_url(pebble.url)) as client:
+    key = keys.account(pebble.url)
+    with account.open_client(settings, key, keys.account_url(pebble.url, key)) as client:
         order = client.new_order(("wrong.example.org",))
         auth = client.authorisation(order.authorisations[0])
         pebble.txt("_acme-challenge.wrong.example.org", "nonsense")

@@ -199,7 +199,7 @@ def cmd_acme_register(settings: config.Settings, args) -> int:
             return fail(f"the CA refused ({problem.type or 'no type'}): {problem.detail}")
         return fail(Translator().t("en", f"err.{exc.kind}", status=exc.status or ""))
     print(f"ACME account {'created' if result.created else 'exists already'}, status {result.status}")
-    if settings.acme_eab_kid:
+    if settings.acme_eab_kid and result.status == "valid":
         print("ACME_EAB_KID and ACME_EAB_HMAC are no longer needed; remove them from the configuration")
     return 0 if result.status == "valid" else 1
 

@@ -23,6 +23,7 @@ from __future__ import annotations
 import hashlib
 import re
 import ssl
+import time
 import unicodedata
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -39,6 +40,7 @@ from proxykeep.providers import (
     PROTOCOL,
     RATE_LIMITED,
     REDIRECT,
+    TIMEOUT,
     WRITE_TIMEOUT,
     ProviderError,
     decode_json,
@@ -52,6 +54,7 @@ NONCE_RE = re.compile(r"[A-Za-z0-9_-]{1,512}")
 TOKEN_RE = re.compile(r"[A-Za-z0-9_-]{16,256}")         # at least 128 bits by the RFC (22 characters)
 PROBLEM_RE = re.compile(r"[A-Za-z][A-Za-z0-9]{0,63}")
 NONCE_TRIES = 5                    # Pebble refuses some good nonces on purpose
+STEP_BUDGET = 60.0                 # seconds after which a step sends nothing more
 MAX_DETAIL = 300
 MAX_URL = 2000
 MAX_AUTHORISATIONS = 100
@@ -120,7 +123,7 @@ class Authorisation:
     name: str                          # without `*.`
     wildcard: bool
     status: str
-    dns: Challenge | None              # None: the CA offers no DNS-01 for this name
+    dns: Challenge | None              # None: nothing to do any more, or the CA offers no DNS-01
     retry_after: int | None
 
 
@@ -174,7 +177,7 @@ def parse_retry_after(value: str | None, now: datetime | None = None) -> int | N
     return max(RETRY_MIN, min(RETRY_MAX, seconds))
 
 
-def _url(value: object) -> str:
+def checked_url(value: object) -> str:
     """An address the CA gave: HTTPS, with a host, without credentials."""
     if isinstance(value, str) and len(value) <= MAX_URL and value.isascii() and value.isprintable() \
             and " " not in value:
@@ -243,12 +246,10 @@ class AcmeClient:
         if resp.is_redirect:
             raise AcmeError(REDIRECT, resp.status_code)
         if resp.status_code >= 300:
-            problem = None
-            if "json" in resp.headers.get("content-type", ""):
-                try:
-                    problem = parse_problem(_object(resp))
-                except AcmeError:
-                    pass
+            try:
+                problem = parse_problem(_object(resp))
+            except AcmeError:                  # no JSON: a proxy or a web server on the way
+                problem = None
             limited = resp.status_code == 429 or (problem is not None and problem.type == "rateLimited")
             raise AcmeError(RATE_LIMITED if limited else HTTP, resp.status_code, problem,
                             parse_retry_after(resp.headers.get("retry-after")))
@@ -267,7 +268,10 @@ class AcmeClient:
               accept: str = "application/json") -> httpx.Response:
         if not with_key and self.account is None:
             raise AcmeError(HTTP, None, Problem(NO_ACCOUNT, ""))
+        until = time.monotonic() + STEP_BUDGET
         for attempt in range(NONCE_TRIES):
+            if attempt and time.monotonic() > until:       # each try may take two calls to their deadline
+                raise AcmeError(TIMEOUT)
             body = jws.sign(self._key, url=url, nonce=self._fresh_nonce(), payload=payload,
                             account=None if with_key else self.account)
             try:
@@ -286,12 +290,14 @@ class AcmeClient:
             meta = data.get("meta") if isinstance(data.get("meta"), dict) else {}
             terms = meta.get("termsOfService")
             self._directory = Directory(
-                _url(data.get("newNonce")), _url(data.get("newAccount")), _url(data.get("newOrder")),
+                checked_url(data.get("newNonce")), checked_url(data.get("newAccount")),
+                checked_url(data.get("newOrder")),
                 _text(terms) or None, meta.get("externalAccountRequired") is True)
         return self._directory
 
     def _account(self, resp: httpx.Response, url: str) -> Account:
-        status = _object(resp).get("status")
+        # for a key it knows a CA may answer with nothing but the Location (RFC 8555 7.3.1)
+        status = _object(resp).get("status") if resp.content.strip() else VALID
         if status not in (VALID, "deactivated", "revoked"):
             raise AcmeError(PROTOCOL, resp.status_code)
         return Account(url, status, resp.status_code == 201)
@@ -306,7 +312,7 @@ class AcmeClient:
         if eab is not None:
             payload["externalAccountBinding"] = jws.binding(self._key, url=url, kid=eab[0], mac=eab[1])
         resp = self._post(url, payload, with_key=True)
-        account = self._account(resp, _url(resp.headers.get("location")))
+        account = self._account(resp, checked_url(resp.headers.get("location")))
         self.account = account.url
         return account
 
@@ -318,7 +324,7 @@ class AcmeClient:
             if exc.type == NO_ACCOUNT:
                 return None
             raise
-        account = self._account(resp, _url(resp.headers.get("location")))
+        account = self._account(resp, checked_url(resp.headers.get("location")))
         self.account = account.url
         return account
 
@@ -336,14 +342,15 @@ class AcmeClient:
         if not isinstance(listed, list) or not 0 < len(listed) <= MAX_AUTHORISATIONS:
             raise AcmeError(PROTOCOL, resp.status_code)
         cert = data.get("certificate")
-        return Order(url, _state(data, ORDER_STATES), tuple(_url(a) for a in listed), _url(data.get("finalize")),
-                     _url(cert) if cert is not None else None, parse_problem(data.get("error")),
+        return Order(url, _state(data, ORDER_STATES), tuple(checked_url(a) for a in listed),
+                     checked_url(data.get("finalize")),
+                     checked_url(cert) if cert is not None else None, parse_problem(data.get("error")),
                      parse_retry_after(resp.headers.get("retry-after")))
 
     def new_order(self, names: tuple[str, ...]) -> Order:
         payload = {"identifiers": [{"type": "dns", "value": n} for n in names]}
         resp = self._post(self.directory().new_order, payload)
-        return self._order(resp, _url(resp.headers.get("location")))
+        return self._order(resp, checked_url(resp.headers.get("location")))
 
     def order(self, url: str) -> Order:
         return self._order(self._post(url, None), url)
@@ -353,20 +360,24 @@ class AcmeClient:
         data = _object(resp)
         ident = data.get("identifier")
         name = ident.get("value") if isinstance(ident, dict) and ident.get("type") == "dns" else None
+        status = _state(data, AUTHORISATION_STATES)
         challenges = data.get("challenges")
-        if not isinstance(name, str) or not name or not isinstance(challenges, list):
+        if not isinstance(name, str) or not name \
+                or not isinstance(challenges, list) and status == PENDING:
             raise AcmeError(PROTOCOL, resp.status_code)
         dns = None
-        for item in challenges:
+        # one that is valid already (reused for a later order) needs no challenge any more
+        for item in challenges if status in (PENDING, INVALID) and isinstance(challenges, list) else ():
             if isinstance(item, dict) and item.get("type") == DNS_01:
                 token = item.get("token")
                 if not isinstance(token, str) or not TOKEN_RE.fullmatch(token):
                     raise AcmeError(PROTOCOL, resp.status_code)
-                dns = Challenge(_url(item.get("url")), token, _state(item, CHALLENGE_STATES),
+                dns = Challenge(checked_url(item.get("url")), token, _state(item, CHALLENGE_STATES),
                                 parse_problem(item.get("error")))
                 break
-        return Authorisation(url, name.lower(), data.get("wildcard") is True, _state(data, AUTHORISATION_STATES),
-                             dns, parse_retry_after(resp.headers.get("retry-after")))
+        name = name.lower()
+        return Authorisation(url, name.removeprefix("*."), data.get("wildcard") is True or name.startswith("*."),
+                             status, dns, parse_retry_after(resp.headers.get("retry-after")))
 
     def dns_value(self, challenge: Challenge) -> str:
         """The content of the TXT record (RFC 8555 8.4)."""

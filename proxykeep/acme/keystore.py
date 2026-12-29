@@ -18,6 +18,7 @@ import logging
 import os
 import re
 import secrets
+import stat
 from pathlib import Path
 
 from cryptography import x509
@@ -25,6 +26,9 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, rsa
 from cryptography.x509.oid import NameOID
 
+from proxykeep.acme import jws
+from proxykeep.acme.client import AcmeError, checked_url
+from proxykeep.config import DOMAIN_RE
 from proxykeep.secret import Secret
 
 log = logging.getLogger("proxykeep.acme")
@@ -75,7 +79,7 @@ class KeyStore:
         would not)."""
         tmp = path.with_name(f".{path.name}.{secrets.token_hex(8)}")
         try:
-            self._dir.mkdir(mode=0o700, exist_ok=True)
+            self._make_dir()
             fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
             try:
                 with os.fdopen(fd, "wb") as fh:
@@ -88,15 +92,31 @@ class KeyStore:
                     os.link(tmp, path)
             finally:
                 tmp.unlink(missing_ok=True)
-            self._sync()
+            self._sync(self._dir)
         except FileExistsError:
             raise KeyStoreError(EXISTS, name) from None
         except OSError as exc:
             log.error("cannot write %s (%s)", path, exc.strerror)
             raise KeyStoreError(UNWRITABLE, name) from None
 
-    def _sync(self) -> None:
-        fd = os.open(self._dir, os.O_RDONLY | os.O_DIRECTORY)
+    def _make_dir(self) -> None:
+        """The folder itself, not a link to one, and for nobody else (mode 700 also when it
+        was there before)."""
+        try:
+            self._dir.mkdir(mode=0o700)
+            self._sync(self._dir.parent)       # or a power cut takes the folder with the key
+        except FileExistsError:
+            pass
+        fd = os.open(self._dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            if stat.S_IMODE(os.fstat(fd).st_mode) != 0o700:
+                os.fchmod(fd, 0o700)
+        finally:
+            os.close(fd)
+
+    @staticmethod
+    def _sync(folder: Path) -> None:
+        fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
         try:
             os.fsync(fd)
         finally:
@@ -105,7 +125,10 @@ class KeyStore:
     @staticmethod
     def _read(path: Path, name: str) -> bytes:
         try:
-            with open(path, "rb") as fh:
+            # a plain file only: a link is refused, a pipe would block without O_NONBLOCK
+            with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as fh:
+                if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+                    raise KeyStoreError(UNREADABLE, name)
                 data = fh.read(MAX_FILE + 1)
         except FileNotFoundError:
             raise KeyStoreError(MISSING, name) from None
@@ -155,26 +178,29 @@ class KeyStore:
         return self._load(f"order-{order}", rsa.RSAPrivateKey)
 
     def delete_order(self, order: str) -> None:
-        """The key of an order that is rolled out, failed or given up. Gone already is fine."""
+        """The key of an order that is rolled out, failed or given up, and any copy a stop in
+        the middle of writing it left behind. Gone already is fine."""
         name = f"order-{order}"
+        path = self._path(name, ".pem")
         try:
-            os.unlink(self._path(name, ".pem"))
-            self._sync()
-        except FileNotFoundError:
-            return
+            for left in [path, *self._dir.glob(f".{path.name}.*")]:
+                left.unlink(missing_ok=True)
+            if self._dir.exists():
+                self._sync(self._dir)
         except OSError as exc:
             log.error("cannot delete the key %s (%s)", name, exc.strerror)
             raise KeyStoreError(UNWRITABLE, name) from None
 
     # --- the account's address at the CA (no secret) ------------------------------------
 
-    def save_account_url(self, directory: str, url: str) -> None:
+    def save_account_url(self, directory: str, key: ec.EllipticCurvePrivateKey, url: str) -> None:
         name = account_name(directory)
-        self._write(self._path(name, ".json"),
-                    json.dumps({"directory": directory, "url": url}).encode("utf-8"), name, replace=True)
+        data = {"directory": directory, "key": jws.thumbprint(key), "url": url}
+        self._write(self._path(name, ".json"), json.dumps(data).encode("utf-8"), name, replace=True)
 
-    def account_url(self, directory: str) -> str | None:
-        """None if it was never saved or cannot be used: the CA can be asked again."""
+    def account_url(self, directory: str, key: ec.EllipticCurvePrivateKey) -> str | None:
+        """None if it was never saved, belongs to another key or cannot be used: the CA can
+        be asked again. Checked like an address from the CA, as a request goes there."""
         name = account_name(directory)
         try:
             data = json.loads(self._read(self._path(name, ".json"), name))
@@ -184,8 +210,12 @@ class KeyStore:
             raise
         except (ValueError, RecursionError):
             return None
-        url = data.get("url") if isinstance(data, dict) and data.get("directory") == directory else None
-        return url if isinstance(url, str) else None
+        if not isinstance(data, dict) or (data.get("directory"), data.get("key")) != (directory, jws.thumbprint(key)):
+            return None
+        try:
+            return checked_url(data.get("url"))
+        except AcmeError:
+            return None
 
 
 def key_pem(key: rsa.RSAPrivateKey) -> Secret:
@@ -197,8 +227,9 @@ def key_pem(key: rsa.RSAPrivateKey) -> Secret:
 def csr_der(key: rsa.RSAPrivateKey, names: tuple[str, ...]) -> bytes:
     """The certificate request: every name as SAN, the first one that fits (64 characters)
     also as common name, which some commercial CAs still ask for."""
-    if not names:
-        raise ValueError("no names")
+    if not names or len(set(names)) != len(names) \
+            or not all(DOMAIN_RE.fullmatch(n.removeprefix("*.")) for n in names):
+        raise ValueError("names must be lower-case DNS names, each once")
     cn = next((n for n in names if len(n) <= 64), None)
     subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, cn)] if cn else [])
     return (x509.CertificateSigningRequestBuilder().subject_name(subject)

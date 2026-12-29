@@ -45,6 +45,8 @@ def _secret(env: Mapping[str, str], name: str) -> str | None:
                 value = fh.read().rstrip("\r\n")
         except OSError as exc:
             raise ConfigError(f"{name}_FILE: cannot read {path} ({exc.strerror})") from None
+        except UnicodeDecodeError:
+            raise ConfigError(f"{name}_FILE: {path} is not text (UTF-8)") from None
         return value or None
     return direct or None
 
@@ -126,7 +128,7 @@ def _acme_directory(env: Mapping[str, str]) -> str | None:
         ok = parts.scheme == "https" and bool(parts.hostname) and parts.port != 0
     except ValueError:
         ok = False
-    if not ok or not raw.isascii() or any(c.isspace() for c in raw) or len(raw) > 1000:
+    if not ok or not raw.isascii() or not raw.isprintable() or " " in raw or len(raw) > 1000:
         raise ConfigError("ACME_DIRECTORY must be an https:// URL")
     if parts.username is not None or parts.password is not None or parts.fragment:
         raise ConfigError("ACME_DIRECTORY must not contain credentials or a fragment")
@@ -299,8 +301,8 @@ def load(env: Mapping[str, str] | None = None) -> Settings:
     if acme_email is not None and not EMAIL_RE.fullmatch(acme_email):
         raise ConfigError("ACME_EMAIL is not a valid e-mail address")
     acme_key_secret = _secret(env, "ACME_KEY_SECRET")
-    if acme_key_secret is not None and len(acme_key_secret) < 32:
-        raise ConfigError("ACME_KEY_SECRET must be at least 32 characters long")
+    if acme_key_secret is not None and (len(acme_key_secret.strip()) < 32 or not acme_key_secret.isprintable()):
+        raise ConfigError("ACME_KEY_SECRET must be at least 32 printable characters long")
     if acme_key_secret is not None and acme_key_secret == app_secret:
         raise ConfigError("ACME_KEY_SECRET must not be the same as APP_SECRET")
     eab_kid, eab_hmac = _secret(env, "ACME_EAB_KID"), _secret(env, "ACME_EAB_HMAC")
