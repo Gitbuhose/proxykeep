@@ -1,7 +1,8 @@
 # ProxyKeep – design
 
-_Status: v0.2.0, stage 3 (stage 2: switch, upload, clean-up; stage 3: host with DNS
-rewrite, buttons in the comparison, undo) · started 2026-12-03 · Python · SQLite/MySQL · GPL-3.0-or-later.
+_Status: v0.3.0, stage 3c (stage 2: switch, upload, clean-up; stage 3: host with DNS
+rewrite, buttons in the comparison, undo; stages 3b and 3c: push to SSH targets, setup
+block, receiver) · started 2026-12-03 · Python · SQLite/MySQL · GPL-3.0-or-later.
 Origin: the "proxy & certificates" module of the maintainer's HomeKeep dashboard (PHP),
 whose measurements and logic are taken over; no code is copied._
 
@@ -567,7 +568,7 @@ switch of an enabled and a disabled host → TLS probe → undo; then deletes th
 certificates `setup_npm.py` gave two minutes of validity once they expired – one goes,
 NPM refuses the other because a redirection host the user cannot see uses it.
 
-## Stage 3: create a proxy host with its DNS rewrite (drafted 2026-12-08, being built)
+## Stage 3: create a proxy host with its DNS rewrite (drafted 2026-12-08, built)
 
 _Built: the AdGuard writes, creating a host with its rewrites (`/hosts/new`), the buttons
 in the comparison and undo from the log. Facts marked "source" come from reading NPM
