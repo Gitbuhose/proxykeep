@@ -29,6 +29,7 @@ import httpx
 
 from proxykeep.providers import (
     HTTP,
+    NOT_FOUND,
     PROTOCOL,
     TIMEOUT,
     UNREACHABLE,
@@ -122,7 +123,7 @@ class Ionos:
         data = self._json(f"/v1/zones/{zone.id}", params={"recordName": name, "recordType": "TXT"})
         if not isinstance(data, dict) or data.get("id") != zone.id:       # "nothing there" must be an answer
             raise TxtError(SYSTEM, PROTOCOL)
-        records = data.get("records")
+        records = data.get("records")                       # an empty list may be left out
         records = [] if records is None else _objects(records)
         return [r for r in records if r.get("type") == "TXT" and _name(r) == name
                 and r.get("content") in (value, f'"{value}"')]
@@ -153,10 +154,13 @@ class Ionos:
         check_record(name, value)
         zone = find_zone(name, self.zones(), SYSTEM)
         ids = [_id(r) for r in self._find(zone, name, value)]
+        failed = None
         for record in ids:
             try:
                 self._call("DELETE", f"/v1/zones/{zone.id}/records/{record}")
             except TxtError as exc:
-                if exc.code != "RECORD_NOT_FOUND":      # already gone; any other 404 says nothing
-                    raise
+                if (exc.kind, exc.code) != (NOT_FOUND, "RECORD_NOT_FOUND"):    # that one is already gone
+                    failed = failed or exc                                      # still try the others
+        if failed is not None:
+            raise failed
         return len(ids)

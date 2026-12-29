@@ -14,6 +14,7 @@ lost when the answer is), and a foreign record is never deleted.
 
 from __future__ import annotations
 
+import contextlib
 import re
 import secrets
 import time
@@ -80,7 +81,7 @@ def find_zone(name: str, zones: list[Zone], system: str) -> Zone:
     """The zone that holds a name: the longest one it ends with (or is). If that one cannot be written
     a shorter one is no help, the world would not see a record there."""
     holds = [z for z in zones if name == z.name or name.endswith("." + z.name)]
-    found = max(holds, key=lambda z: len(z.name), default=None)
+    found = max(holds, key=lambda z: (len(z.name), z.writable), default=None)
     if found is None or not found.writable:
         raise TxtError(system, NO_ZONE)
     return found
@@ -88,10 +89,12 @@ def find_zone(name: str, zones: list[Zone], system: str) -> Zone:
 
 def open_provider(settings: Settings, *, timeout: httpx.Timeout = WRITE_TIMEOUT,
                   transport: httpx.BaseTransport | None = None) -> TxtProvider | None:
-    """The provider of ACME_DNS_PROVIDER, None if there is none."""
+    """The provider of ACME_DNS_PROVIDER, None if there is none. A service on the internet is
+    checked against the system CAs only: EXTRA_CA_FILE is for systems in the own network, and
+    its owner has no business with a key for every public zone."""
     if settings.acme_dns_provider == "ionos":
         from proxykeep.providers.txt.ionos import Ionos
-        return Ionos(settings.ionos_api_key, verify=verify_context(settings.extra_ca_file), timeout=timeout,
+        return Ionos(settings.ionos_api_key, verify=verify_context(None), timeout=timeout,
                      transport=transport)
     return None
 
@@ -131,7 +134,8 @@ def trial(provider: TxtProvider, name: str, say: Callable[[str], None]) -> bool:
         else:
             result, good = "ok" if got == want else f"got {got}, expected {want}", got == want
         ok = ok and good
-        say(f"{'OK' if good else 'FAIL':8} {what:16} {result} ({int((time.monotonic() - start) * 1000)} ms)")
+        with contextlib.suppress(OSError):       # nobody reads any more (`| head`): clean up all the same
+            say(f"{'OK' if good else 'FAIL':8} {what:16} {result} ({int((time.monotonic() - start) * 1000)} ms)")
 
     try:
         for i, value in enumerate(values, 1):

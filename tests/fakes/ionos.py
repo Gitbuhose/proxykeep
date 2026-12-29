@@ -79,9 +79,9 @@ class FakeIonos:
             made = []
             for r in json.loads(request.content):
                 assert set(r) == {"name", "type", "content", "ttl", "prio", "disabled"}
-                assert r["name"].endswith("." + zone["name"])
-                made.append(self.put(zone["name"], r["name"].removesuffix("." + zone["name"]), r["type"],
-                                     f'"{r["content"]}"', ttl=r["ttl"], disabled=r["disabled"]))
+                assert r["name"] == zone["name"] or r["name"].endswith("." + zone["name"])
+                made.append(self.put(zone["name"], "", r["type"], f'"{r["content"]}"', name=r["name"],
+                                     ttl=r["ttl"], disabled=r["disabled"]))
                 self.changed(r["name"], self.values(r["name"]))
             return httpx.Response(201, json=made)
         if request.method == "DELETE" and parts[2] == "records" and len(parts) == 4:

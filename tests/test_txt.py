@@ -56,6 +56,8 @@ def test_longest_zone_wins():
     assert txt.find_zone(NAME, [*zones, Zone("4", NAME)], "x").id == "4"      # delegated: a zone of its own
     assert [find(n) for n in ("example.org", "a.example.org", "lab.example.org", "a.lab.example.org",
                               "xlab.example.org", "other-example.org")] == ["1", "1", "2", "2", "1", "3"]
+    twins = [Zone("5", "example.org", writable=False), Zone("6", "example.org")]
+    assert [txt.find_zone(NAME, z, "x").id for z in (twins, twins[::-1])] == ["6", "6"]
     for name in ("example.net", "another-example.org", "org"):
         with pytest.raises(TxtError) as exc:
             find(name)
@@ -70,6 +72,23 @@ def test_zone_that_cannot_be_written():
         with pytest.raises(TxtError) as exc:                  # the shorter zone would be no help
             c.add("_acme-challenge.lab.example.org", ONE)
     assert exc.value.kind == txt.NO_ZONE and fake.values("_acme-challenge.lab.example.org") == []
+
+
+def test_zone_of_its_own_for_the_challenge():
+    fake = FakeIonos("example.org", NAME)
+    with client(fake) as c:
+        c.add(NAME, ONE)
+        assert c.count(NAME, ONE) == 1 and fake.zone(NAME)["records"][-1]["content"] == f'"{ONE}"'
+        assert c.remove(NAME, ONE) == 1
+    assert ONE not in fake.values(NAME)
+
+
+def test_own_ca_does_not_count_for_the_public_provider(monkeypatch):
+    asked = []
+    real = txt.verify_context
+    monkeypatch.setattr(txt, "verify_context", lambda ca: asked.append(ca) or real(ca))
+    txt.open_provider(settings(EXTRA_CA_FILE="/etc/own-ca.pem")).__exit__()
+    assert asked == [None]
 
 
 # --- add and remove -----------------------------------------------------------------------------
@@ -202,7 +221,8 @@ def test_delete_again_after_a_lost_answer():
 
 
 @pytest.mark.parametrize("answer", [error(404, "ZONE_NOT_FOUND"), httpx.Response(404, text="<html>"),
-                                    httpx.Response(404, json=[])])
+                                    httpx.Response(404, json=[]), error(500, "RECORD_NOT_FOUND"),
+                                    error(401, "RECORD_NOT_FOUND")])
 def test_only_record_not_found_means_gone(answer):
     fake = FakeIonos()
     with client(fake) as c:
@@ -210,7 +230,28 @@ def test_only_record_not_found_means_gone(answer):
         fake.hook = lambda r: answer if r.method == "DELETE" else None
         with pytest.raises(TxtError) as exc:
             c.remove(NAME, ONE)
-    assert exc.value.kind == "not_found" and fake.values(NAME) == [ONE]
+    assert exc.value.status == answer.status_code and fake.values(NAME) == [ONE]
+
+
+def test_one_failed_delete_does_not_stop_the_others():
+    fake = FakeIonos()
+    first, _second = (fake.put("example.org", "_acme-challenge", "TXT", f'"{ONE}"') for _ in range(2))
+    fake.hook = lambda r: error(500, "X") if r.method == "DELETE" and r.url.path.endswith(first["id"]) else None
+    with client(fake) as c:
+        with pytest.raises(TxtError) as exc:
+            c.remove(NAME, ONE)
+        assert exc.value.status == 500 and fake.values(NAME) == [ONE]
+        fake.hook = None
+        assert c.remove(NAME, ONE) == 1
+
+
+@pytest.mark.parametrize("more", [{}, {"records": None}, {"records": []}])
+def test_zone_without_records(more):
+    """On purpose: an answer about the right zone may leave an empty list out."""
+    fake = FakeIonos()
+    fake.hook = lambda r: httpx.Response(200, json={"id": ZONE, **more}) if len(r.url.path.split("/")) == 5 else None
+    with client(fake) as c:
+        assert c.count(NAME, ONE) == c.remove(NAME, ONE) == 0
 
 
 ZONE = next(iter(FakeIonos().zones))
@@ -353,6 +394,17 @@ def test_command_dns_test_interrupted(run, capsys, method, left):
     with pytest.raises(KeyboardInterrupt):
         run("acme-dns-test", "example.org")
     assert len(run.fake.values(NAME)) == left and f"left at {NAME}" in capsys.readouterr().err
+
+
+def test_trial_cleans_up_when_nobody_reads():
+    fake, lines = FakeIonos(), []
+
+    def say(line):
+        lines.append(line)
+        raise BrokenPipeError
+    with client(fake) as c:
+        assert txt.trial(c, NAME, say)
+    assert len(lines) == 8 and fake.values(NAME) == []
 
 
 def test_check_asks_a_provider_without_a_ca(run, monkeypatch):

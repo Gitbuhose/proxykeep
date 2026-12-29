@@ -1329,7 +1329,8 @@ real setup.
     sidestepped with them.
   - `ALLOWED_HOSTS` (optional) refuses foreign `Host` names (DNS rebinding); loopback and
     `LISTEN_HOST` stay allowed for the health check.
-  - `EXTRA_CA_FILE` also counts for HTTPS to NPM and AdGuard (system CAs plus the file;
+  - `EXTRA_CA_FILE` also counts for HTTPS to NPM, AdGuard and the ACME CA, not to the public
+    DNS provider, whose key is worth more than an own CA (system CAs plus the file;
     unreadable file → system CAs only, the check stays on). Since v0.1.0 also without the
     file the system store, not httpx's own bundle (certifi), which the chain check does
     not use (2026-12-08).

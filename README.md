@@ -329,7 +329,7 @@ them all with comments. Passwords can be given as files (`NPM_PASSWORD_FILE`,
 | `NPM_NETWORK` | – | only for `compose.npm.yaml`: the Docker network of the NPM container ([Where NPM runs](#where-npm-runs)) |
 | `NPM_TLS_VERIFY` | `true` | check NPM's certificate when `NPM_URL` is `https://` (system CAs plus `EXTRA_CA_FILE`) |
 | `NPM_TLS_PROBE` | host of `NPM_URL`, port 443 | where the TLS probe of a switch connects (`host:port`), or `off` |
-| `EXTRA_CA_FILE` | – | PEM file with your own CA(s), trusted besides the system CAs in the chain check and for HTTPS to NPM and AdGuard (certificates need key identifiers, as Python checks strictly; read at start) |
+| `EXTRA_CA_FILE` | – | PEM file with your own CA(s), trusted besides the system CAs in the chain check and for HTTPS to NPM, AdGuard and the ACME CA, not to the public DNS provider (certificates need key identifiers, as Python checks strictly; read at start) |
 | `ALLOWED_HOSTS` | – | comma-separated host names (or addresses) ProxyKeep answers to, `*.` allowed; others get 400. Loopback stays allowed for the health check |
 | `DNS_PROVIDER` | `adguard` | `adguard` or `none` |
 | `ADGUARD_URL`, `ADGUARD_USER` | – | AdGuard Home web interface and user |
