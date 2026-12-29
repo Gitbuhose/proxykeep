@@ -10,6 +10,7 @@ Commands:
     hash-password  print a hash for ADMIN_PASSWORD_HASH (password from the terminal or stdin)
     set-password   set the password of an account in the database (creates it if missing)
     check          run the connection test against NPM, the DNS provider and the ACME CA
+    acme-dns-test  add two TXT records at _acme-challenge.<name>, look them up, delete them again
     acme-register  create the account at the ACME CA (once; needs --accept-terms)
     healthcheck    exit 0 if the web application answers on LISTEN_PORT, over HTTPS when TLS is on
     version        print the version
@@ -162,7 +163,8 @@ def cmd_check(settings: config.Settings, _args) -> int:
         print("ssh: not configured (SSH_KEY_FILE)")
     if settings.acme_configured:
         from proxykeep.acme import account
-        for c in account.check(settings):
+        from proxykeep.providers import txt
+        for c in account.check(settings) + txt.check(settings):
             failed = failed or c.state == "fail"
             print(f"{c.state.upper():8} {c.area:4} {c.name:12} {tr.t('en', c.detail, **c.params)}")
     elif settings.acme_directory:
@@ -204,9 +206,32 @@ def cmd_acme_register(settings: config.Settings, args) -> int:
     return 0 if result.status == "valid" else 1
 
 
+def cmd_acme_dns_test(settings: config.Settings, args) -> int:
+    """Writes to the public zone, so only when somebody asks for it."""
+    from proxykeep.acme.client import dns_name
+    from proxykeep.providers import txt
+    name = args.name.strip().lower().rstrip(".")
+    if not config.DOMAIN_RE.fullmatch(name):
+        print(f"error: {args.name!r} is not a domain name", file=sys.stderr)
+        return 1
+    provider = txt.open_provider(settings)
+    if provider is None:
+        raise config.ConfigError("set ACME_DNS_PROVIDER first")
+    record = dns_name(name)
+    print(f"{provider.name}: two TXT records at {record}")
+    with provider:
+        if txt.trial(provider, record, print):
+            print("all deleted again")
+            return 0
+    print(f"error: not everything went well; look at the provider whether TXT records are left at {record}",
+          file=sys.stderr)
+    return 1
+
+
 COMMANDS = {
     "serve": cmd_serve, "migrate": cmd_migrate, "db-status": cmd_db_status, "hash-password": cmd_hash_password,
     "set-password": cmd_set_password, "check": cmd_check, "acme-register": cmd_acme_register,
+    "acme-dns-test": cmd_acme_dns_test,
 }
 
 
@@ -248,6 +273,8 @@ def main(argv: list[str] | None = None) -> int:
     sp.add_argument("--user", help="account name (default: ADMIN_USER)")
     ar = sub.add_parser("acme-register")
     ar.add_argument("--accept-terms", action="store_true", help="you have read and accept the terms of the CA")
+    dt = sub.add_parser("acme-dns-test")
+    dt.add_argument("name", help="a domain name in a zone of ACME_DNS_PROVIDER, e.g. example.org")
     args = parser.parse_args(argv)
 
     if args.command == "version":

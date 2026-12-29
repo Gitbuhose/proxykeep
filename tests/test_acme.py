@@ -762,6 +762,7 @@ def test_command_register(run, caplog):
     assert code == 0 and "exists already" in out
     code, out, err = run("check")
     assert code == 0 and "OK       acme account      Account valid" in out
+    assert "WARN     acme dns          Not set (ACME_DNS_PROVIDER)" in out
     assert not any(x in caplog.text for x in (SECRET, HMAC, "PRIVATE KEY"))
 
 

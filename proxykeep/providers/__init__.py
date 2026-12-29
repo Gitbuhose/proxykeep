@@ -204,6 +204,12 @@ def exchange(client: httpx.Client, system: str, method: str, path: str, **kw) ->
 
 def _send(client: httpx.Client, system: str, method: str, path: str, **kw) -> tuple[httpx.Response, int]:
     resp, ms = exchange(client, system, method, path, **kw)
+    check_status(resp, system)
+    return resp, ms
+
+
+def check_status(resp: httpx.Response, system: str) -> None:
+    """ProviderError with the kind that goes with the status, unless it is a 2xx."""
     if resp.is_redirect:
         raise ProviderError(system, REDIRECT, resp.status_code)
     if resp.status_code == 401:
@@ -216,7 +222,6 @@ def _send(client: httpx.Client, system: str, method: str, path: str, **kw) -> tu
         raise ProviderError(system, RATE_LIMITED, 429)
     if resp.status_code >= 300:
         raise ProviderError(system, HTTP, resp.status_code)
-    return resp, ms
 
 
 def request_json(client: httpx.Client, system: str, method: str, path: str, **kw):

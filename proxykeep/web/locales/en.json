@@ -76,6 +76,7 @@
   "err.two_factor": "Account requires two-factor sign-in – switch it off for the API user",
   "err.redirect": "Redirected (HTTP {status}) – use the final URL",
   "err.rate_limited": "Too many attempts (HTTP {status}) – wait a little, then try again (NPM: one minute)",
+  "err.no_zone": "The DNS provider serves no zone for this name that can be changed",
   "error.forbidden": "Request refused (origin or form token invalid). Reload the page and try again.",
   "error.login": "User name or password wrong.",
   "error.wait": "Too many failed attempts. Try again in {seconds} seconds.",
@@ -764,5 +765,9 @@
   "detail.acme.key_unreadable": "The account key under /data/acme cannot be read (owner 10001, mode 600?) or is damaged",
   "detail.acme.key_locked": "The account key does not open with this ACME_KEY_SECRET (changed since?)",
   "detail.acme.key_exists": "An account key exists already; run the command again",
-  "detail.acme.key_unwritable": "The account key cannot be written under /data/acme – may user 10001 write there?"
+  "detail.acme.key_unwritable": "The account key cannot be written under /data/acme – may user 10001 write there?",
+  "detail.txt.none": "Not set (ACME_DNS_PROVIDER)",
+  "detail.txt.refused": "{provider} refuses the API key (HTTP {status})",
+  "detail.txt.no_zones": "{provider} answers, but there is no zone that can be changed",
+  "detail.txt.zones": "{provider} answers, zones: {count}"
 }

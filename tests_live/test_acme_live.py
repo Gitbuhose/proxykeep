@@ -12,6 +12,7 @@ import os
 import socket
 import ssl
 import subprocess  # Pebble's two programs, fetched and checked by the job
+import sys
 import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -27,6 +28,11 @@ from proxykeep import certs, config
 from proxykeep.acme import account, keystore
 from proxykeep.acme.client import READY, VALID, AcmeClient, AcmeError, dns_name
 from proxykeep.acme.jws import b64, mac_key
+from proxykeep.providers import txt
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests"))
+from fakes.ionos import KEY as DNS_KEY  # noqa: E402 - the stand-ins live beside the other tests
+from fakes.ionos import FakeIonos  # noqa: E402
 
 FOLDER = os.environ.get("PROXYKEEP_LIVE_PEBBLE")
 pytestmark = pytest.mark.skipif(not FOLDER, reason="PROXYKEEP_LIVE_PEBBLE not set (only in the npm-live CI job)")
@@ -241,3 +247,38 @@ def test_wrong_txt_record_makes_the_order_invalid(settings, pebble):
     print(f"measured: order {order.status} {order.problem}; authorisation {auth.status} {auth.dns.problem}")
     assert (order.status, auth.status, auth.dns.status) == ("invalid", "invalid", "invalid")
     assert auth.dns.problem.type == "unauthorized"
+
+
+def test_records_set_by_the_dns_provider(settings, pebble):
+    """The way of part c, with the stand-in of the DNS API in front of Pebble's DNS server:
+    the records the building block adds are the ones the CA looks for."""
+    def publish(name, values):
+        pebble.clear(name)
+        for value in values:
+            pebble.txt(name, value)
+    names = ("*.dns.example.org", "dns.example.org")
+    fake = FakeIonos("example.org")
+    fake.changed = publish
+    before = json.dumps(fake.zones)
+    account.register(settings, accept_terms=True)
+    key = account.store(settings).account(pebble.url)
+    url = account.store(settings).account_url(pebble.url, key)
+    dns = txt.open_provider(config.load({"ACME_DNS_PROVIDER": "ionos", "IONOS_API_KEY": DNS_KEY}),
+                            transport=fake.transport())
+    with account.open_client(settings, key, url) as client, dns:
+        order = client.new_order(names)
+        auths = [client.authorisation(a) for a in order.authorisations]
+        records = [(dns_name(a.name), client.dns_value(a.dns)) for a in auths]
+        for record in records:
+            dns.add(*record)
+        assert len(set(records)) == 2 and len(fake.values("_acme-challenge.dns.example.org")) == 2
+        for a in auths:
+            client.answer(a.dns)
+        for _ in range(60):
+            order = client.order(order.url)
+            if order.status != "pending":
+                break
+            time.sleep(0.5)
+        assert order.status == READY, order.problem
+        assert [dns.remove(*record) for record in records] == [1, 1]
+    assert json.dumps(fake.zones) == before
