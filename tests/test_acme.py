@@ -167,6 +167,7 @@ def test_key_names_stay_in_the_folder(tmp_path, bad):
 
 def test_delete_order_key(tmp_path):
     keys = KeyStore(str(tmp_path), SECRET)
+    keys.delete_order("1")                                     # no folder yet
     keys.create_order("1")
     keys.delete_order("1")
     keys.delete_order("1")
@@ -199,6 +200,9 @@ def test_folder_is_private_and_no_link(tmp_path):
     with pytest.raises(KeyStoreError) as exc:
         keys.order("1")
     assert exc.value.code == keystore.UNREADABLE
+    with pytest.raises(KeyStoreError) as exc:
+        keys.delete_order("1")
+    assert exc.value.code == keystore.UNWRITABLE and [f.name for f in other.iterdir()] == ["order-1.pem"]
 
 
 def test_only_a_plain_file_is_read(tmp_path):

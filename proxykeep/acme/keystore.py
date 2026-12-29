@@ -188,15 +188,24 @@ class KeyStore:
         """The key of an order that is rolled out, failed or given up, and any copy a stop in
         the middle of writing it left behind. Gone already is fine."""
         name = f"order-{order}"
-        path = self._path(name, ".pem")
+        file = self._path(name, ".pem").name
         try:
-            for left in [path, *self._dir.glob(f".{path.name}.*")]:
-                left.unlink(missing_ok=True)
-            if self._dir.exists():
-                self._sync(self._dir)
+            fd = os.open(self._dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        except FileNotFoundError:
+            return
         except OSError as exc:
             log.error("cannot delete the key %s (%s)", name, exc.strerror)
             raise KeyStoreError(UNWRITABLE, name) from None
+        try:
+            for left in os.listdir(fd):
+                if left == file or left.startswith(f".{file}."):
+                    os.unlink(left, dir_fd=fd)
+            os.fsync(fd)
+        except OSError as exc:
+            log.error("cannot delete the key %s (%s)", name, exc.strerror)
+            raise KeyStoreError(UNWRITABLE, name) from None
+        finally:
+            os.close(fd)
 
     # --- the account's address at the CA (no secret) ------------------------------------
 
