@@ -1074,7 +1074,9 @@ a TXT record, delete it again. The first provider is IONOS (`ACME_DNS_PROVIDER=i
   Deleting looks the record up by both and deletes what it finds by its id of that moment. So
   nothing is lost with a lost answer or a stop between "added" and "saved", and a record that
   such an answer left twice goes twice. Whoever adds must call `remove` for everything it
-  *tried* to add.
+  *tried* to add, and once more at the end of the order: a request can still take effect after
+  its caller gave up. Two orders that share an open authorisation share the record as well, so
+  part c runs one order at a time.
 - **The key can change every zone of the account** (IONOS has no narrower ones), so the code is
   the fence: every method refuses a name that does not start with `_acme-challenge.` and a value
   that is no such digest, before anything is sent. The calls that replace records (PATCH and PUT
@@ -1086,13 +1088,16 @@ a TXT record, delete it again. The first provider is IONOS (`ACME_DNS_PROVIDER=i
 - The wait before the CA is told to look is a fixed time (120 s worked in every measured order),
   not a look-up: the container's resolver is usually the internal one and says nothing about
   what the CA sees.
-- `proxykeep check` reads the zones; `proxykeep acme-dns-test <name>` adds two records with random
+- `proxykeep check` reads the zones (as soon as a provider is set); `proxykeep acme-dns-test <name>` adds two records with random
   values at one name, looks them up, deletes them and looks again.
 - **Tried 2026-12-29** with the stand-in in front of Pebble's DNS server: an order for a wildcard
   and its base name gets `ready` with the records the building block set. **Not measured yet:**
   the real API. It is written after the provider's OpenAPI description; `acme-dns-test` on a real
-  account is the measurement (does a record show at once, how is the content quoted, is a TTL
-  of 60 s taken).
+  account is the measurement (does a second value leave the first one alone, does a record show
+  at once, how is the content quoted, is a TTL of 60 s taken). The description warns that a
+  change "might conflict with active services" of the account, whose records are then
+  deactivated; nothing of IONOS is known to use `_acme-challenge` in a zone whose certificates
+  come over ACME.
 
 **Open:** what the CA does from 2027-03-15 (100 days) – whether the successor still comes 18
 days before the expiry.

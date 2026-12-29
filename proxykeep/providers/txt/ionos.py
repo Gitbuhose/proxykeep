@@ -5,15 +5,18 @@
 - GET  /v1/zones -> [{id, name, type}], type NATIVE or SLAVE
 - GET  /v1/zones/{id}?recordName=&recordType=TXT -> {id, name, type, records: [{id, name, type,
   content, disabled, ...}]}
-- POST /v1/zones/{id}/records with an *array* of records -> 201. Adds; what is there stays.
+- POST /v1/zones/{id}/records with an *array* of records -> 201
 - DELETE /v1/zones/{id}/records/{id} -> 200, or 404 RECORD_NOT_FOUND
 - Errors are arrays of {code, message}.
 
 Never used: PATCH /v1/zones/{id} (replaces all records of the same name and type) and PUT
 (replaces the whole zone).
 
-The content of a TXT record comes back in double quotes, so it is compared without them. The
-filter of the second request only makes the answer shorter; names, types and values are
+Not in the description, and to be measured on a real account with `proxykeep acme-dns-test`:
+that a POST leaves other values at the name alone, and how the content of a TXT record comes
+back (other clients of this API expect double quotes, so both spellings are taken).
+
+The filter of the second request only makes the answer shorter; names, types and values are
 compared here again before anything is deleted.
 """
 
@@ -26,7 +29,6 @@ import httpx
 
 from proxykeep.providers import (
     HTTP,
-    NOT_FOUND,
     PROTOCOL,
     TIMEOUT,
     UNREACHABLE,
@@ -120,7 +122,8 @@ class Ionos:
         data = self._json(f"/v1/zones/{zone.id}", params={"recordName": name, "recordType": "TXT"})
         if not isinstance(data, dict) or data.get("id") != zone.id:       # "nothing there" must be an answer
             raise TxtError(SYSTEM, PROTOCOL)
-        records = _objects(data.get("records") or [])
+        records = data.get("records")
+        records = [] if records is None else _objects(records)
         return [r for r in records if r.get("type") == "TXT" and _name(r) == name
                 and r.get("content") in (value, f'"{value}"')]
 
@@ -154,6 +157,6 @@ class Ionos:
             try:
                 self._call("DELETE", f"/v1/zones/{zone.id}/records/{record}")
             except TxtError as exc:
-                if exc.kind != NOT_FOUND:          # already gone
+                if exc.code != "RECORD_NOT_FOUND":      # already gone; any other 404 says nothing
                     raise
         return len(ids)

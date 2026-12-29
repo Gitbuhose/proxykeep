@@ -53,6 +53,7 @@ def test_settings(tmp_path):
 def test_longest_zone_wins():
     zones = [Zone("1", "example.org"), Zone("2", "lab.example.org"), Zone("3", "other-example.org")]
     find = lambda name: txt.find_zone(f"_acme-challenge.{name}", zones, "x").id           # noqa: E731
+    assert txt.find_zone(NAME, [*zones, Zone("4", NAME)], "x").id == "4"      # delegated: a zone of its own
     assert [find(n) for n in ("example.org", "a.example.org", "lab.example.org", "a.lab.example.org",
                               "xlab.example.org", "other-example.org")] == ["1", "1", "2", "2", "1", "3"]
     for name in ("example.net", "another-example.org", "org"):
@@ -200,6 +201,18 @@ def test_delete_again_after_a_lost_answer():
     assert fake.values(NAME) == []
 
 
+@pytest.mark.parametrize("answer", [error(404, "ZONE_NOT_FOUND"), httpx.Response(404, text="<html>"),
+                                    httpx.Response(404, json=[])])
+def test_only_record_not_found_means_gone(answer):
+    fake = FakeIonos()
+    with client(fake) as c:
+        c.add(NAME, ONE)
+        fake.hook = lambda r: answer if r.method == "DELETE" else None
+        with pytest.raises(TxtError) as exc:
+            c.remove(NAME, ONE)
+    assert exc.value.kind == "not_found" and fake.values(NAME) == [ONE]
+
+
 ZONE = next(iter(FakeIonos().zones))
 GOOD = {"id": "r-1", "name": NAME, "type": "TXT", "content": ONE}
 
@@ -217,7 +230,9 @@ def test_strange_zones(answer):
 
 
 @pytest.mark.parametrize("answer", [
-    [], None, {}, {"id": "another", "records": []}, {"id": ZONE, "records": {"a": 1}}, {"id": ZONE, "records": [1]},
+    [], None, {}, {"id": "another", "records": []}, {"id": ZONE, "records": {"a": 1}}, {"id": ZONE, "records": {}},
+    {"id": ZONE, "records": 0}, {"id": ZONE, "records": ""}, {"id": ZONE, "records": False},
+    {"id": ZONE, "records": [1]},
     {"id": ZONE, "records": [{**GOOD, "id": "r-1/../../zones"}]}, {"id": ZONE, "records": [{**GOOD, "id": None}]},
     {"id": ZONE, "records": [GOOD, {**GOOD, "id": "?"}]}])
 def test_strange_records(answer):
@@ -324,8 +339,33 @@ def test_command_dns_test_says_when_a_record_stays(run):
     assert code == 1 and out.count("FAIL") == 4 and "left at" in err
 
 
+@pytest.mark.parametrize("method,left", [("POST", 0), ("DELETE", 2)])
+def test_command_dns_test_interrupted(run, capsys, method, left):
+    """Ctrl-C while adding: cleaned up all the same. While cleaning up: it says where to look."""
+    seen = []
+
+    def hook(request):
+        if request.method == method:
+            seen.append(1)
+            if len(seen) == (2 if method == "POST" else 1):
+                raise KeyboardInterrupt
+    run.fake.hook = hook
+    with pytest.raises(KeyboardInterrupt):
+        run("acme-dns-test", "example.org")
+    assert len(run.fake.values(NAME)) == left and f"left at {NAME}" in capsys.readouterr().err
+
+
+def test_check_asks_a_provider_without_a_ca(run, monkeypatch):
+    monkeypatch.setenv("DNS_PROVIDER", "none")
+    code, out, _err = run("check")
+    assert code == 0 and "acme: not configured" in out and "OK       acme dns          IONOS answers, zones: 1" in out
+    monkeypatch.setenv("IONOS_API_KEY", "a.b")
+    code, out, _err = run("check")
+    assert code == 1 and "FAIL     acme dns          IONOS refuses the API key (HTTP 401)" in out
+
+
 def test_command_dns_test_needs_name_and_provider(run, monkeypatch):
-    for name in ("*.example.org", "example", "example.org/x"):
+    for name in ("*.example.org", "example", "example.org/x", "a." * 117 + "example.org"):
         assert run("acme-dns-test", name)[0] == 1
     monkeypatch.setenv("ACME_DNS_PROVIDER", "none")
     code, _out, err = run("acme-dns-test", "example.org")
@@ -333,7 +373,7 @@ def test_command_dns_test_needs_name_and_provider(run, monkeypatch):
     assert run.fake.calls == []
 
 
-def test_a_call_ends_in_time():
+def test_size_of_an_answer_is_limited():
     """The provider goes through the same limits as the others."""
     big = httpx.Response(200, content=b"[" + b" " * (17 * 1024 * 1024) + b"]")
     fake = FakeIonos()

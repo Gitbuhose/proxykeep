@@ -61,7 +61,9 @@ class TxtProvider(Protocol):
 
     def add(self, name: str, value: str) -> None:
         """Make sure the record is there; other values at the name stay. After an error it is
-        open whether it is: call `remove` for everything that was tried."""
+        open whether it is, and it may still appear later (a request that arrives after its
+        caller gave up): call `remove` for everything that was tried, and once more at the end
+        of the order."""
 
     def remove(self, name: str, value: str) -> int:
         """Delete every record with exactly this name and value; how many there were (0 is
@@ -75,9 +77,10 @@ def check_record(name: str, value: str) -> None:
 
 
 def find_zone(name: str, zones: list[Zone], system: str) -> Zone:
-    """The zone that holds a name: the longest one it ends with. If that one cannot be written
+    """The zone that holds a name: the longest one it ends with (or is). If that one cannot be written
     a shorter one is no help, the world would not see a record there."""
-    found = max((z for z in zones if name.endswith("." + z.name)), key=lambda z: len(z.name), default=None)
+    holds = [z for z in zones if name == z.name or name.endswith("." + z.name)]
+    found = max(holds, key=lambda z: len(z.name), default=None)
     if found is None or not found.writable:
         raise TxtError(system, NO_ZONE)
     return found

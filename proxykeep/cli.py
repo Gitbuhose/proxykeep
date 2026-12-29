@@ -163,14 +163,18 @@ def cmd_check(settings: config.Settings, _args) -> int:
         print("ssh: not configured (SSH_KEY_FILE)")
     if settings.acme_configured:
         from proxykeep.acme import account
-        from proxykeep.providers import txt
-        for c in account.check(settings) + txt.check(settings):
+        for c in account.check(settings):
             failed = failed or c.state == "fail"
             print(f"{c.state.upper():8} {c.area:4} {c.name:12} {tr.t('en', c.detail, **c.params)}")
     elif settings.acme_directory:
         print("acme: off (ACME_KEY_SECRET is not set)")
     else:
         print("acme: not configured (ACME_DIRECTORY)")
+    if settings.acme_configured or settings.acme_dns_provider != "none":
+        from proxykeep.providers import txt
+        for c in txt.check(settings):
+            failed = failed or c.state == "fail"
+            print(f"{c.state.upper():8} {c.area:4} {c.name:12} {tr.t('en', c.detail, **c.params)}")
     return 1 if failed else 0
 
 
@@ -211,21 +215,25 @@ def cmd_acme_dns_test(settings: config.Settings, args) -> int:
     from proxykeep.acme.client import dns_name
     from proxykeep.providers import txt
     name = args.name.strip().lower().rstrip(".")
-    if not config.DOMAIN_RE.fullmatch(name):
+    record = dns_name(name)
+    if not config.DOMAIN_RE.fullmatch(name) or len(record) > 253:
         print(f"error: {args.name!r} is not a domain name", file=sys.stderr)
         return 1
     provider = txt.open_provider(settings)
     if provider is None:
         raise config.ConfigError("set ACME_DNS_PROVIDER first")
-    record = dns_name(name)
     print(f"{provider.name}: two TXT records at {record}")
-    with provider:
-        if txt.trial(provider, record, print):
-            print("all deleted again")
-            return 0
-    print(f"error: not everything went well; look at the provider whether TXT records are left at {record}",
-          file=sys.stderr)
-    return 1
+    done = False
+    try:
+        with provider:
+            done = txt.trial(provider, record, print)
+    finally:                      # also after Ctrl-C in the middle of the clean-up
+        if not done:
+            print(f"error: not everything went well; look at the provider whether TXT records are left at {record}",
+                  file=sys.stderr)
+    if done:
+        print("all deleted again")
+    return 0 if done else 1
 
 
 COMMANDS = {
