@@ -81,10 +81,13 @@ def find_zone(name: str, zones: list[Zone], system: str) -> Zone:
     """The zone that holds a name: the longest one it ends with (or is). If that one cannot be written
     a shorter one is no help, the world would not see a record there."""
     holds = [z for z in zones if name == z.name or name.endswith("." + z.name)]
-    found = max(holds, key=lambda z: (len(z.name), z.writable), default=None)
-    if found is None or not found.writable:
+    longest = max((len(z.name) for z in holds), default=0)
+    found = [z for z in holds if len(z.name) == longest and z.writable]
+    if len(found) > 1:             # no guess: `remove` could look in the other one than `add`
+        raise TxtError(system, NO_ZONE, code="SEVERAL_ZONES")
+    if not found:
         raise TxtError(system, NO_ZONE)
-    return found
+    return found[0]
 
 
 def open_provider(settings: Settings, *, timeout: httpx.Timeout = WRITE_TIMEOUT,

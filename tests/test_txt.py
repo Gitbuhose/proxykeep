@@ -58,6 +58,9 @@ def test_longest_zone_wins():
                               "xlab.example.org", "other-example.org")] == ["1", "1", "2", "2", "1", "3"]
     twins = [Zone("5", "example.org", writable=False), Zone("6", "example.org")]
     assert [txt.find_zone(NAME, z, "x").id for z in (twins, twins[::-1])] == ["6", "6"]
+    with pytest.raises(TxtError) as exc:
+        txt.find_zone(NAME, [Zone("6", "example.org"), Zone("7", "example.org")], "x")
+    assert (exc.value.kind, exc.value.code) == (txt.NO_ZONE, "SEVERAL_ZONES")
     for name in ("example.net", "another-example.org", "org"):
         with pytest.raises(TxtError) as exc:
             find(name)
