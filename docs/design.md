@@ -1014,19 +1014,20 @@ lines over `cryptography` and `httpx`, and every call goes through the same limi
 NPM. This also answers the open question how the library deals with a finalise that is still
 `processing`: nothing waits inside the client, each method is one step.
 
-- A request is repeated only after `badNonce` (the CA has not looked at it then), at most five
-  times and not after 60 s. After a lost answer the order is read again. `finalize` refuses an order that is not
-  `ready` before anything is sent.
+- A request is repeated only after `badNonce` (the CA has not looked at it then), at most
+  five times and not after 60 s. After a lost answer the order is read again. `finalize`
+  refuses an order that is not `ready` before anything is sent.
 - Addresses named by the CA are used only over HTTPS; they may lie on another host than the
   directory. The CA's error text is foreign text: cleaned, cut to 300 characters.
-- The account is read with a POST-as-GET (Pebble refuses an update without changes, measured).
+- The account is read with a POST-as-GET (Pebble refuses an update without changes,
+  measured).
 - **Measured 2026-12-29 against Pebble v2.9.0** (test CA of Let's Encrypt, EAB required, one
   good nonce in ten refused): registration, the same account found again by its key, wrong
   and missing binding refused (403), a wildcard and its base name with two TXT values at one
   name, states `ready` → `processing` → `valid`, a second finalise refused with
-  `orderNotReady`, a wrong TXT value (`unauthorized`), a second order `ready` at
-  once because its authorisations are reused (such a one needs no challenge). It runs in the CI job `npm-live`. Not
-  measured yet: the same against a commercial CA.
+  `orderNotReady`, a wrong TXT value (`unauthorized`), a second order `ready` at once because
+  its authorisations are reused (such a one needs no challenge). It runs in the CI job
+  `npm-live`. Not measured yet: the same against a commercial CA.
 
 **Account.** `proxykeep acme-register --accept-terms`, once and by hand, because accepting
 the CA's terms is a person's decision; without the switch it prints their address and changes
@@ -1048,12 +1049,12 @@ Both are stored as files under `/data/acme/` (mode 600, PEM encrypted with a key
 configuration lives in `/data` itself). The password of each file comes from the secret *and
 the file's name* (HMAC-SHA256), so a file put in the place of another does not open. A key
 file is never overwritten: written beside its place, synced, then linked to its name (the
-file system of `/data` must know hard links). Links and anything but plain files are refused.
-The order key is RSA with 2048 bits, which the measured CA and every SSH receiver take. Never
-in the database (MySQL may run on another host), never in a log or an answer. The certificate
-key is deleted once the certificate is in NPM and pushed to every SSH target (or the order
-failed or was given up); NPM keeps its own copy anyway. Without `ACME_KEY_SECRET` stage 4
-stays off.
+file system of `/data` must know hard links). Links (also in place of the folder) and
+anything but plain files are refused. The order key is RSA with 2048 bits, which the measured
+CA and every SSH receiver take. Never in the database (MySQL may run on another host), never
+in a log or an answer. The certificate key is deleted once the certificate is in NPM and
+pushed to every SSH target (or the order failed or was given up); NPM keeps its own copy
+anyway. Without `ACME_KEY_SECRET` stage 4 stays off.
 
 **Credentials.** EAB key id and HMAC only for the registration, as secrets (`*_FILE`); the
 DNS provider's API key as a secret. The EAB values can be removed after the registration. A

@@ -196,6 +196,9 @@ def test_folder_is_private_and_no_link(tmp_path):
     with pytest.raises(KeyStoreError) as exc:
         keys.create_order("2")
     assert exc.value.code == keystore.UNWRITABLE and [f.name for f in other.iterdir()] == ["order-1.pem"]
+    with pytest.raises(KeyStoreError) as exc:
+        keys.order("1")
+    assert exc.value.code == keystore.UNREADABLE
 
 
 def test_only_a_plain_file_is_read(tmp_path):
@@ -204,10 +207,12 @@ def test_only_a_plain_file_is_read(tmp_path):
     folder = tmp_path / "acme"
     os.mkfifo(folder / "order-2.pem")
     (folder / "order-3.pem").symlink_to(folder / "order-1.pem")
+    (folder / "order-4.pem").mkdir()
+    before = len(os.listdir("/proc/self/fd"))
     codes = []
 
     def read():
-        for name in ("2", "3"):
+        for name in ("2", "3", "4", "4", "4"):
             try:
                 keys.order(name)
             except KeyStoreError as exc:
@@ -215,7 +220,8 @@ def test_only_a_plain_file_is_read(tmp_path):
     t = threading.Thread(target=read, daemon=True)             # would block on the pipe
     t.start()
     t.join(5)
-    assert codes == [keystore.UNREADABLE] * 2
+    assert codes == [keystore.UNREADABLE] * 5
+    assert len(os.listdir("/proc/self/fd")) == before          # none stays open
 
 
 def test_key_of_another_type_is_refused(tmp_path):
@@ -373,6 +379,48 @@ def test_known_account_may_be_answered_with_its_address_only(tmp_path):
     fake.hook = lambda m, p: httpx.Response(200, headers={"Location": f"{BASE}/account/0"}) \
         if p == "/new-account" else None
     assert c.find_account() == client.Account(f"{BASE}/account/0", "valid")
+
+
+@pytest.mark.parametrize("answer", [httpx.Response(200), httpx.Response(204)])
+def test_empty_answer_about_an_account_is_no_answer(tmp_path, answer):
+    fake, _keys, c = registered(tmp_path)
+    fake.hook = lambda m, p: answer if p.startswith("/account") else None
+    with pytest.raises(AcmeError) as exc:
+        c.read_account()
+    assert exc.value.kind == providers.PROTOCOL
+
+
+def test_ca_that_asks_for_the_binding_before_it_looks(tmp_path):
+    """After a stop between key and registration: the look-up must not end in a dead end."""
+    fake = FakeAcme()
+    fake.binding_first = True
+    s = settings(tmp_path)
+    account.store(s).create_account(DIRECTORY)
+    assert [c.detail for c in account.check(s, fake.transport())][1] == "detail.acme.no_account"
+    with pytest.raises(account.TermsNotAccepted):
+        account.register(s, accept_terms=False, transport=fake.transport())
+    assert account.register(s, accept_terms=True, transport=fake.transport()).created
+    assert not account.register(s, accept_terms=False, transport=fake.transport()).created
+
+
+def test_look_up_that_creates_an_account_is_an_error(tmp_path):
+    fake, _keys, c = registered(tmp_path)
+    fake.hook = lambda m, p: fake.answer(201, {"status": "valid"}, Location=f"{BASE}/account/9") \
+        if p == "/new-account" else None
+    with pytest.raises(AcmeError) as exc:
+        c.find_account()
+    assert exc.value.kind == providers.PROTOCOL
+
+
+def test_address_file_that_is_none_does_not_blame_the_key(tmp_path):
+    fake, _keys, _c = registered(tmp_path)
+    path = next((tmp_path / "acme").glob("*.json"))
+    path.unlink()
+    path.symlink_to(tmp_path / "nowhere")
+    s = settings(tmp_path)
+    assert [c.state for c in account.check(s, fake.transport())] == ["ok", "ok"]
+    account.register(s, accept_terms=False, transport=fake.transport())
+    assert path.is_file() and not path.is_symlink()
 
 
 def test_check_lines(tmp_path):

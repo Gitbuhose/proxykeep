@@ -49,6 +49,7 @@ class FakeAcme:
     def __init__(self, *, binding=True, processing_polls=2):
         self.binding = binding
         self.processing_polls = processing_polls
+        self.binding_first = False               # asks for the binding before it looks for the key
         self.terms = "https://ca.example.org/terms"
         self.nonces: set[str] = set()
         self.bad_nonces = 0                      # refuse this many good nonces
@@ -143,6 +144,8 @@ class FakeAcme:
         known = self.accounts.get(thumb)
         if known is not None:
             return self.answer(200, {"status": known["status"]}, Location=known["url"])
+        if self.binding_first and "externalAccountBinding" not in payload:
+            raise Refused(403, "externalAccountRequired", "a binding is needed")
         if payload.get("onlyReturnExisting"):
             raise Refused(400, "accountDoesNotExist", "no account for this key")
         assert payload["termsOfServiceAgreed"] is True

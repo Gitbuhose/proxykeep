@@ -10,6 +10,7 @@ next run finds the key and asks the CA for its account before it registers one.
 from __future__ import annotations
 
 import logging
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -66,7 +67,7 @@ def register(settings: Settings, *, accept_terms: bool, transport: httpx.BaseTra
                 client.use_key(key)
             eab = (settings.acme_eab_kid, mac_key(settings.acme_eab_hmac)) if settings.acme_eab_kid else None
             account = client.register(email=settings.acme_email, eab=eab)
-            log.info("ACME account registered at %s", directory)
+            log.info("ACME account registered at %s", urlsplit(directory).hostname)
     keys.save_account_url(directory, key, account.url)
     return account
 

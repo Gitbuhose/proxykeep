@@ -68,8 +68,8 @@ CHALLENGE_STATES = {PENDING, PROCESSING, VALID, INVALID}
 DNS_01 = "dns-01"
 
 # problem types the caller tells apart
-BAD_NONCE, NO_ACCOUNT, NOT_READY, SERVER_INTERNAL = (
-    "badNonce", "accountDoesNotExist", "orderNotReady", "serverInternal")
+BAD_NONCE, NO_ACCOUNT, NEEDS_BINDING, NOT_READY, SERVER_INTERNAL = (
+    "badNonce", "accountDoesNotExist", "externalAccountRequired", "orderNotReady", "serverInternal")
 
 
 @dataclass(frozen=True)
@@ -295,9 +295,11 @@ class AcmeClient:
                 _text(terms) or None, meta.get("externalAccountRequired") is True)
         return self._directory
 
-    def _account(self, resp: httpx.Response, url: str) -> Account:
-        # for a key it knows a CA may answer with nothing but the Location (RFC 8555 7.3.1)
-        status = _object(resp).get("status") if resp.content.strip() else VALID
+    def _account(self, resp: httpx.Response, url: str, *, bare: bool = False) -> Account:
+        # `bare`: for a key it knows a CA may answer newAccount with nothing but the Location
+        # (RFC 8555 7.3.1)
+        status = VALID if bare and resp.status_code in (200, 201) and not resp.content.strip() \
+            else _object(resp).get("status")
         if status not in (VALID, "deactivated", "revoked"):
             raise AcmeError(PROTOCOL, resp.status_code)
         return Account(url, status, resp.status_code == 201)
@@ -312,19 +314,22 @@ class AcmeClient:
         if eab is not None:
             payload["externalAccountBinding"] = jws.binding(self._key, url=url, kid=eab[0], mac=eab[1])
         resp = self._post(url, payload, with_key=True)
-        account = self._account(resp, checked_url(resp.headers.get("location")))
+        account = self._account(resp, checked_url(resp.headers.get("location")), bare=True)
         self.account = account.url
         return account
 
     def find_account(self) -> Account | None:
-        """The account of this key, or None; never creates one."""
+        """The account of this key, or None; never creates one. A CA that asks for the binding
+        first (not measured) does not know the key either: one it knows needs no binding."""
         try:
             resp = self._post(self.directory().new_account, {"onlyReturnExisting": True}, with_key=True)
         except AcmeError as exc:
-            if exc.type == NO_ACCOUNT:
+            if exc.type in (NO_ACCOUNT, NEEDS_BINDING):
                 return None
             raise
-        account = self._account(resp, checked_url(resp.headers.get("location")))
+        if resp.status_code != 200:            # 201: it made one although it was asked not to
+            raise AcmeError(PROTOCOL, resp.status_code)
+        account = self._account(resp, checked_url(resp.headers.get("location")), bare=True)
         self.account = account.url
         return account
 

@@ -122,19 +122,26 @@ class KeyStore:
         finally:
             os.close(fd)
 
-    @staticmethod
-    def _read(path: Path, name: str) -> bytes:
+    def _read(self, path: Path, name: str) -> bytes:
+        """A plain file in the folder itself: links are refused, a pipe would block without
+        O_NONBLOCK."""
+        fds: list[int] = []
+        data = b""
         try:
-            # a plain file only: a link is refused, a pipe would block without O_NONBLOCK
-            with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as fh:
-                if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
-                    raise KeyStoreError(UNREADABLE, name)
-                data = fh.read(MAX_FILE + 1)
+            fds.append(os.open(self._dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW))
+            fds.append(os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fds[0]))
+            if not stat.S_ISREG(os.fstat(fds[1]).st_mode):
+                raise KeyStoreError(UNREADABLE, name)
+            while len(data) <= MAX_FILE and (part := os.read(fds[1], MAX_FILE + 1)):
+                data += part
         except FileNotFoundError:
             raise KeyStoreError(MISSING, name) from None
         except OSError as exc:
             log.error("cannot read %s (%s)", path, exc.strerror)
             raise KeyStoreError(UNREADABLE, name) from None
+        finally:
+            for fd in fds:
+                os.close(fd)
         if len(data) > MAX_FILE:
             raise KeyStoreError(UNREADABLE, name)
         return data
@@ -204,11 +211,7 @@ class KeyStore:
         name = account_name(directory)
         try:
             data = json.loads(self._read(self._path(name, ".json"), name))
-        except KeyStoreError as exc:
-            if exc.code == MISSING:
-                return None
-            raise
-        except (ValueError, RecursionError):
+        except (KeyStoreError, ValueError, RecursionError):
             return None
         if not isinstance(data, dict) or (data.get("directory"), data.get("key")) != (directory, jws.thumbprint(key)):
             return None
