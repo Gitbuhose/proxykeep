@@ -98,9 +98,8 @@ The tools above are a list of known problems only; nothing is copied from them.
   Server-rendered pages with Bootstrap 5 and plain JavaScript shipped in the package
   (`static/vendor/`), no CDN, no Node, no build step. Image based on `python:3.15-slim`
   (decided 2026-12-03); tests run on 3.12 (the minimum) to 3.15, MySQL and live tests on 3.15.
-- **Why Python:** for stage 4, the `acme` library (from the certbot project) is an ACME
-  client that can be driven directly – create key and CSR yourself and wait ~25 minutes
-  for an order to finish, without certbot's fixed 90 s timeout.
+- **Why Python:** `cryptography` does the certificates, and an ACME client that waits for
+  hours, without certbot's fixed 90 s timeout, is a small thing to build on it (stage 4).
 - **Configuration through environment variables**, secrets optionally as `*_FILE`
   (Docker secrets); see `.env.example`. An empty secret file counts as "not set".
 - **Providers as building blocks:** an interface `DnsProvider` (`list`, `add`, `delete`,
@@ -962,10 +961,22 @@ general.
 3. The replaced files are kept once as `*.prev`; no history beyond that.
 4. Python 3.9 is the oldest version on a target (Debian 11).
 
-## Stage 4: ACME with EAB (draft 2026-12-09)
+## Stage 4: ACME with EAB (draft 2026-12-09, split 2026-12-29)
 
-_Draft, not built. Inputs: the known traps above, measured by hand on the maintainer's
-bought wildcard certificate._
+_Part a) built: `proxykeep/acme/` (`jws`, `client`, `keystore`, `account`). Inputs: the known
+traps below, measured by hand on a bought wildcard certificate._
+
+**Parts** (one pull request each, 2026-12-29):
+
+| | What | State |
+|---|---|---|
+| a | ACME client, account with EAB, encrypted keys, `proxykeep acme-register`, lines in `check` | built |
+| b | DNS building block for the TXT records, IONOS first | |
+| c | the order as a background job with table, timer and page; the result waits for a click | |
+| d | the roll-out without a person: upload, probe host, all hosts, SSH targets | |
+
+A release after c) already saves the manual work with the CA; d) follows once an order has
+gone through on a real installation.
 
 **Goal:** a certificate from a commercial CA's ACME server with external account binding is
 ordered, fetched and rolled out without a person – the same way as an upload today
@@ -988,6 +999,40 @@ certificate; otherwise it is kept as a hint ("re-issue with the old expiry") and
 is tried again some days later. Never more than one order in flight; at most one roll-out
 per result.
 
+**How much longer.** "Later" must mean something: the measured re-issue in the middle of the
+period ended one day after the old certificate, and rolling that out would switch every host
+for one day. So the result counts as a successor when it lives at least a week longer than the
+main certificate; in the last three days any gain counts.
+
+**Own client instead of the `acme` library (decided 2026-12-29).** The draft had certbot's
+library. It brings five more packages into the image: `requests` (follows redirects and proxy
+variables on its own terms, no limit for the size of an answer or the time of a whole call),
+`urllib3`, `josepy`, `pyRFC3339` and pyOpenSSL, which the image leaves out on purpose (it
+changes what asyncssh accepts as a host certificate, see stage 3b). What is needed – one
+account, ES256, HS256 for the binding, DNS-01, finalise once and ask for hours – is about 300
+lines over `cryptography` and `httpx`, and every call goes through the same limits as those to
+NPM. This also answers the open question how the library deals with a finalise that is still
+`processing`: nothing waits inside the client, each method is one step.
+
+- A request is repeated only after `badNonce` (the CA has not looked at it then), at most five
+  times. After a lost answer the order is read again. `finalize` refuses an order that is not
+  `ready` before anything is sent.
+- Addresses named by the CA are used only over HTTPS; they may lie on another host than the
+  directory. The CA's error text is foreign text: cleaned, cut to 300 characters.
+- The account is read with a POST-as-GET (Pebble refuses an update without changes, measured).
+- **Measured 2026-12-29 against Pebble v2.9.0** (test CA of Let's Encrypt, EAB required, one
+  good nonce in five refused): registration, the same account found again by its key, wrong
+  and missing binding refused (403), a wildcard and its base name with two TXT values at one
+  name, states `ready` → `processing` → `valid`, a second finalise refused with
+  `orderNotReady`, a wrong TXT value (`unauthorized`). It runs in the CI job `npm-live`. Not
+  measured yet: the same against a commercial CA.
+
+**Account.** `proxykeep acme-register --accept-terms`, once and by hand, because accepting the
+CA's terms is a person's decision; without the switch it prints their address and changes
+nothing. The key is on the disk before the CA hears of it and the account's address is saved
+after the CA's answer, so a stop in between is repaired by running it again: it asks the CA for
+the account of the key before it registers one. Another `ACME_DIRECTORY` gets a key of its own.
+
 **Keys (decided 2026-12-09).** Two private keys must outlive a request, which the rule
 "keys only in memory" of stages 2 and 3b does not allow:
 - the **ACME account key** – the EAB binding happens once, at registration;
@@ -997,13 +1042,16 @@ per result.
 Both are stored as files under `/data/acme/` (mode 600, PEM encrypted with a key derived
 from `ACME_KEY_SECRET` / `ACME_KEY_SECRET_FILE`, a Docker secret **outside** `/data`, so a
 copy of `/data` or of its backup holds no usable key; not derived from `APP_SECRET`, which
-without configuration lives in `/data` itself). Never in the database (MySQL may run on
+without configuration lives in `/data` itself). The password of each file comes from the secret
+*and the file's name* (HMAC-SHA256), so a file put in the place of another does not open. A key
+file is never overwritten: written beside its place, synced, then linked to its name. The order
+key is RSA with 2048 bits, which the measured CA and every SSH receiver take. Never in the database (MySQL may run on
 another host), never in a log or an answer. The certificate key is deleted once the
 certificate is in NPM and pushed to every SSH target (or the order failed or was given
 up); NPM keeps its own copy anyway. Without `ACME_KEY_SECRET` stage 4 stays off.
 
 **Credentials.** EAB key id and HMAC only for the registration, as secrets (`*_FILE`); the
-DNS provider's API key as a secret. A separate EAB credential for ProxyKeep is recommended
+DNS provider's API key as a secret. The EAB values can be removed after the registration. A separate EAB credential for ProxyKeep is recommended
 (not shared with another client).
 
 **Other tools.** ProxyKeep's switch lock does not reach other tools that change NPM's
@@ -1011,10 +1059,15 @@ hosts. An automatic roll-out must not run while somebody switches certificates e
 the documentation says so, and the switch reads the live state again before every host
 (as today).
 
-**Open:** the `acme` library's handling of a finalise that is still `processing` (measured
-only with scripts around it); the DNS provider building block for the first provider; what
-the CA does from 2027-03-15 (100 days) – whether the successor still comes 18 days before
-the expiry.
+**DNS (part b).** A building block of its own beside `DnsProvider` (which is about rewrites in
+the internal DNS server): find the zone of a name, add a TXT record, delete exactly the
+records ProxyKeep added, by their id. Several values at one name must be possible: a wildcard
+and its base share `_acme-challenge`. The first provider is IONOS. The wait before the CA is
+told to look is a fixed time (120 s worked in every measured order), not a look-up: the
+container's resolver is usually the internal one and says nothing about what the CA sees.
+
+**Open:** what the CA does from 2027-03-15 (100 days) – whether the successor still comes 18
+days before the expiry.
 
 ## Stages (each one is usable on its own)
 
@@ -1034,9 +1087,10 @@ the expiry.
    3b. **More targets over SSH:** push chain and key to registered hosts at upload time
    or from a form of its own, in the background; built.
    3c. **Easier SSH targets:** a setup block per target and a generic receiver; built.
-4. **ACME with EAB:** certificate via DNS-01 (`acme` library, DNS providers as building
-   blocks, one commercial CA first), rolled out automatically on a timer. Long completion
-   times (measured at a commercial CA: 25 min to hours) must work; drafted above.
+4. **ACME with EAB:** certificate via DNS-01 (DNS providers as building blocks, one
+   commercial CA first), rolled out automatically on a timer. Long completion times (measured
+   at a commercial CA: 25 min to hours) must work. In four parts, see above; part a (client,
+   account, keys) built.
 5. **LXC installation**, official: guide, systemd unit, update path, run once in CI in a
    Debian/Ubuntu container.
 6. *(optional)* more DNS providers, expiry warnings by webhook (Home Assistant, ntfy,

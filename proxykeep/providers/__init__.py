@@ -181,7 +181,10 @@ def _read_limited(client: httpx.Client, system: str, method: str, path: str, wat
     return httpx.Response(resp.status_code, headers=headers, content=b"".join(body), request=request)
 
 
-def _send(client: httpx.Client, system: str, method: str, path: str, **kw) -> tuple[httpx.Response, int]:
+def exchange(client: httpx.Client, system: str, method: str, path: str, **kw) -> tuple[httpx.Response, int]:
+    """Send a request and return (the answer, milliseconds), whatever its status: the size
+    limit, the deadline and the error kinds of the way there, nothing else. For a protocol
+    that says something with its error answers (ACME); everything else uses request_json."""
     start = time.monotonic()
     with _Watchdog(call_deadline(client.timeout.read or WRITE_TIMEOUT.read)) as watchdog:
         try:
@@ -196,7 +199,11 @@ def _send(client: httpx.Client, system: str, method: str, path: str, **kw) -> tu
             raise ProviderError(system, kind) from None
         except httpx.HTTPError:
             raise ProviderError(system, TIMEOUT if watchdog.fired else UNREACHABLE) from None
-    ms = int((time.monotonic() - start) * 1000)
+    return resp, int((time.monotonic() - start) * 1000)
+
+
+def _send(client: httpx.Client, system: str, method: str, path: str, **kw) -> tuple[httpx.Response, int]:
+    resp, ms = exchange(client, system, method, path, **kw)
     if resp.is_redirect:
         raise ProviderError(system, REDIRECT, resp.status_code)
     if resp.status_code == 401:
@@ -215,11 +222,16 @@ def _send(client: httpx.Client, system: str, method: str, path: str, **kw) -> tu
 def request_json(client: httpx.Client, system: str, method: str, path: str, **kw):
     """Send a request and return (decoded JSON, milliseconds). Errors never include the body."""
     resp, ms = _send(client, system, method, path, **kw)
+    return decode_json(resp, system), ms
+
+
+def decode_json(resp: httpx.Response, system: str):
+    """The JSON of an answer, or ProviderError PROTOCOL; never the body in the error."""
     raw = resp.content
     if raw.count(b",") + raw.count(b"{") + raw.count(b"[") > MAX_JSON_VALUES:
         raise ProviderError(system, PROTOCOL, resp.status_code)
     try:
-        return resp.json(), ms
+        return resp.json()
     except (ValueError, RecursionError):           # RecursionError: deeply nested JSON (measured)
         raise ProviderError(system, PROTOCOL, resp.status_code) from None
 

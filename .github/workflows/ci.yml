@@ -164,7 +164,20 @@ jobs:
         run: python tests_live/setup_npm.py
       - name: Prepare AdGuard Home (finish the set-up wizard)
         run: python tests_live/setup_adguard.py
-      - name: Tests against the real NPM and AdGuard Home (no test may be skipped)
+      - name: Fetch Pebble, the ACME test CA (v2.9.0, pinned by SHA-256; refresh by hand)
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/pebble" && cd "$RUNNER_TEMP/pebble"
+          base=https://github.com/letsencrypt/pebble/releases/download/v2.9.0
+          curl -fsSL --retry 3 -O "$base/pebble-linux-amd64.tar.gz" -O "$base/pebble-challtestsrv-linux-amd64.tar.gz"
+          sha256sum -c - <<'EOF'
+          ca8b055fb6caf44e48f8bdaf351a7c8a643d63efc88f40d70cc1444bce298c04  pebble-linux-amd64.tar.gz
+          5f59142f26e80378bc73fabd85b4de15c362595b211ccb4e85f6584421d19913  pebble-challtestsrv-linux-amd64.tar.gz
+          EOF
+          for f in *.tar.gz; do tar xzf "$f" --strip-components=3; done
+          chmod +x pebble pebble-challtestsrv        # the archives lack the bit (measured)
+          echo "PROXYKEEP_LIVE_PEBBLE=$PWD" >> "$GITHUB_ENV"
+      - name: Tests against the real NPM, AdGuard Home and Pebble (no test may be skipped)
         shell: bash
         run: |
           pytest -q -rs -s tests_live | tee live.log      # -s: the tests print what they measured

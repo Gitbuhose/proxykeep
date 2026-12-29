@@ -26,6 +26,10 @@ services:
       # SSH targets (README "SSH targets"): the key in secrets/ssh_key, then uncomment this
       # line, the one under "secrets:" of the service and the two at the end of the file.
       #SSH_KEY_FILE: /run/secrets/ssh_key
+      # ACME (in the making): the secret that encrypts its keys, and for the registration the
+      # HMAC key of the external account binding; uncomment as above.
+      #ACME_KEY_SECRET_FILE: /run/secrets/acme_key_secret
+      #ACME_EAB_HMAC_FILE: /run/secrets/acme_eab_hmac
     volumes:
       - proxykeep-data:/data
     secrets:
@@ -34,6 +38,8 @@ services:
       #- tls_cert
       #- tls_key
       #- ssh_key
+      #- acme_key_secret
+      #- acme_eab_hmac
     read_only: true
     tmpfs:
       - /tmp:size=16m        # RAM of the host: keep it small (ProxyKeep itself writes nothing there)
@@ -61,3 +67,7 @@ secrets:
   #  file: ./secrets/tls_key
   #ssh_key:
   #  file: ./secrets/ssh_key
+  #acme_key_secret:
+  #  file: ./secrets/acme_key_secret
+  #acme_eab_hmac:
+  #  file: ./secrets/acme_eab_hmac

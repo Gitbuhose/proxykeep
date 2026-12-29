@@ -753,5 +753,16 @@
   "overview.path.ok": "{count} intern ✓",
   "overview.path.check": "{count} prüfen",
   "overview.targets_current": "{current} von {total} haben das aktuelle Zertifikat",
-  "overview.targets_none": "Keine Ziele eingerichtet."
+  "overview.targets_none": "Keine Ziele eingerichtet.",
+  "detail.acme.directory": "Die CA antwortet",
+  "detail.acme.binding": "Die CA antwortet; sie verlangt eine Kontobindung (EAB)",
+  "detail.acme.no_account": "Noch kein Konto – ausführen: proxykeep acme-register",
+  "detail.acme.account": "Konto gültig",
+  "detail.acme.account_state": "Die CA hat das Konto geschlossen ({state})",
+  "detail.acme.refused": "Die CA hat abgelehnt ({type}): {detail}",
+  "detail.acme.key_missing": "Der Kontoschlüssel fehlt unter /data/acme",
+  "detail.acme.key_unreadable": "Der Kontoschlüssel unter /data/acme ist nicht lesbar (Besitzer 10001, Modus 600?) oder beschädigt",
+  "detail.acme.key_locked": "Der Kontoschlüssel lässt sich mit diesem ACME_KEY_SECRET nicht öffnen (seitdem geändert?)",
+  "detail.acme.key_exists": "Ein Kontoschlüssel ist schon da; den Befehl noch einmal ausführen",
+  "detail.acme.key_unwritable": "Der Kontoschlüssel lässt sich nicht unter /data/acme schreiben – darf Benutzer 10001 dort schreiben?"
 }
