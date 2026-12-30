@@ -320,7 +320,8 @@ proxy host in NPM, then `ADGUARD_URL=https://…`.
 Everything is set through environment variables; [`.env.example`](.env.example) lists
 them all with comments. Passwords can be given as files (`NPM_PASSWORD_FILE`,
 `ADGUARD_PASSWORD_FILE`, `DATABASE_PASSWORD_FILE`, `APP_SECRET_FILE`,
-`ADMIN_PASSWORD_HASH_FILE`, `ACME_KEY_SECRET_FILE`, `ACME_EAB_KID_FILE`, `ACME_EAB_HMAC_FILE`), which is how `compose.yaml` passes them in.
+`ADMIN_PASSWORD_HASH_FILE`, `ACME_KEY_SECRET_FILE`, `ACME_EAB_KID_FILE`, `ACME_EAB_HMAC_FILE`,
+`IONOS_API_KEY_FILE`), which is how `compose.yaml` passes them in.
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
@@ -328,7 +329,7 @@ them all with comments. Passwords can be given as files (`NPM_PASSWORD_FILE`,
 | `NPM_NETWORK` | – | only for `compose.npm.yaml`: the Docker network of the NPM container ([Where NPM runs](#where-npm-runs)) |
 | `NPM_TLS_VERIFY` | `true` | check NPM's certificate when `NPM_URL` is `https://` (system CAs plus `EXTRA_CA_FILE`) |
 | `NPM_TLS_PROBE` | host of `NPM_URL`, port 443 | where the TLS probe of a switch connects (`host:port`), or `off` |
-| `EXTRA_CA_FILE` | – | PEM file with your own CA(s), trusted besides the system CAs in the chain check and for HTTPS to NPM and AdGuard (certificates need key identifiers, as Python checks strictly; read at start) |
+| `EXTRA_CA_FILE` | – | PEM file with your own CA(s), trusted besides the system CAs in the chain check and for HTTPS to NPM, AdGuard and the ACME CA, not to the public DNS provider (certificates need key identifiers, as Python checks strictly; read at start) |
 | `ALLOWED_HOSTS` | – | comma-separated host names (or addresses) ProxyKeep answers to, `*.` allowed; others get 400. Loopback stays allowed for the health check |
 | `DNS_PROVIDER` | `adguard` | `adguard` or `none` |
 | `ADGUARD_URL`, `ADGUARD_USER` | – | AdGuard Home web interface and user |
@@ -344,10 +345,12 @@ them all with comments. Passwords can be given as files (`NPM_PASSWORD_FILE`,
 | `TLS_CERT_FILE`, `TLS_KEY_FILE` | – | serve HTTPS: certificate (PEM, may hold the chain) and its key (PEM, no password); both or neither |
 | `SSH_KEY_FILE` | – | Ed25519 private key without passphrase for [SSH targets](#ssh-targets), readable for user 10001; without it pushing over SSH is off |
 | `SSH_SOURCE` | – | address ProxyKeep connects from, as an SSH target sees it (behind Docker's NAT the Docker host's); several addresses or networks comma-separated; only for `from=` in the setup block |
-| `ACME_DIRECTORY` | – | directory URL of an ACME CA (`https://`); ACME is in the making, so far only the account (`proxykeep acme-register`) |
+| `ACME_DIRECTORY` | – | directory URL of an ACME CA (`https://`); ACME is in the making, so far the account (`proxykeep acme-register`) and the DNS provider |
 | `ACME_KEY_SECRET` | – | encrypts the ACME keys under `/data/acme` (at least 32 characters, not in the same backup as `/data`); without it ACME is off |
 | `ACME_EAB_KID`, `ACME_EAB_HMAC` | – | external account binding from the CA's customer account, only for the registration; both or neither |
 | `ACME_EMAIL` | – | contact address of the ACME account |
+| `ACME_DNS_PROVIDER` | `none` | who serves your public zone, for the TXT records that prove a domain to the CA: `ionos` or `none`. `proxykeep acme-dns-test example.org` adds two such records and deletes them again |
+| `IONOS_API_KEY` | – | API key for `ACME_DNS_PROVIDER=ionos`, as `<public prefix>.<secret>`; it can change every zone of the account |
 
 ### Database
 

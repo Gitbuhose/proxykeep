@@ -971,7 +971,7 @@ traps below, measured by hand on a bought wildcard certificate._
 | | What | State |
 |---|---|---|
 | a | ACME client, account with EAB, encrypted keys, `proxykeep acme-register`, lines in `check` | built |
-| b | DNS building block for the TXT records, IONOS first | |
+| b | DNS building block for the TXT records, IONOS first, `proxykeep acme-dns-test` | built |
 | c | the order as a background job with table, timer and page; the result waits for a click | |
 | d | the roll-out without a person: upload, probe host, all hosts, SSH targets | |
 
@@ -1065,12 +1065,39 @@ hosts. An automatic roll-out must not run while somebody switches certificates e
 the documentation says so, and the switch reads the live state again before every host
 (as today).
 
-**DNS (part b).** A building block of its own beside `DnsProvider` (which is about rewrites in
-the internal DNS server): find the zone of a name, add a TXT record, delete exactly the
-records ProxyKeep added, by their id. Several values at one name must be possible: a wildcard
-and its base share `_acme-challenge`. The first provider is IONOS. The wait before the CA is
-told to look is a fixed time (120 s worked in every measured order), not a look-up: the
-container's resolver is usually the internal one and says nothing about what the CA sees.
+**DNS (part b, built).** `proxykeep/providers/txt/`, a building block of its own beside
+`DnsProvider` (which is about rewrites in the internal DNS server): find the zone of a name, add
+a TXT record, delete it again. The first provider is IONOS (`ACME_DNS_PROVIDER=ionos`).
+
+- **A record is known by name and value, not by an id** (the draft wanted to keep the ids). The
+  value is a digest over the CA's random token and our key, so no foreign record can have it.
+  Deleting looks the record up by both and deletes what it finds by its id of that moment. So
+  nothing is lost with a lost answer or a stop between "added" and "saved", and a record that
+  such an answer left twice goes twice. Whoever adds must call `remove` for everything it
+  *tried* to add, and once more at the end of the order: a request can still take effect after
+  its caller gave up. Two orders that share an open authorisation share the record as well, so
+  part c runs one order at a time.
+- **The key can change every zone of the account** (IONOS has no narrower ones), so the code is
+  the fence: every method refuses a name that does not start with `_acme-challenge.` and a value
+  that is no such digest, before anything is sent. The calls that replace records (PATCH and PUT
+  on the zone) are not used; the stand-in fails on them.
+- Several values at one name are possible: a wildcard and its base share `_acme-challenge`.
+- The zone is the longest one the name ends with. If IONOS only mirrors it (`SLAVE`), that is
+  an error, not a reason to take a shorter one. An `_acme-challenge` that is a CNAME into
+  another zone is not followed.
+- The wait before the CA is told to look is a fixed time (120 s worked in every measured order),
+  not a look-up: the container's resolver is usually the internal one and says nothing about
+  what the CA sees.
+- `proxykeep check` reads the zones (as soon as a provider is set); `proxykeep acme-dns-test <name>` adds two records with random
+  values at one name, looks them up, deletes them and looks again.
+- **Tried 2026-12-29** with the stand-in in front of Pebble's DNS server: an order for a wildcard
+  and its base name gets `ready` with the records the building block set. **Not measured yet:**
+  the real API. It is written after the provider's OpenAPI description; `acme-dns-test` on a real
+  account is the measurement (does a second value leave the first one alone, does a record show
+  at once, how is the content quoted, is a TTL of 60 s taken). The description warns that a
+  change "might conflict with active services" of the account, whose records are then
+  deactivated; nothing of IONOS is known to use `_acme-challenge` in a zone whose certificates
+  come over ACME.
 
 **Open:** what the CA does from 2027-03-15 (100 days) – whether the successor still comes 18
 days before the expiry.
@@ -1095,8 +1122,8 @@ days before the expiry.
    3c. **Easier SSH targets:** a setup block per target and a generic receiver; built.
 4. **ACME with EAB:** certificate via DNS-01 (DNS providers as building blocks, one
    commercial CA first), rolled out automatically on a timer. Long completion times (measured
-   at a commercial CA: 25 min to hours) must work. In four parts, see above; part a (client,
-   account, keys) built.
+   at a commercial CA: 25 min to hours) must work. In four parts, see above; parts a (client,
+   account, keys) and b (TXT records at the DNS provider) built.
 5. **LXC installation**, official: guide, systemd unit, update path, run once in CI in a
    Debian/Ubuntu container.
 6. *(optional)* more DNS providers, expiry warnings by webhook (Home Assistant, ntfy,
@@ -1302,7 +1329,8 @@ real setup.
     sidestepped with them.
   - `ALLOWED_HOSTS` (optional) refuses foreign `Host` names (DNS rebinding); loopback and
     `LISTEN_HOST` stay allowed for the health check.
-  - `EXTRA_CA_FILE` also counts for HTTPS to NPM and AdGuard (system CAs plus the file;
+  - `EXTRA_CA_FILE` also counts for HTTPS to NPM, AdGuard and the ACME CA, not to the public
+    DNS provider, whose key is worth more than an own CA (system CAs plus the file;
     unreadable file → system CAs only, the check stays on). Since v0.1.0 also without the
     file the system store, not httpx's own bundle (certifi), which the chain check does
     not use (2026-12-08).

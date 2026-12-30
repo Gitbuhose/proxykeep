@@ -76,6 +76,7 @@
   "err.two_factor": "Konto verlangt Zwei-Faktor-Anmeldung – für den API-Benutzer abschalten",
   "err.redirect": "Umgeleitet (HTTP {status}) – die endgültige URL eintragen",
   "err.rate_limited": "Zu viele Versuche (HTTP {status}) – etwas warten, dann erneut versuchen (NPM: eine Minute)",
+  "err.no_zone": "Beim DNS-Anbieter gibt es für diesen Namen keine Zone, die sich ändern lässt",
   "error.forbidden": "Anfrage abgelehnt (Herkunft oder Formular-Token ungültig). Seite neu laden und noch einmal versuchen.",
   "error.login": "Benutzername oder Passwort falsch.",
   "error.wait": "Zu viele Fehlversuche. In {seconds} Sekunden noch einmal versuchen.",
@@ -764,5 +765,9 @@
   "detail.acme.key_unreadable": "Der Kontoschlüssel unter /data/acme ist nicht lesbar (Besitzer 10001, Modus 600?) oder beschädigt",
   "detail.acme.key_locked": "Der Kontoschlüssel lässt sich mit diesem ACME_KEY_SECRET nicht öffnen (seitdem geändert?)",
   "detail.acme.key_exists": "Ein Kontoschlüssel ist schon da; den Befehl noch einmal ausführen",
-  "detail.acme.key_unwritable": "Der Kontoschlüssel lässt sich nicht unter /data/acme schreiben – darf Benutzer 10001 dort schreiben?"
+  "detail.acme.key_unwritable": "Der Kontoschlüssel lässt sich nicht unter /data/acme schreiben – darf Benutzer 10001 dort schreiben?",
+  "detail.txt.none": "Nicht eingestellt (ACME_DNS_PROVIDER)",
+  "detail.txt.refused": "{provider} lehnt den API-Schlüssel ab (HTTP {status})",
+  "detail.txt.no_zones": "{provider} antwortet, aber es gibt keine Zone, die sich ändern lässt",
+  "detail.txt.zones": "{provider} antwortet, Zonen: {count}"
 }

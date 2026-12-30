@@ -30,6 +30,8 @@ services:
       # HMAC key of the external account binding; uncomment as above.
       #ACME_KEY_SECRET_FILE: /run/secrets/acme_key_secret
       #ACME_EAB_HMAC_FILE: /run/secrets/acme_eab_hmac
+      # API key of the DNS provider for the TXT records of an order (ACME_DNS_PROVIDER in .env)
+      #IONOS_API_KEY_FILE: /run/secrets/ionos_api_key
     volumes:
       - proxykeep-data:/data
     secrets:
@@ -40,6 +42,7 @@ services:
       #- ssh_key
       #- acme_key_secret
       #- acme_eab_hmac
+      #- ionos_api_key
     read_only: true
     tmpfs:
       - /tmp:size=16m        # RAM of the host: keep it small (ProxyKeep itself writes nothing there)
@@ -71,3 +74,5 @@ secrets:
   #  file: ./secrets/acme_key_secret
   #acme_eab_hmac:
   #  file: ./secrets/acme_eab_hmac
+  #ionos_api_key:
+  #  file: ./secrets/ionos_api_key

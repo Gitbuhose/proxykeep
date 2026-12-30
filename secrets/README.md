@@ -13,6 +13,7 @@ content. Git ignores everything here except this README.
 | `ssh_key` | SSH targets (lines in `compose.yaml`) | `SSH_KEY_FILE` |
 | `acme_key_secret` | ACME (lines in `compose.yaml`) | `ACME_KEY_SECRET_FILE` |
 | `acme_eab_hmac` | ACME, only to register the account | `ACME_EAB_HMAC_FILE` |
+| `ionos_api_key` | ACME with `ACME_DNS_PROVIDER=ionos` | `IONOS_API_KEY_FILE` |
 
 ```sh
 chmod 700 secrets
@@ -49,3 +50,7 @@ It must not lie in the same backup as `/data`, and without it these keys are los
 (umask 077; openssl rand -hex 32 > secrets/acme_key_secret)
 sudo chown 10001 secrets/acme_key_secret
 ```
+
+The IONOS API key is one line, `<public prefix>.<secret>`. It can change every zone of the
+account, so give it to the container user only as well:
+`chown 10001 secrets/ionos_api_key && chmod 600 secrets/ionos_api_key`.

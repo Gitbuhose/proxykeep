@@ -19,14 +19,16 @@ from dataclasses import dataclass, field
 from urllib.parse import urlsplit
 
 SECRET_NAMES = ("NPM_PASSWORD", "ADGUARD_PASSWORD", "DATABASE_PASSWORD", "APP_SECRET", "ADMIN_PASSWORD_HASH",
-                "ACME_KEY_SECRET", "ACME_EAB_KID", "ACME_EAB_HMAC")
+                "ACME_KEY_SECRET", "ACME_EAB_KID", "ACME_EAB_HMAC", "IONOS_API_KEY")
 DNS_PROVIDERS = ("adguard", "none")
+ACME_DNS_PROVIDERS = ("ionos", "none")
 DB_MIGRATE_MODES = ("auto", "off")
 COOKIE_SECURE_MODES = ("auto", "true", "false")
 HOST_RE = re.compile(r"^(\*\.)?[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?$")
 DOMAIN_RE = re.compile(r"^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$")
 EMAIL_RE = re.compile(r"[A-Za-z0-9._+-]{1,64}@[A-Za-z0-9.-]{1,253}")
 EAB_KID_RE = re.compile(r"[\x21-\x7e]{1,255}")              # RFC 8555, 7.3.4: an ASCII string
+API_KEY_RE = re.compile(r"[\x21-\x7e]{1,500}")            # goes into a header
 USER_RE = re.compile(r"^[A-Za-z0-9._@-]{1,64}$")
 
 
@@ -190,6 +192,8 @@ class Settings:
     acme_eab_kid: str | None = field(default=None, repr=False)      # external account binding, for
     acme_eab_hmac: str | None = field(default=None, repr=False)     # the registration only
     acme_key_secret: str | None = field(default=None, repr=False)   # encrypts the keys under /data/acme
+    acme_dns_provider: str = "none"    # who serves the public zone, for the TXT records of an order
+    ionos_api_key: str | None = field(default=None, repr=False)     # "prefix.secret"
     tz: str = "UTC"
 
     @property
@@ -315,6 +319,15 @@ def load(env: Mapping[str, str] | None = None) -> Settings:
         if mac_key(eab_hmac) is None:
             raise ConfigError("ACME_EAB_HMAC is not a base64url key as the CA shows it")
 
+    acme_dns = _choice(env, "ACME_DNS_PROVIDER", ACME_DNS_PROVIDERS, "none")
+    ionos_api_key = _secret(env, "IONOS_API_KEY")
+    if acme_dns == "ionos":
+        if ionos_api_key is None:
+            raise ConfigError("ACME_DNS_PROVIDER=ionos needs IONOS_API_KEY")
+        prefix, _, rest = ionos_api_key.partition(".")
+        if not API_KEY_RE.fullmatch(ionos_api_key) or not prefix or not rest:
+            raise ConfigError("IONOS_API_KEY must be the public prefix and the secret with a dot between them")
+
     return Settings(
         data_dir=data_dir,
         database_url=database_url,
@@ -351,5 +364,7 @@ def load(env: Mapping[str, str] | None = None) -> Settings:
         acme_eab_kid=eab_kid,
         acme_eab_hmac=eab_hmac,
         acme_key_secret=acme_key_secret,
+        acme_dns_provider=acme_dns,
+        ionos_api_key=ionos_api_key,
         tz=tz,
     )
