@@ -1,6 +1,6 @@
 {% extends "base.html" %}
 {% from "_macros.html" import order_status, order_error with context %}
-{% block head %}{% if running %}<meta http-equiv="refresh" content="15">{% endif %}{% endblock %}
+{% block head %}{% if running %}<meta http-equiv="refresh" content="15;url=/orders">{% endif %}{% endblock %}
 {% block title %}{{ t('orders.title') }}{% endblock %}
 {% block content %}
 <h1 class="h3 mb-2">{{ t('orders.title') }}</h1>

@@ -25,6 +25,7 @@ CREATE TABLE IF NOT EXISTS acme_order (
     records         TEXT NULL,
     records_at      DATETIME NULL,
     answered_at     DATETIME NULL,
+    handed_in_at    DATETIME NULL,
     removals        INTEGER NOT NULL,
     tries           INTEGER NOT NULL,
     next_at         DATETIME NULL,

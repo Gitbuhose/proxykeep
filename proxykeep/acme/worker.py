@@ -19,7 +19,7 @@ What the CA refuses in its own words ends the order. Everything else – no answ
 key, a locked account key – is tried again until the order is too old, and the page shows why.
 Once the request is handed in, a certificate may be on its way: from then on only the CA's
 verdict on the order itself ends it and with it the key, or a week without a result (two if the
-CA cannot be asked).
+CA cannot be asked), counted from the request.
 """
 
 from __future__ import annotations
@@ -48,7 +48,7 @@ LOCK = "acme"
 TICK = 15.0                                 # seconds between two looks at the table
 AUTO_EVERY = timedelta(hours=1)             # how often the main certificate's expiry is looked at
 MAX_AGE = timedelta(days=3)                 # an order that does not get as far as the request by then ends
-MAX_AGE_ISSUING = timedelta(days=7)         # one the CA may be issuing: the key goes with it
+MAX_AGE_ISSUING = timedelta(days=7)         # ... that the CA keeps `ready`; and how long it may issue
 MAX_AGE_SILENT = timedelta(days=14)         # ... if the CA could not say how far it is
 ABANDONED = timedelta(days=7)               # so long overdue: the container with the key is gone
 ANSWER_AGAIN = timedelta(minutes=10)        # a challenge still untouched: tell the CA once more
@@ -103,6 +103,13 @@ def _refused(exc: AcmeError) -> bool:
     return (exc.problem is not None and bool(exc.type) and exc.kind != RATE_LIMITED
             and exc.status is not None and 400 <= exc.status < 500
             and exc.type not in (client.BAD_NONCE, client.SERVER_INTERNAL, client.NOT_READY))
+
+
+def _too_long(o: Order, age: timedelta) -> Final:
+    params = {**o.params, "hours": int(age.total_seconds() // 3600)}
+    if o.error is not None:                           # the page says what it was waiting for
+        params["last"] = o.error
+    return Final("too_long", **params)
 
 
 def _words(problem: client.Problem | None) -> dict:
@@ -214,22 +221,16 @@ class Worker:
 
     def _step(self, o: Order, at: datetime) -> None:
         if o.status not in HANDED_IN and at - o.started_at > MAX_AGE:
-            self._give_up(o, MAX_AGE)
+            self._fail(o.id, _too_long(o, MAX_AGE))
             return
         self._ca_state = None
         self._try(o)
         o = self._fresh(o.id)
-        # the certificate may lie there ready: only the CA's own "not yet" ends an old order, not a
-        # look that failed
-        age = MAX_AGE_ISSUING if self._ca_state in (client.READY, client.PROCESSING) else MAX_AGE_SILENT
-        if o.status in HANDED_IN and at - o.started_at > age and o.next_at > self.now():
-            self._give_up(o, age)
-
-    def _give_up(self, o: Order, age: timedelta) -> None:
-        params = {**o.params, "hours": int(age.total_seconds() // 3600)}
-        if o.error is not None:                       # the page says what it was waiting for
-            params["last"] = o.error
-        self._fail(o.id, Final("too_long", **params))
+        # the certificate may lie there ready: only the CA's own "not yet" ends the wait after a
+        # week, not a look that failed. The time runs from the last time the request was sent.
+        age = MAX_AGE_ISSUING if self._ca_state == client.PROCESSING else MAX_AGE_SILENT
+        if o.status in HANDED_IN and at - (o.handed_in_at or o.started_at) > age:
+            self._fail(o.id, _too_long(o, age))
 
     def _try(self, o: Order) -> None:
         try:
@@ -322,6 +323,8 @@ class Worker:
             if order.status == client.PENDING:
                 self._authorise(ca, o, order)
             elif order.status == client.READY:
+                if self.now() - o.started_at > MAX_AGE_ISSUING:   # it has no request, so nothing is lost
+                    raise _too_long(o, MAX_AGE_ISSUING)
                 self._finalise(ca, keys, o, order)
             elif order.status == client.PROCESSING:
                 self._poll(o, orders.ISSUING, ISSUE_FIRST, order.retry_after)
@@ -427,6 +430,7 @@ class Worker:
                 log.warning("ACME order %d: TXT records not deleted yet (%s)", o.id, exc)
         csr = keystore.csr_der(self._order_key(keys, o), o.names)
         self._beat()
+        o = orders.save(self._engine, o, self.now(), handed_in_at=self.now())
         try:
             done = ca.finalize(order, csr)
         except AcmeError as exc:
@@ -474,31 +478,38 @@ class Worker:
                     provider.remove(name, value)
 
     def _clean(self, o: Order, at: datetime) -> None:
-        """Key and TXT records of an order that ended, until nothing is left."""
-        key_gone = False
-        try:
-            if o.status != orders.FETCHED and (o.key_until is None or o.key_until <= at):
+        """Key and TXT records of an order that ended, until nothing is left. A problem with one
+        does not hold up the other."""
+        key_gone, given_up, problems = False, False, []
+        values: dict = {}
+        if o.status != orders.FETCHED and (o.key_until is None or o.key_until <= at):
+            try:
                 account.store(self._settings).delete_order(str(o.id))
                 key_gone = True
-            if o.records:
+            except Exception as exc:  # noqa: BLE001 - one row that cannot be cleaned must not block the others
+                problems.append(exc)
+        if o.records:
+            try:
                 self._remove_records(o)
-        except LockLost:
-            raise
-        except Exception as exc:  # noqa: BLE001 - one row that cannot be cleaned must not block the others
+                values = {"removals": 1} if o.removals < 1 else {"records": ()}
+            except LockLost:
+                raise
+            except Exception as exc:  # noqa: BLE001 - as above
+                given_up = (isinstance(exc, TxtError) and not problems
+                            and at - (o.finished_at or o.started_at) > CLEAN_AGE)
+                problems.append(exc)
+        for exc in problems:
             if not isinstance(exc, (TxtError, KeyStoreError)):
-                log.exception("order %d: unexpected error", o.id)
-            give_up = at - (o.finished_at or o.started_at) > CLEAN_AGE and isinstance(exc, TxtError)
-            wait = min(CLEAN_MAX, timedelta(minutes=2 ** min(o.tries, 10)))
-            later = o.key_until if o.key_until is not None and o.key_until > at else None
-            orders.save(self._engine, o, at, tries=o.tries + 1, next_at=later if give_up else at + wait,
-                        key_gone=key_gone)
-            log.warning("ACME order %d: cleaning up failed (%s)%s", o.id, exc, "; given up" if give_up else "")
-            return
-        if o.records and o.removals < 1:
-            orders.save(self._engine, o, at, removals=1, tries=0, next_at=at + SECOND_REMOVAL, key_gone=key_gone)
-            return
-        until = None if key_gone or o.status == orders.FETCHED else o.key_until
-        orders.save(self._engine, o, at, records=(), tries=0, next_at=until, key_gone=key_gone)
+                log.error("order %d: unexpected error", o.id, exc_info=exc)
+            log.warning("ACME order %d: cleaning up failed (%s)%s", o.id, exc, "; given up" if given_up else "")
+        if "removals" in values:
+            next_at = at + SECOND_REMOVAL
+        elif problems and not given_up:
+            next_at = at + min(CLEAN_MAX, timedelta(minutes=2 ** min(o.tries, 10)))
+        else:
+            next_at = None if key_gone or o.status == orders.FETCHED else o.key_until
+        orders.save(self._engine, o, at, tries=o.tries + 1 if problems else 0, next_at=next_at, key_gone=key_gone,
+                    **values)
 
     # --- by itself ------------------------------------------------------------------------
 

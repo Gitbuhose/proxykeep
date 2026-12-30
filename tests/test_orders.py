@@ -358,7 +358,7 @@ def test_given_up_after_a_week_of_issuing(site):
     i = site.start()
     site.ca.processing_polls = 10 ** 6
     site.drive(i, "issuing")
-    begun = site.get(i).started_at
+    begun = site.get(i).handed_in_at
     o = site.drive(i, "failed", steps=800)
     assert (o.error, o.params) == ("too_long", {"hours": 168})
     assert timedelta(days=7) < site.at - begun < timedelta(days=7, minutes=16)
@@ -407,24 +407,47 @@ def test_silent_ca_is_given_up_after_two_weeks(site):
     site.drive(i, "issuing")
     site.ca.hook = lambda m, p: httpx.Response(503)
     o = site.drive(i, "failed", steps=1500)
-    assert o.params["hours"] == 14 * 24 and site.at - o.started_at < timedelta(days=14, minutes=16)
+    assert o.params["hours"] == 14 * 24
+    assert timedelta(days=14) < site.at - o.handed_in_at < timedelta(days=14, minutes=16)
 
 
-def test_old_order_that_makes_progress_goes_on(site):
-    """Eight days old, and only now the CA takes the request."""
+@pytest.mark.parametrize("lost", [False, True])
+def test_late_request_gets_its_full_time(site, lost):
+    """Handed in when the order is almost seven days old, with or without an answer: the time
+    for the certificate starts there."""
+    i = site.start()
+    site.ca.orders.append({"n": 0, "status": "processing"})
+    site.drive(i, "ready")
+    begun, site.ca.processing_polls = site.at, 10 ** 6
+    site.at += timedelta(days=6, hours=23)
+    site.ca.orders[0]["status"] = "valid"
+    if lost:
+        real = site.ca.finalize
+
+        def answer(order, payload):
+            real(order, payload)
+            return httpx.Response(504)
+        site.ca.finalize = answer
+    o = site.tick(i)
+    assert o.status == ("ready" if lost else "issuing") and o.handed_in_at == site.at
+    while site.at - begun < timedelta(days=13):
+        o = site.tick(i)
+        assert o.status == "issuing" and site.keys()
+    site.ca.processing_polls = 0
+    assert site.drive(i, "fetched")
+
+
+def test_order_the_ca_keeps_ready_for_a_week(site):
+    """It never took the request: given up without sending one more."""
     i = site.start()
     site.ca.orders.append({"n": 0, "status": "processing"})
     site.drive(i, "ready")
     site.at += timedelta(days=8)
     site.ca.orders[0]["status"] = "valid"
-    real = site.ca.finalize
-
-    def at_once(order, payload):
-        real(order, payload)
-        order["status"] = "valid"
-        return site.ca.answer(200, site.ca.show(order))
-    site.ca.finalize = at_once
-    assert site.tick(i).status == "fetched"
+    count = sum("finalize" in x for x in site.ca.calls)
+    o = site.tick(i)
+    assert (o.status, o.params["hours"], o.params["last"]) == ("failed", 168, "busy")
+    assert sum("finalize" in x for x in site.ca.calls) == count
 
 
 def test_order_the_ca_declares_invalid_while_issuing(site):
@@ -857,10 +880,28 @@ def test_key_that_cannot_be_deleted_is_never_given_up(site, monkeypatch):
     def no(self, order):
         raise KeyStoreError("unwritable", order)
     monkeypatch.setattr(KeyStore, "delete_order", no)
+    site.c.get("/lang/en")
+    assert "could not be deleted" not in site.c.get("/").text
+    while site.at < site.get(i).finished_at + timedelta(days=9):
+        assert site.tick(i).next_at is not None
+    assert site.get(i).records == () and site.dns.values(RECORD) == []         # these go all the same
+    monkeypatch.setattr(orders, "now", lambda conn: site.at)
+    assert f"The key of order {i} could not be deleted" in site.c.get("/").text
+    monkeypatch.undo()
+    assert site.settle(i).key_gone and site.keys() == []
+
+
+def test_records_given_up_do_not_give_up_the_key(site, monkeypatch):
+    i = site.start()
+    site.tick(i)
+    site.end(i)
+    monkeypatch.setattr(KeyStore, "delete_order", lambda self, order: 1 / 0)
+    site.dns.hook = lambda r: error(500, "X")
     while site.at < site.get(i).finished_at + timedelta(days=9):
         assert site.tick(i).next_at is not None
     monkeypatch.undo()
-    assert site.settle(i).key_gone and site.keys() == []
+    o = site.settle(i)
+    assert o.key_gone and o.records_left and site.keys() == []
 
 
 def test_click_on_an_old_page_throws_nothing_away(site):
@@ -1103,6 +1144,19 @@ def test_second_click_uploads_nothing(site):
     assert r.headers["location"] == f"/orders/{i}" and len(site.npm.certs) == count + 1
 
 
+def test_second_click_during_the_upload(site):
+    """And a page that is the answer to a click reloads its own address, not the form's."""
+    i = fetched(site)
+    tok = token(site.c.get(f"/orders/{i}").text, f"/orders/{i}/upload")
+    orders.save(site.engine, site.get(i), site.at, status="uploading", next_at=site.at + timedelta(minutes=5))
+    r = site.c.post(f"/orders/{i}/upload", data={"csrf_token": tok, "name": ""})
+    assert (r.status_code, r.headers["location"]) == (303, f"/orders/{i}")
+    assert f'content="10;url=/orders/{i}"' in site.c.get(f"/orders/{i}").text
+    site.tick(i)
+    site.start()
+    assert 'content="15;url=/orders"' in site.post("/orders/new", page="/orders").text
+
+
 def test_failed_upload_keeps_the_certificate(site):
     i = fetched(site)
     from proxykeep.providers.npm import NpmClient
@@ -1190,11 +1244,15 @@ def test_chain_without_a_root_is_said_before_the_click(make):
     assert r.status_code == 400 and "was not uploaded" in r.text and site.get(i).status == "fetched"
 
 
-def test_reissue_is_marked(site):
+@pytest.mark.parametrize("days", [20, 0])
+def test_reissue_is_marked(make, days):
+    site = make({"ACME_RENEW_DAYS": str(days)})
+    site.c.get("/lang/en")
     main_ends_in(site, 60)
     site.ca.days = 61
     page = site.c.get(f"/orders/{fetched(site)}").text
     assert 'id="order-shorter"' in page and 'id="order-upload"' in page
+    assert ("next automatic order" in page) is (days > 0)
     main_ends_in(site, 30)
     assert 'id="order-shorter"' not in site.c.get("/orders/1").text
 

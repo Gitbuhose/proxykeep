@@ -1022,12 +1022,14 @@ click). It runs only with `ACME_DIRECTORY` and `ACME_KEY_SECRET` set. States:
   words, but only until the CSR is handed in. From then on a certificate may be on its way, and
   the key with it is worth money: a refused question, another CA in the settings or an
   unreadable answer only waits; the CA's verdict on the order itself ends it. Given up after
-  three days; once the CSR is handed in after seven, and only if the CA itself says "not yet"
-  (after fourteen if it cannot be asked).
+  three days; an order the CA keeps `ready` after seven (it has no request, nothing is lost); and
+  seven days after the last hand-in if the CA itself says "still processing", fourteen if it
+  cannot be asked.
 - A challenge the CA leaves untouched for ten minutes is answered again.
 - **Cleaning up:** the records go once the CA has checked, and again 10 minutes after the end
   (a write whose answer was lost may arrive late), except values the running order needs as
-  well. If the DNS provider refuses for a week, the page names what is left. The key goes when
+  well. If the DNS provider refuses for a week, the page names what is left; a key
+  that cannot be deleted is tried on and on, with a warning on the overview. The key goes when
   an order failed, was stopped or discarded; after the upload it stays for the SSH targets, at
   most seven days, and only if there is a target and an SSH key. A result nobody takes keeps its
   key until a later automatic order replaces it (only a re-issue is ever replaced).

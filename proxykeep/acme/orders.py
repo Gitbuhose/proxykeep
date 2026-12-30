@@ -56,6 +56,7 @@ class Order:
     records: tuple[tuple[str, str], ...]
     records_at: datetime | None
     answered_at: datetime | None
+    handed_in_at: datetime | None
     removals: int
     tries: int
     next_at: datetime | None
@@ -88,6 +89,11 @@ class Order:
         """TXT records may be left at the DNS provider and nobody tries to delete them any more."""
         return bool(self.records) and self.next_at is None
 
+    def key_left(self, at: datetime) -> bool:
+        """The key should be deleted by now, and that failed several times."""
+        return (self.status in (UPLOADED, DISCARDED, FAILED, STOPPED) and not self.key_gone and self.tries >= 5
+                and (self.key_until or self.finished_at or self.started_at) < at)
+
     def overdue(self, at: datetime, by: timedelta) -> bool:
         """The background job should have looked long ago: the container with the key is off or gone."""
         return self.next_at is not None and at - self.next_at > by
@@ -112,8 +118,8 @@ def _records(text: str | None) -> tuple[tuple[str, str], ...]:
 def _order(row) -> Order:
     m = dict(row._mapping)
     del m["open_slot"]
-    for name in ("records_at", "answered_at", "next_at", "not_after", "key_until", "started_at", "updated_at",
-                 "finished_at"):
+    for name in ("records_at", "answered_at", "handed_in_at", "next_at", "not_after", "key_until", "started_at",
+                 "updated_at", "finished_at"):
         m[name] = _utc(m[name])
     return Order(**{**m, "names": tuple(n for n in m["names"].split(",") if n), "records": _records(m["records"]),
                     "params": _params(m["params"]), "automatic": bool(m["automatic"]), "key_gone": bool(m["key_gone"])})

@@ -1241,7 +1241,7 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
             "elsewhere": elsewhere, "clicked": clicked, "action": action, "pushed": pushed,
             "targets": targets, "ssh_key": key, "ca": ca_name(order.directory),
             "name": name if name is not None else (upload.default_name(info) if info else ""),
-            "wait": settings.acme_dns_wait, "can": order_can(order),
+            "wait": settings.acme_dns_wait, "can": order_can(order), "replaced": settings.acme_renew_days > 0,
             "ticked": ticked if ticked is not None else {r.id for r in targets if r.push_default}},
             sess=sess, status=status)
 
@@ -1327,7 +1327,8 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
         order = find_order(order_id)
         if order is None:
             return not_found(request)
-        if order.status == acme_orders.UPLOADED and order.key_until <= state.worker.now():
+        if order.status == acme_orders.UPLOADING or (
+                order.status == acme_orders.UPLOADED and order.key_until <= state.worker.now()):
             return redirect(f"/orders/{order.id}")       # a second click on the way into NPM
         ticked, name = ticked_ids(data), upload.clean_name(data.get("name", ""))[:upload.MAX_NAME * 2]
         if not order.has_key:
@@ -1400,6 +1401,7 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
         found = []
         for i, o in enumerate(rows):
             link, params = f"/orders/{o.id}", {"id": o.id}
+            fresh = o.running or at - (o.finished_at or o.started_at) < timedelta(days=30)
             late = o.overdue(at, timedelta(hours=2))         # longer than any pause of the job
             if o.running and late:
                 found.append(inventory.Finding("warn", "order_stuck", params, link))
@@ -1410,8 +1412,10 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
                 found.append(inventory.Finding("info", "order_fetched", {**params, "until": o.not_after}, link))
             elif o.status == acme_orders.FAILED and i == 0:
                 found.append(inventory.Finding("warn", "order_failed", params, link))
-            if o.records_left or (o.records and late and not o.running):
+            if fresh and (o.records_left or (o.records and late and not o.running)):
                 found.append(inventory.Finding("warn", "order_records", params, link))
+            if fresh and o.key_left(at):
+                found.append(inventory.Finding("warn", "order_key", params, link))
         return found
 
     # --- certificate switch (stage 2) ------------------------------------------------------

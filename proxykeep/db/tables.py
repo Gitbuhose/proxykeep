@@ -173,6 +173,7 @@ acme_order = Table(
     Column("records", Text, nullable=True),                  # JSON [[name, value]]: TXT records to delete
     Column("records_at", DateTime, nullable=True),           # when all of them were set
     Column("answered_at", DateTime, nullable=True),          # when the CA was told to look
+    Column("handed_in_at", DateTime, nullable=True),         # when the request (CSR) was last sent
     Column("removals", Integer, nullable=False),
     Column("tries", Integer, nullable=False),
     Column("next_at", DateTime, nullable=True),              # when the background job looks again

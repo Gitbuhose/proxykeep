@@ -1,6 +1,6 @@
 {% extends "base.html" %}
 {% from "_macros.html" import order_status, order_error, problems, hints, action_msg, push_summary, target_boxes with context %}
-{% block head %}{% if o.running or o.status == 'uploading' %}<meta http-equiv="refresh" content="10">{% endif %}{% endblock %}
+{% block head %}{% if o.running or o.status == 'uploading' %}<meta http-equiv="refresh" content="10;url=/orders/{{ o.id }}">{% endif %}{% endblock %}
 {% block title %}{{ t('order.title', id=o.id) }}{% endblock %}
 {% block content %}
 <h1 class="h3 mb-2">{{ t('order.title', id=o.id) }}</h1>
@@ -40,7 +40,7 @@
 </div>
 {% endif %}
 {% if longer is sameas false %}
-<div class="alert alert-warning py-2" role="status" id="order-shorter">{{ t('order.not_longer', end=fmt_date(main_ends)) }}</div>
+<div class="alert alert-warning py-2" role="status" id="order-shorter">{{ t('order.not_longer', end=fmt_date(main_ends)) }}{% if replaced %} {{ t('order.replaced') }}{% endif %}</div>
 {% endif %}
 {% if checked and checked.hints and o.status == 'fetched' %}
 <div class="alert alert-info py-2" role="status" id="upload-hints">
