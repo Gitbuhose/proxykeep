@@ -7,10 +7,10 @@ status is for the reader; what happens next follows from the CA's own state of t
 from `records_at`/`answered_at`, so a restart at any point goes on where it stopped. Then it
 is `fetched` (the certificate waits for a click), `uploading`, `uploaded`, `discarded`, or it
 ended as `failed` or `stopped`. `next_at` is the one thing the background job looks for; rows
-that ended keep one until TXT records and key are gone (`tidy`).
+that ended keep one until TXT records and key are gone.
 
-Every change names the status it expects (`save`): a person's click and the background job
-cannot overwrite each other.
+Every change counts `version` up and expects the one it has read (`save`): a person's click and
+the background job cannot overwrite each other.
 """
 
 from __future__ import annotations
@@ -41,7 +41,7 @@ MAX_CERTIFICATE = 60_000               # characters: what a MySQL TEXT column ho
 
 
 class Gone(RuntimeError):
-    """The row is not in the status the caller saw: somebody else changed it."""
+    """The row is not the one the caller read: somebody else changed it."""
 
 
 @dataclass(frozen=True)
@@ -70,7 +70,9 @@ class Order:
     started_at: datetime
     updated_at: datetime
     finished_at: datetime | None
-    tidy: bool
+    key_gone: bool
+    store: str
+    version: int
 
     @property
     def running(self) -> bool:
@@ -79,7 +81,7 @@ class Order:
     @property
     def has_key(self) -> bool:
         """The certificate's key is still under /data/acme (as far as the log knows)."""
-        return self.status in (FETCHED, UPLOADED) and not self.tidy
+        return self.status in (FETCHED, UPLOADED) and not self.key_gone
 
     @property
     def records_left(self) -> bool:
@@ -110,7 +112,7 @@ def _order(row) -> Order:
                  "finished_at"):
         m[name] = _utc(m[name])
     return Order(**{**m, "names": tuple(n for n in m["names"].split(",") if n), "records": _records(m["records"]),
-                    "params": _params(m["params"]), "automatic": bool(m["automatic"]), "tidy": bool(m["tidy"])})
+                    "params": _params(m["params"]), "automatic": bool(m["automatic"]), "key_gone": bool(m["key_gone"])})
 
 
 def now(conn: Connection) -> datetime:
@@ -119,8 +121,8 @@ def now(conn: Connection) -> datetime:
 
 # --- writing -----------------------------------------------------------------------------------
 
-def start(engine: Engine, *, names: tuple[str, ...], directory: str, actor: str, automatic: bool = False,
-          at: datetime | None = None) -> int | None:
+def start(engine: Engine, *, names: tuple[str, ...], directory: str, store: str, actor: str,
+          automatic: bool = False, at: datetime | None = None) -> int | None:
     """A new order, or None if one is running (the unique `open_slot` decides, also between
     two containers)."""
     try:
@@ -129,15 +131,15 @@ def start(engine: Engine, *, names: tuple[str, ...], directory: str, actor: str,
             return conn.execute(insert(acme_order).values(
                 open_slot=1, names=",".join(names), directory=directory, actor=actor[:64], automatic=automatic,
                 status=NEW, removals=0, tries=0, next_at=at, started_at=at, updated_at=at,
-                tidy=False)).inserted_primary_key[0]
+                key_gone=False, store=store, version=0)).inserted_primary_key[0]
     except IntegrityError:
         return None
 
 
 def save(engine: Engine, order: Order, at: datetime, **values) -> Order:
-    """Write `values` if the row still has the status (and is as untidy) as `order`; returns the
-    new state, raises Gone otherwise. `records` is a tuple of pairs, `params` a dict."""
-    new = replace(order, updated_at=at, **values)
+    """Write `values` if nobody has changed the row since `order` was read; returns the new
+    state, raises Gone otherwise. `records` is a tuple of pairs, `params` a dict."""
+    new = replace(order, updated_at=at, version=order.version + 1, **values)
     row = {k: _naive(v) if isinstance(v, datetime) else v for k, v in values.items()}
     if "records" in row:
         row["records"] = json.dumps(row["records"], separators=(",", ":")) if row["records"] else None
@@ -145,10 +147,10 @@ def save(engine: Engine, order: Order, at: datetime, **values) -> Order:
         row["params"] = _dump(row["params"])
     with engine.begin() as conn:
         done = conn.execute(update(acme_order).where(and_(
-            acme_order.c.id == order.id, acme_order.c.status == order.status, acme_order.c.tidy.is_(order.tidy)))
-            .values(**row, updated_at=_naive(at), open_slot=1 if new.running else None)).rowcount
+            acme_order.c.id == order.id, acme_order.c.version == order.version))
+            .values(**row, version=new.version, updated_at=_naive(at), open_slot=1 if new.running else None)).rowcount
     if done != 1:
-        raise Gone(f"order {order.id} is no longer {order.status}")
+        raise Gone(f"order {order.id} ({order.status}) was changed by somebody else")
     return new
 
 
@@ -174,10 +176,11 @@ def recent(conn: Connection, limit: int = 50) -> list[Order]:
     return [_order(r) for r in conn.execute(select(acme_order).order_by(acme_order.c.id.desc()).limit(limit))]
 
 
-def due(conn: Connection, at: datetime) -> list[int]:
-    """Ids the background job must look at now."""
-    return list(conn.execute(select(acme_order.c.id).where(acme_order.c.next_at <= _naive(at))
-                             .order_by(acme_order.c.next_at, acme_order.c.id)).scalars())
+def due(conn: Connection, at: datetime) -> list[tuple[int, str]]:
+    """What a background job must look at now: ids, each with the folder that holds its key."""
+    return [(r.id, r.store) for r in conn.execute(
+        select(acme_order.c.id, acme_order.c.store).where(acme_order.c.next_at <= _naive(at))
+        .order_by(acme_order.c.next_at, acme_order.c.id))]
 
 
 def with_certificate(conn: Connection) -> list[Order]:

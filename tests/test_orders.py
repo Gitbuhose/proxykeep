@@ -5,6 +5,8 @@ before it is done, cleaning up, ordering by itself, and the pages up to the uplo
 
 import json
 import logging
+import re
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -12,8 +14,9 @@ import httpx
 import pytest
 from sqlalchemy import select
 
-from proxykeep import certs, config, runs, sshdeliver, sshpush, sshtargets
+from proxykeep import certcheck, certs, config, runs, sshdeliver, sshpush, sshtargets, upload
 from proxykeep.acme import account, orders, worker
+from proxykeep.acme.keystore import KeyStore, KeyStoreError
 from proxykeep.acme.worker import LOCK, LockLost
 from proxykeep.db.tables import acme_order, cert_action
 from proxykeep.providers import txt
@@ -74,6 +77,11 @@ class Site:
 
     def post(self, action: str, page: str, **data):
         return self.c.post(action, data={"csrf_token": token(self.c.get(page).text, action), **data})
+
+    def end(self, order_id: int):
+        """The red button, whatever it says right now."""
+        what = re.search(r'name="what" value="(\w+)"', self.c.get(f"/orders/{order_id}").text).group(1)
+        return self.post(f"/orders/{order_id}/end", page=f"/orders/{order_id}", what=what)
 
     def tick(self, order_id: int | None = None) -> orders.Order | None:
         """Let the time pass until the order is due, then one look."""
@@ -169,7 +177,7 @@ def test_order_to_certificate(site, caplog):
         waits.append((site.at - before).total_seconds())
     assert o.status == "fetched" and waits == [60, 120, 240]
     assert set(certs.info(certs.load_all(o.certificate)[0]).names) == {"*.example.org", "example.org"}
-    assert o.records == () and o.next_at is None and not o.tidy and site.keys() == [f"order-{i}.pem"]
+    assert o.records == () and o.next_at is None and not o.key_gone and site.keys() == [f"order-{i}.pem"]
     assert [x for x in site.ca.calls if "finalize" in x] == ["POST /finalize/0"]
     text = caplog.text + json.dumps(raw(site, i), default=str)
     assert "PRIVATE KEY" not in text and DNS_KEY not in text and "s" * 40 not in text
@@ -299,7 +307,7 @@ def test_refused_order_fails_with_the_words_of_the_ca(site):
     assert (o.status, o.error, o.params["type"]) == ("failed", "refused", "rejectedIdentifier")
     html = site.c.get(f"/orders/{i}").text
     assert "No &lt;b&gt;certificate&lt;/b&gt; for you" in html
-    assert site.settle(i).tidy and site.keys() == []
+    assert site.settle(i).key_gone and site.keys() == []
     assert "Order 1 at the CA failed" in site.c.get("/", headers={"accept-language": "en"}).text
     assert site.start() == i + 1
 
@@ -319,7 +327,7 @@ def test_wrong_record_ends_the_order(site):
     assert (o.error, o.params["type"], o.params["name"]) == ("invalid", "unauthorized", "example.org")
     assert "Correct value not found" in site.c.get(f"/orders/{i}").text
     o = site.settle(i)
-    assert o.tidy and o.records == () and o.removals == 1 and site.dns.values(RECORD) == [] and site.keys() == []
+    assert o.key_gone and o.records == () and o.removals == 1 and site.dns.values(RECORD) == [] and site.keys() == []
 
 
 def test_name_that_was_not_ordered(site):
@@ -346,15 +354,154 @@ def test_dns_provider_refuses_and_recovers(site):
     assert site.drive(i, "fetched") and len(site.ca.orders) == 1
 
 
-def test_given_up_after_three_days(site):
+def test_given_up_after_a_week_of_issuing(site):
     i = site.start()
     site.ca.processing_polls = 10 ** 6
     site.drive(i, "issuing")
     begun = site.get(i).started_at
-    o = site.drive(i, "failed", steps=400)
-    assert (o.error, o.params["hours"]) == ("too_long", 72)
-    assert timedelta(days=3) < site.at - begun < timedelta(days=3, minutes=16)
+    o = site.drive(i, "failed", steps=800)
+    assert (o.error, o.params) == ("too_long", {"hours": 168})
+    assert timedelta(days=7) < site.at - begun < timedelta(days=7, minutes=16)
     assert sum("finalize" in x for x in site.ca.calls) == 1
+
+
+def test_given_up_after_three_days_before_that(site):
+    """And the page still says what it was waiting for."""
+    i = site.start()
+    site.dns.hook = lambda r: error(401, "UNAUTHORIZED")
+    o = site.drive(i, "failed", steps=400)
+    assert (o.error, o.params["hours"], o.params["last"]) == ("too_long", 72, "dns")
+    assert timedelta(days=3) < site.at - o.started_at < timedelta(days=3, minutes=16)
+    site.c.get("/lang/en")
+    text = site.c.get(f"/orders/{i}").text
+    assert "Given up after 72 hours" in text and "UNAUTHORIZED" in text and "keeps trying" not in text
+
+
+@pytest.mark.parametrize("days", [3.1, 30])
+def test_certificate_that_waited_at_the_ca_is_fetched(site, days):
+    """The container was off for longer than an order may last: first ask, then give up."""
+    i = site.start()
+    site.drive(i, "issuing")
+    site.ca.processing_polls = 0
+    site.at += timedelta(days=days)
+    site.restart()
+    assert site.tick(i).status == "fetched" and site.keys()
+
+
+def refusal(site, kind="unauthorized", status=403, **headers):
+    return httpx.Response(status, json={"type": f"urn:ietf:params:acme:error:{kind}", "detail": "not now"},
+                          headers={"Replay-Nonce": site.ca.nonce(), **headers})
+
+
+@pytest.mark.parametrize("path", ["/order/", "/cert/"])
+def test_refused_question_does_not_cost_the_certificate(site, path):
+    i = site.start()
+    site.drive(i, "issuing")
+    site.ca.hook = lambda m, p: refusal(site) if p.startswith(path) else None
+    for _ in range(8):
+        o = site.tick(i)
+    assert (o.status, o.error, o.params["detail"]) == ("issuing", "refused", "not now") and site.keys()
+    site.ca.hook = None
+    assert site.drive(i, "fetched").error is None
+
+
+def test_lost_answer_to_finalise_then_a_refusal(site):
+    """It is not known whether the CA has the request: the key stays as well."""
+    i = site.start()
+    site.ca.hook = lambda m, p: httpx.Response(504) if p.startswith("/finalize") else None
+    site.drive(i, "ready")
+    site.ca.hook = lambda m, p: refusal(site) if p.startswith("/order/") else None
+    o = site.tick(i)
+    assert (o.status, o.error) == ("ready", "refused") and site.keys()
+
+
+def test_refused_request_ends_the_order(site):
+    i = site.start()
+    site.ca.hook = lambda m, p: refusal(site, "badCSR", 400) if p.startswith("/finalize") else None
+    o = site.drive(i, "failed")
+    assert (o.error, o.params["type"]) == ("refused", "badCSR") and site.settle(i).key_gone
+
+
+@pytest.mark.parametrize("status", ["dns", "issuing"])
+def test_another_ca_in_the_settings(site, status):
+    i = site.start()
+    site.drive(i, status)
+    good = site.settings
+    site.settings = replace(good, acme_directory="https://ca.example.net/directory")
+    site.restart()
+    o = site.tick(i)
+    assert o.error == "other_ca" and o.status == ("failed" if status == "dns" else "issuing")
+    site.settings = good
+    site.restart()
+    if status == "issuing":
+        assert site.keys() and site.drive(i, "fetched")
+
+
+@pytest.mark.parametrize("kind,status", [("rateLimited", 429), ("rateLimited", 403), ("unauthorized", 503)])
+def test_what_may_pass_does_not_end_the_order(site, kind, status):
+    i = site.start()
+    site.ca.hook = lambda m, p: refusal(site, kind, status) if p == "/new-order" else None
+    o = site.tick(i)
+    assert (o.status, o.error, o.params["type"]) == ("new", "ca", kind)
+    site.ca.hook = None
+    assert site.drive(i, "fetched")
+
+
+def test_refused_answer_is_repeated(site):
+    """The CA did not take "you may look now": the page says so, and it is told again."""
+    i = site.start()
+    site.ca.hook = lambda m, p: refusal(site, "malformed", 400) if p.startswith("/challenge") else None
+    o = site.drive(i, "checking")
+    assert (o.error, o.params["type"], o.params["name"]) == ("refused", "malformed", "example.org")
+    site.ca.hook = None
+    begun = site.at
+    assert site.drive(i, "issuing") and timedelta(minutes=10) <= site.at - begun <= timedelta(minutes=20)
+    assert sum("challenge" in x for x in site.ca.calls) == 4
+
+
+def test_only_untouched_challenges_are_answered(site):
+    i = site.start()
+    site.tick(i)
+    site.ca.orders[0]["auths"][0]["status"] = "processing"
+    real = site.ca.show_auth
+    site.ca.show_auth = lambda order, n: {**real(order, n), "status": "pending"}
+    site.tick(i)
+    assert [x for x in site.ca.calls if "challenge" in x] == ["POST /challenge/0/1"]
+
+
+@pytest.mark.parametrize("change,want", [({"challenges": []}, "no_dns01"), ({"status": "expired"}, "authorisation"),
+                                         ({"status": "deactivated"}, "authorisation")])
+def test_authorisation_that_leads_nowhere(site, change, want):
+    i = site.start()
+    real = site.ca.show_auth
+    site.ca.show_auth = lambda order, n: {**real(order, n), **change}
+    assert site.tick(i).error == want and site.get(i).status == "failed" and site.dns.calls == []
+
+
+def test_woken_too_early(site):
+    i = site.start()
+    due = site.tick(i).next_at
+    with site.engine.begin() as conn:
+        conn.execute(acme_order.update().values(next_at=None))
+        conn.execute(acme_order.update().values(next_at=(site.at + timedelta(seconds=60)).replace(tzinfo=None)))
+    o = site.tick(i)
+    assert (o.status, o.next_at) == ("dns", due) and not any("challenge" in x for x in site.ca.calls)
+
+
+def test_records_are_deleted_once_while_the_ca_is_busy(site):
+    i = site.start()
+    site.ca.orders.append({"n": 0, "status": "processing"})
+    site.drive(i, "ready")
+    count = len(site.dns.calls)
+    waits = []
+    for _ in range(3):
+        before = site.at
+        assert site.tick(i).error == "busy"
+        waits.append(site.at - before)
+    assert len(site.dns.calls) == count and waits == [timedelta(minutes=15)] * 3
+    site.ca.orders[0]["status"] = "valid"
+    o = site.tick(i)
+    assert o.status == "issuing" and o.next_at - site.at == timedelta(minutes=1)          # starts over
 
 
 def test_locked_account_key_waits_for_a_person(site):
@@ -380,11 +527,27 @@ def test_lost_order_key_fails(site):
     assert o.error == "no_key" and not any("finalize" in x for x in site.ca.calls)
 
 
-@pytest.mark.parametrize("what", ["key", "names", "text"])
+def test_unreadable_answer_instead_of_the_certificate(site):
+    i = site.start()
+    site.drive(i, "issuing")
+    real = site.ca.cert
+    site.ca.cert = lambda order, payload: httpx.Response(200, text="-----BEGIN CERTIFICATE-----\nAAAA\n"
+                                                         "-----END CERTIFICATE-----", headers={
+                                                             "Content-Type": "application/pem-certificate-chain",
+                                                             "Replay-Nonce": site.ca.nonce()})
+    for _ in range(6):
+        o = site.tick(i)
+    assert (o.status, o.error, o.params) == ("issuing", "bad_certificate", {"problem": "cert_unreadable"})
+    assert site.c.get(f"/orders/{i}").status_code == 200
+    site.ca.cert = real
+    assert site.drive(i, "fetched")
+
+
+@pytest.mark.parametrize("what", ["key", "names"])
 def test_wrong_certificate_is_not_taken(site, what):
     i = site.start()
     site.drive(i, "issuing")
-    bad = {"key": pem(leaf()), "text": "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----"}
+    bad = {"key": pem(leaf())}
     if what == "names":
         from cryptography import x509
         from cryptography.hazmat.primitives import hashes, serialization
@@ -396,8 +559,7 @@ def test_wrong_certificate_is_not_taken(site, what):
         bad["names"] = site.ca.issue(csr)
     site.ca.orders[0]["pem"] = bad[what]
     o = site.drive(i, "failed")
-    assert (o.error, o.params["problem"]) == ("bad_certificate", {"key": "key_mismatch", "names": "names",
-                                                                 "text": "cert_unreadable"}[what])
+    assert (o.error, o.params["problem"]) == ("bad_certificate", {"key": "key_mismatch", "names": "names"}[what])
     assert o.certificate is None and site.c.get(f"/orders/{i}").status_code == 200
 
 
@@ -432,7 +594,7 @@ def test_one_order_at_a_time(site):
     page = site.c.get("/orders").text
     assert "disabled" in page
     r = site.post("/orders/new", page="/orders")
-    assert r.status_code == 409 and orders.start(site.engine, names=("a.example.org",), directory=DIRECTORY,
+    assert r.status_code == 409 and orders.start(site.engine, names=("a.example.org",), directory=DIRECTORY, store="x",
                                                  actor="x") is None
     with site.engine.connect() as conn:
         assert [o.id for o in orders.recent(conn)] == [i] and orders.running(conn).id == i
@@ -460,6 +622,59 @@ def test_lost_lock_ends_the_work(site):
     assert o.order_url and o.records == () and site.dns.calls == []
 
 
+def test_order_of_another_container(site):
+    """Two containers on one database, each with its own /data: the order goes on only where
+    its key is. Here the row is the other one's."""
+    i = site.start()
+    with site.engine.begin() as conn:
+        conn.execute(acme_order.update().values(store="0" * 32))
+    calls = len(site.ca.calls)
+    assert site.tick(i).status == "new" and len(site.ca.calls) == calls
+    page = site.c.get(f"/orders/{i}").text
+    assert 'id="order-elsewhere"' in page and 'id="order-end"' in page
+    with site.engine.begin() as conn:
+        conn.execute(acme_order.update().values(records='[["_acme-challenge.example.org","abc"]]'))
+    site.end(i)
+    o = site.tick(i)                                          # stopped, but cleaned up only there
+    assert o.status == "stopped" and not o.key_gone and o.records and site.dns.calls == []
+    assert "_acme-challenge.example.org TXT abc" in site.c.get(f"/orders/{i}").text
+    j = site.start()
+    assert site.drive(j, "fetched") and 'id="order-elsewhere"' not in site.c.get(f"/orders/{j}").text
+    with site.engine.begin() as conn:
+        conn.execute(acme_order.update().values(store="0" * 32))
+    page = site.c.get(f"/orders/{j}").text
+    assert 'id="order-elsewhere"' in page and 'id="order-upload"' not in page
+
+
+def test_name_of_the_key_folder(tmp_path):
+    a, b = KeyStore(str(tmp_path / "a"), "s"), KeyStore(str(tmp_path / "b"), "s")
+    for x in ("a", "b"):
+        (tmp_path / x).mkdir()
+    assert a.store_id() == KeyStore(str(tmp_path / "a"), "another").store_id() != b.store_id()
+    (tmp_path / "a/acme/store").write_text("../nonsense")
+    with pytest.raises(KeyStoreError) as exc:
+        a.store_id()
+    assert exc.value.code == "unreadable"
+
+
+def test_older_view_of_a_row_is_not_written(site):
+    i = site.start()
+    old = site.get(i)
+    orders.save(site.engine, old, site.at, tries=1)
+    with pytest.raises(orders.Gone):
+        orders.save(site.engine, old, site.at, tries=5)
+    assert site.get(i).tries == 1
+
+
+def test_process_that_ends_starts_nothing_new(site):
+    i = site.start()
+    site.ca.hook = lambda m, p: site.worker._stop.set() if p == "/new-order" else None
+    o = site.tick(i)
+    assert (o.status, o.error, o.records) == ("dns", None, ()) and site.dns.calls == []
+    site.restart()
+    assert site.drive(i, "fetched") and len(site.ca.orders) == 1
+
+
 # --- stopping and cleaning up -------------------------------------------------------------------
 
 @pytest.mark.parametrize("status", ["new", "dns", "checking", "issuing"])
@@ -467,11 +682,11 @@ def test_stop(site, status):
     i = site.start()
     if status != "new":
         site.drive(i, status)
-    assert site.post(f"/orders/{i}/end", page=f"/orders/{i}").status_code == 303
+    assert site.end(i).status_code == 303
     assert site.get(i).status == "stopped"
     calls = len(site.ca.calls)
     o = site.settle(i)
-    assert o.tidy and o.records == () and len(site.ca.calls) == calls
+    assert o.key_gone and o.records == () and len(site.ca.calls) == calls
     assert site.dns.values(RECORD) == [] and site.keys() == []
     assert site.start() == i + 1
 
@@ -487,7 +702,7 @@ def test_stop_while_the_records_are_added(site):
     site.dns.hook = hook
     site.worker.tick()
     o = site.settle(i)
-    assert o.status == "stopped" and o.tidy and site.dns.values(RECORD) == []
+    assert o.status == "stopped" and o.key_gone and site.dns.values(RECORD) == []
 
 
 def test_stop_while_the_order_is_sent(site):
@@ -496,27 +711,27 @@ def test_stop_while_the_order_is_sent(site):
     site.ca.hook = lambda m, p: orders.end(site.engine, site.get(i), site.at,
                                            orders.STOPPED) and None if p == "/new-order" else None
     site.worker.tick()
-    assert site.get(i).status == "stopped" and site.dns.calls == [] and site.settle(i).tidy and site.keys() == []
+    assert site.get(i).status == "stopped" and site.dns.calls == [] and site.settle(i).key_gone and site.keys() == []
 
 
 def test_record_that_arrives_late_is_deleted_as_well(site):
     i = site.start()
     site.tick(i)
     late = site.get(i).records[0]
-    site.post(f"/orders/{i}/end", page=f"/orders/{i}")
+    site.end(i)
     o = site.tick(i)
     assert site.dns.values(RECORD) == [] and o.removals == 1 and o.next_at - site.at == timedelta(minutes=10)
     site.dns.put("example.org", "_acme-challenge", "TXT", f'"{late[1]}"')
-    assert site.tick(i).tidy and site.dns.values(RECORD) == []
+    assert site.tick(i).key_gone and site.dns.values(RECORD) == []
 
 
 def test_records_that_cannot_be_deleted_are_named(site):
     i = site.start()
     site.tick(i)
-    site.post(f"/orders/{i}/end", page=f"/orders/{i}")
+    site.end(i)
     site.dns.hook = lambda r: error(500, "INTERNAL_SERVER_ERROR") if r.method == "DELETE" else None
     o = site.settle(i)
-    assert not o.tidy and o.records_left and site.keys() == []
+    assert o.key_gone and o.records_left and site.keys() == []
     assert timedelta(days=7) < site.at - o.finished_at < timedelta(days=8)
     page = site.c.get(f"/orders/{i}").text
     assert 'id="order-records"' in page and all(v in page for _n, v in o.records)
@@ -526,20 +741,76 @@ def test_records_that_cannot_be_deleted_are_named(site):
 def test_order_that_cannot_be_cleaned_does_not_block_the_next(site, monkeypatch):
     i = site.start()
     site.tick(i)
-    site.post(f"/orders/{i}/end", page=f"/orders/{i}")
+    site.end(i)
     monkeypatch.setattr(worker.Worker, "_remove_records", lambda self, o: 1 / 0)
     j = site.start()
     site.worker.tick()
     assert site.get(j).status == "dns" and site.get(i).next_at > site.at
     monkeypatch.undo()
-    assert site.settle(i).tidy
+    assert site.settle(i).key_gone
+
+
+def test_lost_lock_while_cleaning_up_is_no_failure(site):
+    i = site.start()
+    site.tick(i)
+    site.end(i)
+    site.dns.hook = lambda r: site.worker._stop.set()
+    before = site.get(i)
+    site.tick(i)
+    assert site.get(i) == before
+    site.dns.hook = None
+    site.restart()
+    assert site.settle(i).key_gone
+
+
+def test_key_that_cannot_be_deleted_is_never_given_up(site, monkeypatch):
+    i = site.start()
+    site.tick(i)
+    site.end(i)
+
+    def no(self, order):
+        raise KeyStoreError("unwritable", order)
+    monkeypatch.setattr(KeyStore, "delete_order", no)
+    while site.at < site.get(i).finished_at + timedelta(days=9):
+        assert site.tick(i).next_at is not None
+    monkeypatch.undo()
+    assert site.settle(i).key_gone and site.keys() == []
+
+
+def test_click_on_an_old_page_throws_nothing_away(site):
+    """"Stop" on a page loaded before the certificate arrived."""
+    i = site.start()
+    tok = token(site.c.get(f"/orders/{i}").text, f"/orders/{i}/end")
+    site.drive(i, "fetched")
+    for what in ("stop", "forget", ""):
+        r = site.c.post(f"/orders/{i}/end", data={"csrf_token": tok, "what": what})
+        assert r.status_code == 303 and site.get(i).status == "fetched"
+    site.end(i)
+    assert site.get(i).status == "discarded"
+    before = site.settle(i)
+    site.c.post(f"/orders/{i}/end", data={"csrf_token": tok, "what": "forget"})
+    assert site.get(i) == before
+
+
+def test_click_while_the_job_writes(site, monkeypatch):
+    i = site.start()
+    real, seen = orders.save, []
+
+    def save(engine, order, at, **values):
+        if not seen:
+            seen.append(1)
+            real(engine, order, at, tries=3)
+        return real(engine, order, at, **values)
+    monkeypatch.setattr(orders, "save", save)
+    site.end(i)
+    assert site.get(i).status == "stopped"
 
 
 def test_cleaning_up_spares_the_records_of_the_next_order(site):
     """A CA may hand the same open authorisation to two orders: same name, same value."""
     i = site.start()
     site.tick(i)
-    site.post(f"/orders/{i}/end", page=f"/orders/{i}")
+    site.end(i)
     site.dns.hook = lambda r: error(500, "X") if r.method == "DELETE" else None
     site.tick(i)                                              # the first deletion fails
     site.dns.hook = None
@@ -614,7 +885,7 @@ def test_by_itself_again_after_a_reissue(site):
     site.at += timedelta(hours=2)
     second = automatic(site)
     assert second.id == first.id + 1 and second.running
-    assert site.get(first.id).status == "discarded" and site.settle(first.id).tidy
+    assert site.get(first.id).status == "discarded" and site.settle(first.id).key_gone
 
 
 def test_by_itself_again_a_day_after_a_failure(site):
@@ -715,7 +986,7 @@ def test_into_npm_with_a_click(site):
     assert sent["nice_name"] == "from the CA"
     assert len(site.npm.keys) == 1 and "PRIVATE KEY" in site.npm.keys[0]
     at = site.at
-    assert site.settle(i).tidy and site.keys() == [] and site.at == at          # no SSH target: at once
+    assert site.settle(i).key_gone and site.keys() == [] and site.at == at          # no SSH target: at once
     assert 'id="order-upload"' not in site.c.get(f"/orders/{i}").text
 
 
@@ -754,6 +1025,70 @@ def test_upload_whose_process_ended(site):
     assert o.status == "fetched" and o.next_at is None and o.certificate and site.keys()
 
 
+def test_upload_that_outlived_its_time(site, monkeypatch):
+    """The job took the row back to "fetched" meanwhile; the certificate is in NPM all the same."""
+    i = fetched(site)
+    real = upload.run
+
+    def slow(*args, **kw):
+        result = real(*args, **kw)
+        site.at += timedelta(hours=2)
+        site.worker.tick()
+        assert site.get(i).status == "fetched"
+        return result
+    monkeypatch.setattr(upload, "run", slow)
+    site.post(f"/orders/{i}/upload", page=f"/orders/{i}")
+    assert site.get(i).status == "uploaded"
+
+
+def test_certificate_that_is_in_npm_already(site, monkeypatch):
+    """The process ended between NPM's answer and the note about it: not a second copy."""
+    i = fetched(site)
+    page = site.c.get(f"/orders/{i}").text
+
+    def ended(*args, **kw):
+        raise ZeroDivisionError
+    monkeypatch.setattr(orders, "save", lambda e, o, at, _real=orders.save, **v:
+                        ended() if v.get("status") == "uploaded" else _real(e, o, at, **v))
+    with pytest.raises(ZeroDivisionError):
+        site.c.post(f"/orders/{i}/upload", data={"csrf_token": token(page, f"/orders/{i}/upload"), "name": ""})
+    monkeypatch.undo()
+    count = len(site.npm.certs)
+    assert site.tick(i).status == "fetched"
+    r = site.post(f"/orders/{i}/upload", page=f"/orders/{i}")
+    new = max(c["id"] for c in site.npm.certs)
+    assert len(site.npm.certs) == count and site.get(i).npm_cert_id == new
+    assert r.headers["location"] == f"/switch?from=26&to={new}" and site.settle(i).key_gone
+    assert site.c.get(f"/orders/{i}").status_code == 200
+
+
+def test_nothing_by_itself_during_an_upload(site):
+    main_ends_in(site, 5)
+    site.ca.days = 5
+    i = fetched(site)
+    orders.save(site.engine, site.get(i), site.at, status="uploading", next_at=site.at + timedelta(days=99))
+    site.at += timedelta(days=4)
+    assert automatic(site).id == i
+
+
+def test_page_without_the_secret(site):
+    i = fetched(site)
+    site.settings = replace(site.settings, acme_key_secret=None)
+    site.restart()
+    page = site.c.get(f"/orders/{i}")
+    assert page.status_code == 200 and "ACME_KEY_SECRET" in page.text
+
+
+def test_chain_without_a_root_is_said_before_the_click(make):
+    site = make(trust=certcheck.TrustStore((), 0, 0))
+    site.c.get("/lang/en")
+    i = fetched(site)
+    page = site.c.get(f"/orders/{i}").text
+    assert "cannot go into NPM like this yet" in page and "was not uploaded" not in page
+    r = site.post(f"/orders/{i}/upload", page=f"/orders/{i}")
+    assert r.status_code == 400 and "was not uploaded" in r.text and site.get(i).status == "fetched"
+
+
 def test_reissue_is_marked(site):
     main_ends_in(site, 60)
     site.ca.days = 61
@@ -765,8 +1100,8 @@ def test_reissue_is_marked(site):
 
 def test_discard(site):
     i = fetched(site)
-    site.post(f"/orders/{i}/end", page=f"/orders/{i}")
-    assert site.get(i).status == "discarded" and site.settle(i).tidy and site.keys() == []
+    site.end(i)
+    assert site.get(i).status == "discarded" and site.settle(i).key_gone and site.keys() == []
 
 
 @pytest.fixture
@@ -794,7 +1129,7 @@ def test_to_ssh_targets_and_again_while_the_key_is_kept(with_target):
     i = fetched(site)
     site.post(f"/orders/{i}/upload", page=f"/orders/{i}", **{"name": "", f"ssh_{site.target}": "1"})
     o = site.tick(i)
-    assert o.status == "uploaded" and not o.tidy and len(site.sent) == 1 and "PRIVATE KEY" in site.sent[0]
+    assert o.status == "uploaded" and not o.key_gone and len(site.sent) == 1 and "PRIVATE KEY" in site.sent[0]
     page = site.c.get(f"/orders/{i}").text
     assert 'id="order-upload"' in page and 'id="push-summary"' in page and 'id="order-end"' in page
     count = len(site.npm.certs)
@@ -804,7 +1139,16 @@ def test_to_ssh_targets_and_again_while_the_key_is_kept(with_target):
     with site.engine.connect() as conn:
         assert all(p.cert_action_id == o.cert_action_id for p in sshdeliver.recent(conn))
     assert site.keys() and o.key_until - site.at > timedelta(days=6)
-    assert site.settle(i).tidy and site.keys() == [] and site.at >= o.key_until
+    assert site.settle(i).key_gone and site.keys() == [] and site.at >= o.key_until
+
+
+def test_key_is_not_kept_for_targets_without_an_ssh_key(with_target):
+    site = with_target
+    i = fetched(site)
+    Path(site.settings.ssh_key_file).unlink()
+    site.post(f"/orders/{i}/upload", page=f"/orders/{i}")
+    site.worker.tick()
+    assert site.get(i).key_gone and site.keys() == []
 
 
 def test_key_deleted_at_once_on_request(with_target):
@@ -813,9 +1157,9 @@ def test_key_deleted_at_once_on_request(with_target):
     site.post(f"/orders/{i}/upload", page=f"/orders/{i}")
     site.tick(i)
     assert site.keys()
-    site.post(f"/orders/{i}/end", page=f"/orders/{i}")
+    site.end(i)
     site.worker.tick()
-    assert site.get(i).status == "uploaded" and site.get(i).tidy and site.keys() == []
+    assert site.get(i).status == "uploaded" and site.get(i).key_gone and site.keys() == []
 
 
 def test_no_key_in_database_or_pages(site):
@@ -868,9 +1212,9 @@ def test_thread_survives_errors(site, monkeypatch):
 def test_no_provider_for_cleaning_up(site):
     i = site.start()
     site.tick(i)
-    site.post(f"/orders/{i}/end", page=f"/orders/{i}")
+    site.end(i)
     mp = pytest.MonkeyPatch()
     mp.setattr(txt, "open_provider", lambda *a, **k: None)
     o = site.tick(i)
     mp.undo()
-    assert o.records and o.tries == 1 and site.settle(i).tidy
+    assert o.records and o.tries == 1 and site.settle(i).key_gone

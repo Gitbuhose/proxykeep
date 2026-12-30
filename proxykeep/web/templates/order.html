@@ -18,6 +18,12 @@
   <dt class="col-sm-3">{{ t('certs.issuer') }}</dt><dd class="col-sm-9 text-break">{{ info.issuer or '–' }}<div class="font-monospace text-body-secondary pk-fp" title="SHA-256">{{ info.sha256 }}</div></dd>
   {% endif %}
 </dl>
+{% if elsewhere and (o.next_at or o.has_key) %}
+<div class="alert alert-info py-2" role="status" id="order-elsewhere">{{ t('order.elsewhere') }}
+  {% if o.records and not o.running %}<div>{{ t('order.elsewhere_records') }}</div>
+  <ul class="mb-0 font-monospace small">{% for name, value in o.records %}<li class="text-break">{{ name }} TXT {{ value }}</li>{% endfor %}</ul>{% endif %}
+</div>
+{% endif %}
 {% if o.records_left %}
 <div class="alert alert-warning py-2" role="alert" id="order-records">{{ t('order.records_left') }}
   <ul class="mb-0 font-monospace small">{% for name, value in o.records %}<li class="text-break">{{ name }} TXT {{ value }}</li>{% endfor %}</ul>
@@ -29,7 +35,7 @@
 {% if pushed %}{{ push_summary(pushed) }}{% endif %}
 {% if checked and checked.problems %}
 <div class="alert alert-danger py-2" role="alert" id="upload-problems">
-  <div class="fw-semibold">{{ t('upload.check_failed') }}</div>
+  <div class="fw-semibold">{{ t('upload.check_failed') if clicked else t('order.not_yet') }}</div>
   {{ problems(checked.problems) }}
 </div>
 {% endif %}
@@ -42,7 +48,7 @@
   {{ hints(checked.hints) }}
 </div>
 {% endif %}
-{% if o.has_key and (o.status == 'fetched' or targets) %}
+{% if o.has_key and not elsewhere and (o.status == 'fetched' or targets) %}
 <form method="post" action="/orders/{{ o.id }}/upload" class="card mb-3" id="order-upload">
   <input type="hidden" name="csrf_token" value="{{ csrf_for('/orders/' ~ o.id ~ '/upload') }}">
   <div class="card-body">
@@ -62,12 +68,12 @@
   </div>
 </form>
 {% endif %}
-{% if o.running or o.has_key %}
-{% set what = 'stop' if o.running else ('discard' if o.status == 'fetched' else 'forget') %}
+{% if can %}
 <form method="post" action="/orders/{{ o.id }}/end" id="order-end">
   <input type="hidden" name="csrf_token" value="{{ csrf_for('/orders/' ~ o.id ~ '/end') }}">
-  <button class="btn btn-sm btn-outline-danger" type="submit">{{ t('order.' ~ what) }}</button>
-  <div class="form-text">{{ t('order.' ~ what ~ '_help') }}</div>
+  <input type="hidden" name="what" value="{{ can }}">
+  <button class="btn btn-sm btn-outline-danger" type="submit">{{ t('order.' ~ can) }}</button>
+  <div class="form-text">{{ t('order.' ~ can ~ '_help') }}</div>
 </form>
 {% endif %}
 <p class="small mt-3"><a href="/orders">{{ t('orders.all') }}</a></p>

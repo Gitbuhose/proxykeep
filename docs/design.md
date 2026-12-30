@@ -1008,18 +1008,32 @@ click). It runs only with `ACME_DIRECTORY` and `ACME_KEY_SECRET` set. States:
 - **One order at a time:** a unique column (`open_slot`, 1 while an order runs) decides in the
   database, also between two containers. The thread holds a second row in `run_lock` (`acme`)
   while it works and renews it before every call, so two containers never work on one order.
-  Every write says which state it expects; a click on "stop" in the middle of a step wins.
+  Every write counts the row's `version` up and expects the one it has read, so a click on
+  "stop" in the middle of a step wins; and the button does only what it said when the page was
+  loaded ("stop" never throws away a certificate that has arrived since).
+- **Only where the key is:** two containers may share the database but not `/data`. The folder
+  with the keys has a random name (`/data/acme/store`), the row says which one it belongs to,
+  and only a container with that folder goes on with the order or cleans it up. The page says
+  so; stopping works everywhere.
 - **Errors:** what may pass (no connection, 5xx, rate limit, DNS provider, NPM) is tried again
   after 1, 2, 4 ... 15 min or as long as the CA says; `serverInternal` at the CSR means "another
   order is still being processed" and waits 15 min. What the CA refuses ends the order with its
-  words. After three days it is given up.
+  words, but only until the CSR is handed in. From then on a certificate may be on its way, and
+  the key with it is worth money: a refused question, another CA in the settings or an
+  unreadable answer only waits; the CA's verdict on the order itself ends it. Given up after
+  three days, or seven once the CSR is handed in, and there only after asking once more.
+- A challenge the CA leaves untouched for ten minutes is answered again.
 - **Cleaning up:** the records go once the CA has checked, and again 10 minutes after the end
   (a write whose answer was lost may arrive late), except values the running order needs as
   well. If the DNS provider refuses for a week, the page names what is left. The key goes when
   an order failed, was stopped or discarded; after the upload it stays for the SSH targets, at
-  most seven days, and only if there is an SSH key. A result nobody takes keeps its key.
+  most seven days, and only if there is a target and an SSH key. A result nobody takes keeps its
+  key until a later automatic order replaces it (only a re-issue is ever replaced).
 - **The certificate is checked before it counts:** it must fit the key and carry every ordered
-  name. A chain that ends nowhere is only shown: the certificate is paid for.
+  name. A chain that ends nowhere does not end the order, the certificate is paid for: the page
+  says so, and it goes into NPM once `EXTRA_CA_FILE` holds the root. If the process ends between
+  NPM's answer and the note about it, the next click finds the certificate in NPM by its
+  fingerprint instead of uploading it twice.
 - The names are fixed in `ACME_NAMES`, not typed on the page: whoever takes over a session can
   order again, but not for other names.
 
@@ -1086,7 +1100,8 @@ anything but plain files are refused. The order key is RSA with 2048 bits, which
 CA and every SSH receiver take. Never in the database (MySQL may run on another host), never
 in a log or an answer. The certificate key is deleted once the certificate is in NPM (with
 SSH targets seven days later, so a failed push can be repeated, or at once with a click), and
-when the order failed or was given up; NPM keeps its own copy anyway. Without `ACME_KEY_SECRET` stage 4 stays off.
+when the order failed or was given up; NPM keeps its own copy anyway. Without
+`ACME_KEY_SECRET` stage 4 stays off.
 
 **Credentials.** EAB key id and HMAC only for the registration, as secrets (`*_FILE`); the
 DNS provider's API key as a secret. The EAB values can be removed after the registration. A

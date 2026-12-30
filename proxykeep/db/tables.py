@@ -187,5 +187,7 @@ acme_order = Table(
     Column("started_at", DateTime, nullable=False),
     Column("updated_at", DateTime, nullable=False),
     Column("finished_at", DateTime, nullable=True),
-    Column("tidy", Boolean, nullable=False),                 # records and key are gone
+    Column("key_gone", Boolean, nullable=False),             # deleted under /data/acme
+    Column("store", String(32), nullable=False),             # KeyStore.store_id() of the folder with the key
+    Column("version", Integer, nullable=False),              # counts the changes, see orders.save
 )

@@ -155,11 +155,13 @@
 
 {# Why an order waits or failed: our key, the provider's error kind, the CA's own words. #}
 {% macro order_error(o) -%}
-{% set p = o.params %}
-{%- if o.error == 'key' %}{{ t('order.key.' ~ p.code) }}
-{%- elif o.error == 'bad_certificate' %}{{ t('order.err.bad_certificate') }} {{ t('order.bad.' ~ p.problem) }}
-{%- else %}{{ t('order.err.' ~ o.error, **p) }}{% endif %}
-{%- if p.kind %} {{ t('err.' ~ p.kind, status=p.status) }}{% if p.code and o.error == 'dns' %} ({{ p.code }}){% endif %}{% endif %}
-{%- if p.name and o.error != 'strange' %} {{ p.name }}:{% endif %}
+{% set p = o.params %}{% set key = p.last if o.error == 'too_long' else o.error %}
+{%- if o.error == 'too_long' %}{{ t('order.err.too_long', hours=p.hours) }}{% if key %} {{ t('order.last') }} {% endif %}{% endif %}
+{%- if key == 'key' %}{{ t('order.key.' ~ p.code) }}
+{%- elif key == 'bad_certificate' %}{{ t('order.err.bad_certificate') }} {{ t('order.bad.' ~ p.problem) }}
+{%- elif key %}{{ t('order.err.' ~ key, **p) }}{% endif %}
+{%- if p.kind %} {{ t('err.' ~ p.kind, status=p.status) }}{% if p.code and key == 'dns' %} ({{ p.code }}){% endif %}{% endif %}
+{%- if p.name and key != 'strange' %} {{ p.name }}:{% endif %}
 {%- if p.type and (p.type != '?' or p.detail) %} {{ p.type }}{% if p.detail %}: {{ p.detail }}{% endif %}{% endif %}
+{%- if o.running %} – {{ t('order.retry') }}{% endif %}
 {%- endmacro %}

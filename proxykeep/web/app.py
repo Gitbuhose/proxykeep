@@ -1183,8 +1183,12 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
             return forbidden(request)
         if acme_missing(settings):
             return orders_view(request, sess, error="order.err.not_ready", status=409)
+        try:
+            store = acme_store(settings).store_id()
+        except KeyStoreError as exc:
+            return orders_view(request, sess, error=f"order.key.{exc.code}", status=409)
         order_id = acme_orders.start(engine, names=settings.acme_names, directory=settings.acme_directory,
-                                     actor=sess[1].name, at=state.worker.now())
+                                     store=store, actor=sess[1].name, at=state.worker.now())
         if order_id is None:
             return orders_view(request, sess, error="order.err.running", status=409)
         log.info("ACME order %d started by %s", order_id, sess[1].name)
@@ -1198,6 +1202,8 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
             return acme_orders.get(conn, as_id(order_id))
 
     def order_key(order: acme_orders.Order) -> Secret:
+        if not settings.acme_configured:
+            raise KeyStoreError("no_secret", f"order-{order.id}")
         return keystore.key_pem(acme_store(settings).order(str(order.id)))
 
     def order_view(request: Request, sess, order: acme_orders.Order, *, checked: upload.Checked | None = None,
@@ -1205,6 +1211,12 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
                    status: int = 200) -> HTMLResponse:
         info = longer = action = pushed = None
         main_ends = None
+        elsewhere, clicked = False, checked is not None
+        if settings.acme_configured:
+            try:
+                elsewhere = order.store != acme_store(settings).store_id()
+            except KeyStoreError as exc:
+                error = error or f"order.key.{exc.code}"
         targets, key = ssh_form_state()
         if order.certificate:
             info = certs.read(order.certificate)
@@ -1213,7 +1225,7 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
             if inv.main_cert is not None and inv.main_cert.not_after is not None:
                 main_ends = inv.main_cert.not_after
                 longer = acme_orders.is_successor(order.not_after, main_ends, datetime.now(UTC))
-            if checked is None:                          # what the upload would say, before anybody clicks
+            if checked is None and not elsewhere:        # what the upload would say, before anybody clicks
                 try:
                     checked = upload.check("", order.certificate, "", order_key(order), state.trust, inv)
                 except KeyStoreError as exc:
@@ -1225,9 +1237,10 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
                 pushed = sshdeliver.for_upload(conn, order.cert_action_id)
         return render(request, "order.html", {
             "o": order, "info": info, "longer": longer, "main_ends": main_ends, "checked": checked, "error": error,
-            "action": action, "pushed": pushed, "targets": targets, "ssh_key": key, "ca": ca_name(order.directory),
+            "elsewhere": elsewhere, "clicked": clicked, "action": action, "pushed": pushed,
+            "targets": targets, "ssh_key": key, "ca": ca_name(order.directory),
             "name": name if name is not None else (upload.default_name(info) if info else ""),
-            "wait": settings.acme_dns_wait,
+            "wait": settings.acme_dns_wait, "can": order_can(order),
             "ticked": ticked if ticked is not None else {r.id for r in targets if r.push_default}},
             sess=sess, status=status)
 
@@ -1239,9 +1252,19 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
         order = find_order(order_id)
         return order_view(request, sess, order) if order is not None else not_found(request)
 
+    def order_can(order: acme_orders.Order) -> str | None:
+        """What the red button does: stop a running order, throw a result away, or delete the
+        key of an uploaded one."""
+        if order.running:
+            return "stop"
+        if order.status == acme_orders.FETCHED:
+            return "discard"
+        return "forget" if order.has_key else None
+
     @app.post("/orders/{order_id}/end", response_class=HTMLResponse)
-    def order_end(request: Request, order_id: str, csrf_token: str = Form("")):
-        """Stop a running order, throw a result away, or delete the key of an uploaded one."""
+    def order_end(request: Request, order_id: str, csrf_token: str = Form(""), what: str = Form("")):
+        """Does what the button said (`what`), nothing else: a click on "stop" must not throw away
+        the certificate that arrived since the page was loaded."""
         sess = current(request)
         if sess is None:
             return redirect("/login")
@@ -1250,18 +1273,22 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
         order = find_order(order_id)
         if order is None:
             return not_found(request)
-        at = state.worker.now()
-        try:
-            if order.running:
-                acme_orders.end(engine, order, at, acme_orders.STOPPED)
-            elif order.status == acme_orders.FETCHED:
-                acme_orders.end(engine, order, at, acme_orders.DISCARDED)
-            elif order.has_key:
-                acme_orders.save(engine, order, at, key_until=at, next_at=at)
-        except acme_orders.Gone:
-            pass                                         # the page shows what it has become
-        else:
-            log.info("ACME order %d (%s) ended by %s", order.id, order.status, sess[1].name)
+        for _ in range(5):                               # the background job may be writing just now
+            if order_can(order) != what:
+                break                                    # the page shows what it has become
+            at = state.worker.now()
+            try:
+                if what == "stop":
+                    acme_orders.end(engine, order, at, acme_orders.STOPPED)
+                elif what == "discard":
+                    acme_orders.end(engine, order, at, acme_orders.DISCARDED)
+                else:
+                    acme_orders.save(engine, order, at, key_until=at, next_at=at)
+            except acme_orders.Gone:
+                order = find_order(order_id)
+                continue
+            log.info("ACME order %d (%s): %s by %s", order.id, order.status, what, sess[1].name)
+            break
         state.worker.wake()
         return redirect(f"/orders/{order.id}")
 
@@ -1330,6 +1357,10 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
                                      next_at=at + certactions.STALE)
         except acme_orders.Gone:
             return redirect(f"/orders/{order.id}")
+        there = next((i for i, c in inv.certs.items() if c.info is not None and c.info.sha256 == order.sha256), None)
+        if there is not None:                            # a process that ended had put it there already
+            log.info("ACME order %d: its certificate is in NPM already (%d)", order.id, there)
+            return order_uploaded(order, inv, there, None, launch=(checked, targets, client, payload, sess[1].name))
         result = None
         try:
             result = upload.run(engine, open_npm, checked, sess[1].name, known=set(inv.certs))
@@ -1342,14 +1373,21 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
                 action = certactions.get(conn, result.action_id)
             return order_view(request, sess, order, error=action.message if action else "upload.msg.refused",
                               name=name, ticked=ticked, status=502)
-        keep = state.worker.now() + (acme_orders.KEEP_KEY if ssh_form_state()[0] else timedelta())
-        settle_order(order, status=acme_orders.UPLOADED, npm_cert_id=result.npm_id,
-                     cert_action_id=result.action_id, key_until=keep)
-        if targets:
-            launch_push(checked, targets, client, payload, sess[1].name, cert_action_id=result.action_id)
+        return order_uploaded(order, inv, result.npm_id, result.action_id,
+                              launch=(checked, targets, client, payload, sess[1].name))
+
+    def order_uploaded(order: acme_orders.Order, inv: inventory.Inventory, npm_id: int, action_id: int | None, *,
+                       launch) -> Response:
+        """The certificate is in NPM: on to the SSH targets and to the switch."""
+        can_push = ssh_form_state()[1] is not None       # then the key stays, to push once more
+        settle_order(order, status=acme_orders.UPLOADED, npm_cert_id=npm_id, cert_action_id=action_id,
+                     key_until=state.worker.now() + (acme_orders.KEEP_KEY if can_push else timedelta()))
+        if launch[1]:
+            launch_push(*launch, cert_action_id=action_id)
         state.worker.wake()
         if inv.main_cert_id is not None:
-            return redirect(f"/switch?from={inv.main_cert_id}&to={result.npm_id}&upload={result.action_id}")
+            return redirect(f"/switch?from={inv.main_cert_id}&to={npm_id}"
+                            + (f"&upload={action_id}" if action_id is not None else ""))
         return redirect(f"/orders/{order.id}")
 
     def order_findings() -> list[inventory.Finding]:

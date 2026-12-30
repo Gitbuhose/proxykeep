@@ -17,6 +17,8 @@ added, the key before the order is sent. So the process may end anywhere.
 
 What the CA refuses in its own words ends the order. Everything else – no answer, a wrong API
 key, a locked account key – is tried again until the order is too old, and the page shows why.
+Once the request is handed in, a certificate may be on its way: from then on only the CA's
+verdict on the order itself, or a week without a result, ends it and with it the key.
 """
 
 from __future__ import annotations
@@ -44,7 +46,10 @@ log = logging.getLogger("proxykeep.acme")
 LOCK = "acme"
 TICK = 15.0                                 # seconds between two looks at the table
 AUTO_EVERY = timedelta(hours=1)             # how often the main certificate's expiry is looked at
-MAX_AGE = timedelta(days=3)                 # an order the CA has not finished by then is given up
+MAX_AGE = timedelta(days=3)                 # an order that does not get as far as the request by then ends
+MAX_AGE_ISSUING = timedelta(days=7)         # one the CA may be issuing: the key goes with it
+ANSWER_AGAIN = timedelta(minutes=10)        # a challenge still untouched: tell the CA once more
+HANDED_IN = (orders.READY, orders.ISSUING)
 RETRY_MAX = timedelta(minutes=15)
 BUSY = timedelta(minutes=15)
 CHECK_FIRST, ISSUE_FIRST = timedelta(seconds=10), timedelta(minutes=1)
@@ -59,11 +64,16 @@ class LockLost(RuntimeError):
 
 
 class Failed(Exception):
-    """The order ends here: an error key (`order.err.<key>`) and its parameters."""
+    """The order ends here, or waits if the request may be with the CA already: an error key
+    (`order.err.<key>`) and its parameters."""
 
     def __init__(self, key: str, **params):
         self.key, self.params = key, params
         super().__init__(key)
+
+
+class Final(Failed):
+    """The order ends in any case."""
 
 
 def missing(settings: Settings) -> list[str]:
@@ -106,6 +116,7 @@ class Worker:
         self._thread: threading.Thread | None = None
         self._auto_at: datetime | None = None
         self._holder: str | None = None
+        self._store_id: str | None = None
 
     # --- the thread ----------------------------------------------------------------------
 
@@ -143,7 +154,8 @@ class Worker:
         """Everything that is due now."""
         at = self.now()
         with self._engine.connect() as conn:
-            ids = orders.due(conn, at)
+            due = orders.due(conn, at)
+        ids = [order_id for order_id, store in due if store == self._store()]
         auto = self._auto_at is None or at >= self._auto_at
         if not ids and not auto:
             return
@@ -163,6 +175,11 @@ class Worker:
                 log.warning("the lock for ACME orders was lost (a call took too long)")
         finally:
             runs.release(self._engine, self._holder, name=LOCK)
+
+    def _store(self) -> str:
+        if self._store_id is None:
+            self._store_id = account.store(self._settings).store_id()
+        return self._store_id
 
     def _beat(self) -> None:
         """Before every call that leaves the process: each of them ends well within the time
@@ -191,15 +208,28 @@ class Worker:
     # --- one step of a running order ------------------------------------------------------
 
     def _step(self, o: Order, at: datetime) -> None:
+        if o.status not in HANDED_IN and at - o.started_at > MAX_AGE:
+            self._give_up(o, MAX_AGE)
+            return
+        self._try(o)
+        o = self._fresh(o.id)                         # only after asking: the certificate may be there
+        if o.status in HANDED_IN and at - o.started_at > MAX_AGE_ISSUING and o.next_at > self.now():
+            self._give_up(o, MAX_AGE_ISSUING)
+
+    def _give_up(self, o: Order, age: timedelta) -> None:
+        params = {**o.params, "hours": int(age.total_seconds() // 3600)}
+        if o.error is not None:                       # the page says what it was waiting for
+            params["last"] = o.error
+        self._fail(o.id, Final("too_long", **params))
+
+    def _try(self, o: Order) -> None:
         try:
-            if at - o.started_at > MAX_AGE:
-                raise Failed("too_long", hours=int(MAX_AGE.total_seconds() // 3600))
             self._advance(o)
         except Failed as exc:
-            self._fail(o.id, exc)
+            self._fail_or_wait(o.id, exc)
         except AcmeError as exc:
             if _refused(exc):
-                self._fail(o.id, Failed("refused", **_words(exc.problem)))
+                self._fail_or_wait(o.id, Failed("refused", **_words(exc.problem)))
             elif exc.type == client.SERVER_INTERNAL:
                 self._later(o.id, "busy", _words(exc.problem), at_least=BUSY)
             else:
@@ -223,6 +253,14 @@ class Worker:
         if o is None or not o.running:
             raise Gone(f"order {order_id} has ended")
         return o
+
+    def _fail_or_wait(self, order_id: int, exc: Failed) -> None:
+        """A changed setting or a refused question must not cost a certificate that is being
+        issued: its key stays, and the order goes on when the reason is gone."""
+        if isinstance(exc, Final) or self._fresh(order_id).status not in HANDED_IN:
+            self._fail(order_id, exc)
+        else:
+            self._later(order_id, exc.key, exc.params)
 
     def _fail(self, order_id: int, exc: Failed) -> None:
         o = self._fresh(order_id)
@@ -280,7 +318,7 @@ class Worker:
             elif order.status == client.VALID:
                 self._fetch(ca, keys, o, order)
             else:
-                raise Failed("invalid", **self._why_invalid(ca, order))
+                raise Final("invalid", **self._why_invalid(ca, order))
 
     @staticmethod
     def _order_key(keys: keystore.KeyStore, o: Order, *, create: bool = False):
@@ -290,7 +328,7 @@ class Worker:
             if exc.code != keystore.MISSING:
                 raise
             if not create:
-                raise Failed("no_key") from None
+                raise Final("no_key") from None
             return keys.create_order(str(o.id))
 
     def _why_invalid(self, ca: AcmeClient, order: client.Order) -> dict:
@@ -327,24 +365,31 @@ class Worker:
             if self.now() < due:                      # woken up too early
                 self._good(o, next_at=due)
                 return
+            refused = None
             for a in todo:
                 if a.dns.status == client.PENDING:
                     self._beat()
-                    self._answer(ca, a)
-            self._good(o, answered_at=self.now(), status=orders.CHECKING, tries=0, next_at=self.now() + CHECK_FIRST)
+                    refused = self._answer(ca, a) or refused
+            self._good(o, answered_at=self.now(), status=orders.CHECKING, tries=0, next_at=self.now() + CHECK_FIRST,
+                       **({"error": "refused", "params": refused} if refused else {}))
+        elif self.now() - o.answered_at >= ANSWER_AGAIN and any(a.dns.status == client.PENDING for a in todo):
+            self._good(o, answered_at=None, next_at=self.now())            # it does not know that it may look
         else:
             self._poll(o, orders.CHECKING, CHECK_FIRST, max((a.retry_after or 0 for a in todo), default=0))
 
     @staticmethod
-    def _answer(ca: AcmeClient, a: client.Authorisation) -> None:
+    def _answer(ca: AcmeClient, a: client.Authorisation) -> dict | None:
+        """The CA's words if it did not take the answer."""
         try:
             ca.answer(a.dns)
+            return None
         except AcmeError as exc:
             # "not pending any more" after a lost answer looks like any other refusal; the state
             # of the order, asked for next, tells what is true
             if not _refused(exc):
                 raise
             log.info("the CA did not take the answer for %s (%s)", a.name, exc.type)
+            return {**_words(exc.problem), "name": a.name}
 
     def _add_records(self, o: Order, records: set[tuple[str, str]]) -> None:
         provider = txt.open_provider(self._settings, transport=self._txt_transport)
@@ -362,17 +407,22 @@ class Worker:
         log.info("ACME order %d: %d TXT record(s) set, waiting %d s", o.id, len(records), self._settings.acme_dns_wait)
 
     def _finalise(self, ca: AcmeClient, keys: keystore.KeyStore, o: Order, order: client.Order) -> None:
+        if o.status != orders.READY:
+            o = self._good(o, status=orders.READY)
         if o.records and not o.removals:              # the CA has looked; a problem here can wait
             try:
                 self._remove_records(o)
-                o = self._good(o, status=orders.READY, removals=1)
+                o = self._good(o, removals=1)
             except TxtError as exc:
                 log.warning("ACME order %d: TXT records not deleted yet (%s)", o.id, exc)
-        elif o.status != orders.READY:
-            o = self._good(o, status=orders.READY)
         csr = keystore.csr_der(self._order_key(keys, o), o.names)
         self._beat()
-        done = ca.finalize(order, csr)
+        try:
+            done = ca.finalize(order, csr)
+        except AcmeError as exc:
+            if _refused(exc):                         # nothing is being issued then
+                raise Final("refused", **_words(exc.problem)) from None
+            raise
         log.info("ACME order %d handed in, the CA is issuing", o.id)
         if done.status == client.VALID:
             self._good(o, status=orders.ISSUING, tries=0, next_at=self.now())
@@ -389,9 +439,9 @@ class Worker:
         # other problems (a chain that ends nowhere) are shown before the upload: the certificate
         # is paid for and stays
         if any(p.key == "key_mismatch" for p in checked.problems):
-            raise Failed("bad_certificate", problem="key_mismatch")
+            raise Final("bad_certificate", problem="key_mismatch")
         if len(chain) > orders.MAX_CERTIFICATE or not {n.lower() for n in checked.info.names} >= set(o.names):
-            raise Failed("bad_certificate", problem="names")
+            raise Final("bad_certificate", problem="names")
         orders.end(self._engine, o, self.now(), orders.FETCHED, certificate=chain, sha256=checked.info.sha256,
                    not_after=checked.info.not_after, error=None, params={})
         log.info("ACME order %d: certificate fetched, valid until %s", o.id, certs.info(checked.leaf).not_after)
@@ -430,14 +480,15 @@ class Worker:
             give_up = at - (o.finished_at or o.started_at) > CLEAN_AGE and isinstance(exc, TxtError)
             wait = min(CLEAN_MAX, timedelta(minutes=2 ** min(o.tries, 10)))
             later = o.key_until if o.key_until is not None and o.key_until > at else None
-            orders.save(self._engine, o, at, tries=o.tries + 1, next_at=later if give_up else at + wait)
+            orders.save(self._engine, o, at, tries=o.tries + 1, next_at=later if give_up else at + wait,
+                        key_gone=key_gone)
             log.warning("ACME order %d: cleaning up failed (%s)%s", o.id, exc, "; given up" if give_up else "")
             return
         if o.records and o.removals < 1:
             orders.save(self._engine, o, at, removals=1, tries=0, next_at=at + SECOND_REMOVAL)
             return
         until = None if key_gone or o.status == orders.FETCHED else o.key_until
-        orders.save(self._engine, o, at, records=(), tries=0, next_at=until, tidy=key_gone)
+        orders.save(self._engine, o, at, records=(), tries=0, next_at=until, key_gone=key_gone)
 
     # --- by itself ------------------------------------------------------------------------
 
@@ -449,7 +500,7 @@ class Worker:
         with self._engine.connect() as conn:
             last = next(iter(orders.recent(conn, 1)), None)
             waiting = [o for o in orders.with_certificate(conn) if o.status == orders.FETCHED]
-        if last is not None and (last.running or last.tidy is False and last.status == orders.UPLOADING):
+        if last is not None and (last.running or last.status == orders.UPLOADING):
             return None
         self._beat()
         inv = self._load()
@@ -466,8 +517,8 @@ class Worker:
         until = orders.pause_until(last)
         if until is not None and at < until:
             return None
-        order_id = orders.start(self._engine, names=s.acme_names, directory=s.acme_directory, actor="",
-                                automatic=True, at=at)
+        order_id = orders.start(self._engine, names=s.acme_names, directory=s.acme_directory,
+                                store=self._store(), actor="", automatic=True, at=at)
         if order_id is not None:
             log.info("ACME order %d started: the main certificate ends on %s", order_id,
                      main.not_after.strftime("%Y-%m-%d"))

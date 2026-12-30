@@ -7,8 +7,11 @@
 -- NULL when nothing is left to do. `records` are the TXT records that were (or were about
 -- to be) added, as JSON, NULL once they are gone for good; `removals` counts how often they
 -- were deleted. `certificate` is the chain as PEM; the private key is never here but under
--- /data/acme, encrypted, until `key_until`. `error` is a translation key, `params` its
--- JSON with the CA's own words, cleaned and cut. Times are UTC. Nothing is ever deleted.
+-- /data/acme, encrypted, until `key_until`; `key_gone` says that it is deleted, `store` names
+-- the folder it lies in (only a container with that folder goes on with the order). `error`
+-- is a translation key, `params` its JSON with the CA's own words, cleaned and cut. `version`
+-- counts the changes, so that two of them never overwrite each other. Times are UTC. Nothing
+-- is ever deleted.
 
 CREATE TABLE IF NOT EXISTS acme_order (
     id              INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
@@ -36,5 +39,7 @@ CREATE TABLE IF NOT EXISTS acme_order (
     started_at      DATETIME NOT NULL,
     updated_at      DATETIME NOT NULL,
     finished_at     DATETIME NULL,
-    tidy            BOOLEAN NOT NULL
+    key_gone        BOOLEAN NOT NULL,
+    store           VARCHAR(32) NOT NULL,
+    version         INTEGER NOT NULL
 );

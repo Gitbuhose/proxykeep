@@ -309,7 +309,8 @@ def test_background_job_from_order_to_certificate(settings, pebble):
     clock = [datetime.now(UTC).replace(microsecond=0)]
     left = []
     for _ in range(2):
-        order_id = orders.start(engine, names=names, directory=pebble.url, actor="admin", at=clock[0])
+        order_id = orders.start(engine, names=names, directory=pebble.url,
+                                store=account.store(settings).store_id(), actor="admin", at=clock[0])
         seen = []
         for _ in range(120):
             job = Worker(settings, engine, trust=certcheck.TrustStore((), 0, 0), load=lambda: None,
