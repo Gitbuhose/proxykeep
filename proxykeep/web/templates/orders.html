@@ -17,13 +17,13 @@
     <dl class="row small mb-2">
       <dt class="col-sm-3">{{ t('orders.ca') }}</dt><dd class="col-sm-9 text-break">{{ ca }}</dd>
       <dt class="col-sm-3">{{ t('orders.names') }}</dt><dd class="col-sm-9 text-break">{{ names | join(', ') }}</dd>
-      <dt class="col-sm-3">{{ t('orders.auto') }}</dt>
+      {% if not running %}<dt class="col-sm-3">{{ t('orders.auto') }}</dt>
       <dd class="col-sm-9" id="order-auto">
         {%- if not renew_days %}{{ t('orders.auto.off') }}
         {%- elif not inv.npm_ok or not ends %}{{ t('orders.auto.unknown') }}
         {%- elif not ours %}{{ t('orders.auto.other') }}
         {%- else %}{{ t('orders.auto.from', date=fmt_date(due), days=renew_days, end=fmt_date(ends)) }}{% endif -%}
-      </dd>
+      </dd>{% endif %}
     </dl>
     <form method="post" action="/orders/new">
       <input type="hidden" name="csrf_token" value="{{ csrf_for('/orders/new') }}">

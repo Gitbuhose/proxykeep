@@ -1157,14 +1157,15 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
     def orders_view(request: Request, sess, *, error: str | None = None, status: int = 200) -> HTMLResponse:
         with engine.connect() as conn:
             rows = acme_orders.recent(conn)
-        inv = load(with_dns=False)
-        main = inv.main_cert
+        running = any(o.running for o in rows)
+        inv = load(with_dns=False) if not running else None      # that page comes again every 15 s
+        main = inv.main_cert if inv is not None else None
         ends = main.not_after if main is not None else None
         ours = main is not None and main.info is not None and bool(set(main.info.names) & set(settings.acme_names))
         due = ends - timedelta(days=settings.acme_renew_days) if ends and ours and settings.acme_renew_days else None
         return render(request, "orders.html", {
             "rows": rows, "need": acme_missing(settings), "names": settings.acme_names, "inv": inv, "ends": ends,
-            "ours": ours, "due": due, "renew_days": settings.acme_renew_days, "running": any(o.running for o in rows),
+            "ours": ours, "due": due, "renew_days": settings.acme_renew_days, "running": running,
             "ca": ca_name(settings.acme_directory or ""), "error": error}, sess=sess, status=status)
 
     @app.get("/orders", response_class=HTMLResponse)
@@ -1395,17 +1396,21 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
             return []
         with engine.connect() as conn:
             rows = acme_orders.recent(conn, 20)
+            at = acme_orders.now(conn)
         found = []
         for i, o in enumerate(rows):
             link, params = f"/orders/{o.id}", {"id": o.id}
-            if o.running:
+            late = o.overdue(at, timedelta(hours=2))         # longer than any pause of the job
+            if o.running and late:
+                found.append(inventory.Finding("warn", "order_stuck", params, link))
+            elif o.running:
                 found.append(inventory.Finding("warn" if o.error else "info",
                                                "order_trouble" if o.error else "order_running", params, link))
             elif o.status == acme_orders.FETCHED:
                 found.append(inventory.Finding("info", "order_fetched", {**params, "until": o.not_after}, link))
             elif o.status == acme_orders.FAILED and i == 0:
                 found.append(inventory.Finding("warn", "order_failed", params, link))
-            if o.records_left:
+            if o.records_left or (o.records and late and not o.running):
                 found.append(inventory.Finding("warn", "order_records", params, link))
         return found
 

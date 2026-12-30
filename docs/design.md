@@ -1014,14 +1014,16 @@ click). It runs only with `ACME_DIRECTORY` and `ACME_KEY_SECRET` set. States:
 - **Only where the key is:** two containers may share the database but not `/data`. The folder
   with the keys has a random name (`/data/acme/store`), the row says which one it belongs to,
   and only a container with that folder goes on with the order or cleans it up. The page says
-  so; stopping works everywhere.
+  so; stopping works everywhere. An order nobody has looked at for two hours is a warning on the
+  overview; after seven days any container ends it, so that new orders are possible.
 - **Errors:** what may pass (no connection, 5xx, rate limit, DNS provider, NPM) is tried again
   after 1, 2, 4 ... 15 min or as long as the CA says; `serverInternal` at the CSR means "another
   order is still being processed" and waits 15 min. What the CA refuses ends the order with its
   words, but only until the CSR is handed in. From then on a certificate may be on its way, and
   the key with it is worth money: a refused question, another CA in the settings or an
   unreadable answer only waits; the CA's verdict on the order itself ends it. Given up after
-  three days, or seven once the CSR is handed in, and there only after asking once more.
+  three days; once the CSR is handed in after seven, and only if the CA itself says "not yet"
+  (after fourteen if it cannot be asked).
 - A challenge the CA leaves untouched for ten minutes is answered again.
 - **Cleaning up:** the records go once the CA has checked, and again 10 minutes after the end
   (a write whose answer was lost may arrive late), except values the running order needs as

@@ -18,7 +18,8 @@ added, the key before the order is sent. So the process may end anywhere.
 What the CA refuses in its own words ends the order. Everything else – no answer, a wrong API
 key, a locked account key – is tried again until the order is too old, and the page shows why.
 Once the request is handed in, a certificate may be on its way: from then on only the CA's
-verdict on the order itself, or a week without a result, ends it and with it the key.
+verdict on the order itself ends it and with it the key, or a week without a result (two if the
+CA cannot be asked).
 """
 
 from __future__ import annotations
@@ -48,6 +49,8 @@ TICK = 15.0                                 # seconds between two looks at the t
 AUTO_EVERY = timedelta(hours=1)             # how often the main certificate's expiry is looked at
 MAX_AGE = timedelta(days=3)                 # an order that does not get as far as the request by then ends
 MAX_AGE_ISSUING = timedelta(days=7)         # one the CA may be issuing: the key goes with it
+MAX_AGE_SILENT = timedelta(days=14)         # ... if the CA could not say how far it is
+ABANDONED = timedelta(days=7)               # so long overdue: the container with the key is gone
 ANSWER_AGAIN = timedelta(minutes=10)        # a challenge still untouched: tell the CA once more
 HANDED_IN = (orders.READY, orders.ISSUING)
 RETRY_MAX = timedelta(minutes=15)
@@ -117,6 +120,7 @@ class Worker:
         self._auto_at: datetime | None = None
         self._holder: str | None = None
         self._store_id: str | None = None
+        self._ca_state: str | None = None         # what the CA said about the order in this step
 
     # --- the thread ----------------------------------------------------------------------
 
@@ -167,6 +171,7 @@ class Worker:
                 self._handle(order_id)
             if auto:
                 self._auto_at = at + AUTO_EVERY
+                self._abandoned(at)
                 started = self._automatic(at)
                 if started is not None:
                     self._handle(started)
@@ -211,10 +216,14 @@ class Worker:
         if o.status not in HANDED_IN and at - o.started_at > MAX_AGE:
             self._give_up(o, MAX_AGE)
             return
+        self._ca_state = None
         self._try(o)
-        o = self._fresh(o.id)                         # only after asking: the certificate may be there
-        if o.status in HANDED_IN and at - o.started_at > MAX_AGE_ISSUING and o.next_at > self.now():
-            self._give_up(o, MAX_AGE_ISSUING)
+        o = self._fresh(o.id)
+        # the certificate may lie there ready: only the CA's own "not yet" ends an old order, not a
+        # look that failed
+        age = MAX_AGE_ISSUING if self._ca_state in (client.READY, client.PROCESSING) else MAX_AGE_SILENT
+        if o.status in HANDED_IN and at - o.started_at > age and o.next_at > self.now():
+            self._give_up(o, age)
 
     def _give_up(self, o: Order, age: timedelta) -> None:
         params = {**o.params, "hours": int(age.total_seconds() // 3600)}
@@ -309,6 +318,7 @@ class Worker:
                 log.info("ACME order %d for %s placed", o.id, ", ".join(o.names))
             else:
                 order = ca.order(o.order_url)
+            self._ca_state = order.status
             if order.status == client.PENDING:
                 self._authorise(ca, o, order)
             elif order.status == client.READY:
@@ -485,12 +495,25 @@ class Worker:
             log.warning("ACME order %d: cleaning up failed (%s)%s", o.id, exc, "; given up" if give_up else "")
             return
         if o.records and o.removals < 1:
-            orders.save(self._engine, o, at, removals=1, tries=0, next_at=at + SECOND_REMOVAL)
+            orders.save(self._engine, o, at, removals=1, tries=0, next_at=at + SECOND_REMOVAL, key_gone=key_gone)
             return
         until = None if key_gone or o.status == orders.FETCHED else o.key_until
         orders.save(self._engine, o, at, records=(), tries=0, next_at=until, key_gone=key_gone)
 
     # --- by itself ------------------------------------------------------------------------
+
+    def _abandoned(self, at: datetime) -> None:
+        """An order of a container that is gone would hold up every other one for good. Key and
+        records are that one's business, should it come back."""
+        with self._engine.connect() as conn:
+            last = next(iter(orders.recent(conn, 1)), None)
+        if (last is not None and last.store != self._store() and (last.running or last.status == orders.UPLOADING)
+                and last.overdue(at, ABANDONED)):
+            try:
+                self._fail(last.id, Final("abandoned")) if last.running else orders.save(
+                    self._engine, last, at, status=orders.FETCHED)
+            except Gone:
+                pass
 
     def _automatic(self, at: datetime) -> int | None:
         """An order when the main certificate ends soon and no successor is there or on its way."""
@@ -509,7 +532,8 @@ class Worker:
             return None                               # NPM is away, or its main certificate is another one
         if main.not_after - at > timedelta(days=s.acme_renew_days):
             return None
-        there = [o.not_after for o in waiting if set(o.names) >= set(s.acme_names)]
+        waiting = [o for o in waiting if set(o.names) >= set(s.acme_names)]
+        there = [o.not_after for o in waiting]
         there += [c.not_after for c in inv.certs.values()
                   if c.info is not None and set(c.info.names) >= set(s.acme_names)]
         if any(orders.is_successor(end, main.not_after, at) for end in there):

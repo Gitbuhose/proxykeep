@@ -88,6 +88,10 @@ class Order:
         """TXT records may be left at the DNS provider and nobody tries to delete them any more."""
         return bool(self.records) and self.next_at is None
 
+    def overdue(self, at: datetime, by: timedelta) -> bool:
+        """The background job should have looked long ago: the container with the key is off or gone."""
+        return self.next_at is not None and at - self.next_at > by
+
 
 def _utc(value: datetime | None) -> datetime | None:
     return value.replace(tzinfo=UTC) if value is not None and value.tzinfo is None else value

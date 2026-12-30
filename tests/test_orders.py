@@ -388,6 +388,54 @@ def test_certificate_that_waited_at_the_ca_is_fetched(site, days):
     assert site.tick(i).status == "fetched" and site.keys()
 
 
+@pytest.mark.parametrize("path", ["/directory", "/cert/"])
+def test_one_failed_look_at_an_old_order_costs_nothing(site, path):
+    i = site.start()
+    site.drive(i, "issuing")
+    site.ca.processing_polls = 0
+    site.at += timedelta(days=8)
+    site.restart()
+    site.ca.hook = lambda m, p: httpx.Response(503) if p.startswith(path) else None
+    o = site.tick(i)
+    assert (o.status, o.error) == ("issuing", "ca") and site.keys()
+    site.ca.hook = None
+    assert site.drive(i, "fetched")
+
+
+def test_silent_ca_is_given_up_after_two_weeks(site):
+    i = site.start()
+    site.drive(i, "issuing")
+    site.ca.hook = lambda m, p: httpx.Response(503)
+    o = site.drive(i, "failed", steps=1500)
+    assert o.params["hours"] == 14 * 24 and site.at - o.started_at < timedelta(days=14, minutes=16)
+
+
+def test_old_order_that_makes_progress_goes_on(site):
+    """Eight days old, and only now the CA takes the request."""
+    i = site.start()
+    site.ca.orders.append({"n": 0, "status": "processing"})
+    site.drive(i, "ready")
+    site.at += timedelta(days=8)
+    site.ca.orders[0]["status"] = "valid"
+    real = site.ca.finalize
+
+    def at_once(order, payload):
+        real(order, payload)
+        order["status"] = "valid"
+        return site.ca.answer(200, site.ca.show(order))
+    site.ca.finalize = at_once
+    assert site.tick(i).status == "fetched"
+
+
+def test_order_the_ca_declares_invalid_while_issuing(site):
+    i = site.start()
+    site.drive(i, "issuing")
+    site.ca.orders[0].update(status="invalid", error={"type": "urn:ietf:params:acme:error:rejectedIdentifier",
+                                                      "detail": "no"})
+    o = site.tick(i)
+    assert (o.status, o.error, o.params["type"]) == ("failed", "invalid", "rejectedIdentifier")
+
+
 def refusal(site, kind="unauthorized", status=403, **headers):
     return httpx.Response(status, json={"type": f"urn:ietf:params:acme:error:{kind}", "detail": "not now"},
                           headers={"Replay-Nonce": site.ca.nonce(), **headers})
@@ -646,6 +694,44 @@ def test_order_of_another_container(site):
     assert 'id="order-elsewhere"' in page and 'id="order-upload"' not in page
 
 
+def test_order_of_a_container_that_is_gone(site):
+    """It does not hold up new orders for good."""
+    main_ends_in(site, 40)
+    i = site.start()
+    site.tick(i)
+    with site.engine.begin() as conn:
+        conn.execute(acme_order.update().values(store="0" * 32, next_at=site.at.replace(tzinfo=None)))
+    site.at += timedelta(days=6, hours=23)
+    assert automatic(site).running
+    site.at += timedelta(hours=2)
+    o = automatic(site)
+    assert (o.id, o.status, o.error) == (i, "failed", "abandoned") and o.records and not o.key_gone
+    assert site.start() == i + 1
+
+
+def test_upload_of_a_container_that_is_gone(site):
+    main_ends_in(site, 40)
+    i = fetched(site)
+    orders.save(site.engine, site.get(i), site.at, status="uploading", next_at=site.at)
+    with site.engine.begin() as conn:
+        conn.execute(acme_order.update().values(store="0" * 32))
+    site.at += timedelta(days=8)
+    assert automatic(site).status == "fetched"
+
+
+def test_overview_says_when_nobody_looks(site):
+    site.c.get("/lang/en")
+    i = site.start()
+    assert "Nobody takes care" not in site.c.get("/").text
+    with site.engine.begin() as conn:
+        conn.execute(acme_order.update().values(next_at=datetime(2026, 1, 1)))
+    assert f"Nobody takes care of order {i}" in site.c.get("/").text
+    with site.engine.begin() as conn:
+        conn.execute(acme_order.update().values(status="stopped", open_slot=None,
+                                                records='[["_acme-challenge.a","b"]]'))
+    assert f"TXT records of order {i} could not be deleted" in site.c.get("/").text
+
+
 def test_name_of_the_key_folder(tmp_path):
     a, b = KeyStore(str(tmp_path / "a"), "s"), KeyStore(str(tmp_path / "b"), "s")
     for x in ("a", "b"):
@@ -888,6 +974,15 @@ def test_by_itself_again_after_a_reissue(site):
     assert site.get(first.id).status == "discarded" and site.settle(first.id).key_gone
 
 
+def test_by_itself_leaves_a_result_for_other_names_alone(site):
+    main_ends_in(site, 15)
+    first = site.drive(automatic(site).id, "fetched")
+    site.settings = replace(site.settings, acme_names=(*site.settings.acme_names, "example.net"))
+    site.restart()
+    site.at += timedelta(days=4)
+    assert automatic(site).id == first.id + 1 and site.get(first.id).status == "fetched"
+
+
 def test_by_itself_again_a_day_after_a_failure(site):
     main_ends_in(site, 15)
     site.ca.hook = lambda m, p: httpx.Response(403, json={"type": "urn:ietf:params:acme:error:unauthorized"},
@@ -945,6 +1040,12 @@ def test_page_without_an_account(site):
     next(site.folder.glob("account-*.pem")).unlink()
     page = site.c.get("/orders").text
     assert "acme-register" in page and "/orders/new" not in page
+
+
+def test_page_that_reloads_does_not_ask_npm(site):
+    site.start()
+    calls = len(site.npm.calls)
+    assert 'http-equiv="refresh"' in site.c.get("/orders").text and len(site.npm.calls) == calls
 
 
 def test_menu_only_with_a_ca(make):
@@ -1140,6 +1241,30 @@ def test_to_ssh_targets_and_again_while_the_key_is_kept(with_target):
         assert all(p.cert_action_id == o.cert_action_id for p in sshdeliver.recent(conn))
     assert site.keys() and o.key_until - site.at > timedelta(days=6)
     assert site.settle(i).key_gone and site.keys() == [] and site.at >= o.key_until
+
+
+def test_cleaning_given_up_while_the_key_is_kept(with_target):
+    """The records stay for good, the key still goes when its time is over."""
+    site = with_target
+    i = fetched(site)
+    with site.engine.begin() as conn:
+        conn.execute(acme_order.update().values(records=json.dumps([[RECORD, "a" * 43]]),
+                                                finished_at=(site.at - timedelta(days=8)).replace(tzinfo=None)))
+    site.dns.hook = lambda r: error(500, "X")
+    site.post(f"/orders/{i}/upload", page=f"/orders/{i}")
+    o = site.tick(i)
+    assert o.next_at == o.key_until and not o.key_gone and site.keys()
+    o = site.settle(i)
+    assert o.key_gone and o.records_left and site.keys() == []
+
+
+def test_row_says_at_once_that_the_key_is_gone(site):
+    i = fetched(site)
+    with site.engine.begin() as conn:
+        conn.execute(acme_order.update().values(removals=0, records=json.dumps([[RECORD, "a" * 43]])))
+    site.end(i)
+    o = site.tick(i)
+    assert o.removals == 1 and o.next_at is not None and o.key_gone and site.keys() == []
 
 
 def test_key_is_not_kept_for_targets_without_an_ssh_key(with_target):
