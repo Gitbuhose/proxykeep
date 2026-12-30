@@ -50,6 +50,7 @@ AUTO_EVERY = timedelta(hours=1)             # how often the main certificate's e
 MAX_AGE = timedelta(days=3)                 # an order that does not get as far as the request by then ends
 MAX_AGE_ISSUING = timedelta(days=7)         # ... that the CA keeps `ready`; and how long it may issue
 MAX_AGE_SILENT = timedelta(days=14)         # ... if the CA could not say how far it is ...
+PAUSED = timedelta(hours=2)                 # longer than any wait between two looks: nobody was here
 SILENT_TRIES = 100                          # ... in so many looks in a row (a day): not after a long sleep
 ABANDONED = timedelta(days=7)               # so long overdue: the container with the key is gone
 ANSWER_AGAIN = timedelta(minutes=10)        # a challenge still untouched: tell the CA once more
@@ -128,6 +129,7 @@ class Worker:
         self._auto_at: datetime | None = None
         self._holder: str | None = None
         self._store_id: str | None = None
+        self._paused = False                      # this step is the first after a long sleep
         self._ca_state: str | None = None         # what the CA said about the order in this step
 
     # --- the thread ----------------------------------------------------------------------
@@ -225,6 +227,7 @@ class Worker:
             self._fail(o.id, _too_long(o, MAX_AGE))
             return
         self._ca_state = None
+        self._paused = at - o.updated_at > PAUSED
         self._try(o)
         o = self._fresh(o.id)
         # the certificate may lie there ready: only the CA's own "not yet" ends the wait after a
@@ -281,7 +284,7 @@ class Worker:
 
     def _later(self, order_id: int, key: str, params: dict, at_least: timedelta = timedelta()) -> None:
         o, at = self._fresh(order_id), self.now()
-        tries = o.tries if o.error is not None else 0        # failed looks in a row, no good ones
+        tries = o.tries if o.error is not None and not self._paused else 0       # failed looks in a row
         wait = max(at_least, min(RETRY_MAX, timedelta(minutes=2 ** min(tries, 10))))
         orders.save(self._engine, o, at, error=key, params=params, tries=tries + 1, next_at=at + wait)
         log.warning("ACME order %d: %s %s; next try in %d s", o.id, key, params, wait.total_seconds())

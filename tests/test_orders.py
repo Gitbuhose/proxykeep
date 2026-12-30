@@ -411,6 +411,21 @@ def test_one_failed_look_at_an_old_order_costs_nothing(site, path, days):
     assert site.drive(i, "fetched")
 
 
+def test_outage_then_a_long_pause_then_one_failed_look(site):
+    """The failed looks before the pause do not count for the time after it."""
+    i = site.start()
+    site.drive(i, "issuing")
+    site.ca.hook = lambda m, p: httpx.Response(503)
+    while site.get(i).tries < 120 or site.get(i).error is None:
+        site.tick(i)
+    site.at += timedelta(days=20)
+    site.restart()
+    o = site.tick(i)
+    assert (o.status, o.error, o.tries) == ("issuing", "ca", 1) and site.keys()
+    site.ca.hook, site.ca.processing_polls = None, 0
+    assert site.drive(i, "fetched")
+
+
 def test_silent_ca_is_given_up_after_two_weeks(site):
     i = site.start()
     site.drive(i, "issuing")
@@ -1339,6 +1354,10 @@ def test_records_that_stay_do_not_keep_the_key_longer(with_target, monkeypatch):
     monkeypatch.setattr(orders, "now", lambda conn: site.at)
     while not site.get(i).key_gone:
         assert site.at <= until and "The key of order" not in site.c.get("/").text
+        if site.get(i).next_at == until:                      # just due, and the job has not looked yet
+            site.at = until + timedelta(seconds=10)
+            assert site.get(i).tries >= 5 and "The key of order" not in site.c.get("/").text
+            site.at = until
         site.tick(i)
     assert site.at == until and site.keys() == []
 
