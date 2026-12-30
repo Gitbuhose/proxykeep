@@ -18,12 +18,15 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from urllib.parse import urlsplit
 
-SECRET_NAMES = ("NPM_PASSWORD", "ADGUARD_PASSWORD", "DATABASE_PASSWORD", "APP_SECRET", "ADMIN_PASSWORD_HASH")
+SECRET_NAMES = ("NPM_PASSWORD", "ADGUARD_PASSWORD", "DATABASE_PASSWORD", "APP_SECRET", "ADMIN_PASSWORD_HASH",
+                "ACME_KEY_SECRET", "ACME_EAB_KID", "ACME_EAB_HMAC")
 DNS_PROVIDERS = ("adguard", "none")
 DB_MIGRATE_MODES = ("auto", "off")
 COOKIE_SECURE_MODES = ("auto", "true", "false")
 HOST_RE = re.compile(r"^(\*\.)?[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?$")
 DOMAIN_RE = re.compile(r"^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$")
+EMAIL_RE = re.compile(r"[A-Za-z0-9._+-]{1,64}@[A-Za-z0-9.-]{1,253}")
+EAB_KID_RE = re.compile(r"[\x21-\x7e]{1,255}")              # RFC 8555, 7.3.4: an ASCII string
 USER_RE = re.compile(r"^[A-Za-z0-9._@-]{1,64}$")
 
 
@@ -42,6 +45,8 @@ def _secret(env: Mapping[str, str], name: str) -> str | None:
                 value = fh.read().rstrip("\r\n")
         except OSError as exc:
             raise ConfigError(f"{name}_FILE: cannot read {path} ({exc.strerror})") from None
+        except UnicodeDecodeError:
+            raise ConfigError(f"{name}_FILE: {path} is not text (UTF-8)") from None
         return value or None
     return direct or None
 
@@ -112,6 +117,24 @@ def _source(env: Mapping[str, str]) -> str | None:
     return ",".join(out) or None
 
 
+def _acme_directory(env: Mapping[str, str]) -> str | None:
+    """ACME_DIRECTORY: the CA's directory URL, exactly as the CA names it. HTTPS only: over
+    plain HTTP anybody on the way could hand out URLs and certificates of their own."""
+    raw = (env.get("ACME_DIRECTORY") or "").strip()
+    if not raw:
+        return None
+    try:
+        parts = urlsplit(raw)
+        ok = parts.scheme == "https" and bool(parts.hostname) and parts.port != 0
+    except ValueError:
+        ok = False
+    if not ok or not raw.isascii() or not raw.isprintable() or " " in raw or len(raw) > 1000:
+        raise ConfigError("ACME_DIRECTORY must be an https:// URL")
+    if parts.username is not None or parts.password is not None or parts.fragment:
+        raise ConfigError("ACME_DIRECTORY must not contain credentials or a fragment")
+    return raw
+
+
 def _int(env: Mapping[str, str], name: str, default: int, lo: int, hi: int) -> int:
     raw = (env.get(name) or "").strip()
     if not raw:
@@ -162,7 +185,17 @@ class Settings:
     tls_key_file: str | None = None
     ssh_key_file: str | None = None    # stage 3b: client key for SSH targets (path, read when needed)
     ssh_source: str | None = None      # stage 3c: where ProxyKeep comes from, for `from=` in the setup block
+    acme_directory: str | None = None  # stage 4: directory URL of the ACME CA; empty: ACME is off
+    acme_email: str | None = None      # contact of the ACME account (optional)
+    acme_eab_kid: str | None = field(default=None, repr=False)      # external account binding, for
+    acme_eab_hmac: str | None = field(default=None, repr=False)     # the registration only
+    acme_key_secret: str | None = field(default=None, repr=False)   # encrypts the keys under /data/acme
     tz: str = "UTC"
+
+    @property
+    def acme_configured(self) -> bool:
+        """Both the CA and the secret for the keys: without the secret stage 4 stays off."""
+        return bool(self.acme_directory and self.acme_key_secret)
 
     @property
     def tls_enabled(self) -> bool:
@@ -264,6 +297,24 @@ def load(env: Mapping[str, str] | None = None) -> Settings:
     if app_secret is not None and len(app_secret) < 32:
         raise ConfigError("APP_SECRET must be at least 32 characters long")
 
+    acme_email = (env.get("ACME_EMAIL") or "").strip() or None
+    if acme_email is not None and not EMAIL_RE.fullmatch(acme_email):
+        raise ConfigError("ACME_EMAIL is not a valid e-mail address")
+    acme_key_secret = _secret(env, "ACME_KEY_SECRET")
+    if acme_key_secret is not None and (len(acme_key_secret.strip()) < 32 or not acme_key_secret.isprintable()):
+        raise ConfigError("ACME_KEY_SECRET must be at least 32 printable characters long")
+    if acme_key_secret is not None and acme_key_secret == app_secret:
+        raise ConfigError("ACME_KEY_SECRET must not be the same as APP_SECRET")
+    eab_kid, eab_hmac = _secret(env, "ACME_EAB_KID"), _secret(env, "ACME_EAB_HMAC")
+    if bool(eab_kid) != bool(eab_hmac):
+        raise ConfigError("set both ACME_EAB_KID and ACME_EAB_HMAC, or neither")
+    if eab_kid is not None:
+        from proxykeep.acme.jws import mac_key
+        if not EAB_KID_RE.fullmatch(eab_kid):
+            raise ConfigError("ACME_EAB_KID may contain printable ASCII characters only")
+        if mac_key(eab_hmac) is None:
+            raise ConfigError("ACME_EAB_HMAC is not a base64url key as the CA shows it")
+
     return Settings(
         data_dir=data_dir,
         database_url=database_url,
@@ -295,5 +346,10 @@ def load(env: Mapping[str, str] | None = None) -> Settings:
         tls_key_file=tls_key,
         ssh_key_file=(env.get("SSH_KEY_FILE") or "").strip() or None,
         ssh_source=_source(env),
+        acme_directory=_acme_directory(env),
+        acme_email=acme_email,
+        acme_eab_kid=eab_kid,
+        acme_eab_hmac=eab_hmac,
+        acme_key_secret=acme_key_secret,
         tz=tz,
     )

@@ -753,5 +753,16 @@
   "overview.path.ok": "{count} inside ✓",
   "overview.path.check": "{count} to check",
   "overview.targets_current": "{current} of {total} have the current certificate",
-  "overview.targets_none": "No targets set up."
+  "overview.targets_none": "No targets set up.",
+  "detail.acme.directory": "The CA answers",
+  "detail.acme.binding": "The CA answers; it wants an external account binding (EAB)",
+  "detail.acme.no_account": "No account yet – run: proxykeep acme-register",
+  "detail.acme.account": "Account valid",
+  "detail.acme.account_state": "The CA has closed the account ({state})",
+  "detail.acme.refused": "The CA refused ({type}): {detail}",
+  "detail.acme.key_missing": "The account key is missing under /data/acme",
+  "detail.acme.key_unreadable": "The account key under /data/acme cannot be read (owner 10001, mode 600?) or is damaged",
+  "detail.acme.key_locked": "The account key does not open with this ACME_KEY_SECRET (changed since?)",
+  "detail.acme.key_exists": "An account key exists already; run the command again",
+  "detail.acme.key_unwritable": "The account key cannot be written under /data/acme – may user 10001 write there?"
 }

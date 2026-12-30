@@ -320,7 +320,7 @@ proxy host in NPM, then `ADGUARD_URL=https://…`.
 Everything is set through environment variables; [`.env.example`](.env.example) lists
 them all with comments. Passwords can be given as files (`NPM_PASSWORD_FILE`,
 `ADGUARD_PASSWORD_FILE`, `DATABASE_PASSWORD_FILE`, `APP_SECRET_FILE`,
-`ADMIN_PASSWORD_HASH_FILE`), which is how `compose.yaml` passes them in.
+`ADMIN_PASSWORD_HASH_FILE`, `ACME_KEY_SECRET_FILE`, `ACME_EAB_KID_FILE`, `ACME_EAB_HMAC_FILE`), which is how `compose.yaml` passes them in.
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
@@ -344,6 +344,10 @@ them all with comments. Passwords can be given as files (`NPM_PASSWORD_FILE`,
 | `TLS_CERT_FILE`, `TLS_KEY_FILE` | – | serve HTTPS: certificate (PEM, may hold the chain) and its key (PEM, no password); both or neither |
 | `SSH_KEY_FILE` | – | Ed25519 private key without passphrase for [SSH targets](#ssh-targets), readable for user 10001; without it pushing over SSH is off |
 | `SSH_SOURCE` | – | address ProxyKeep connects from, as an SSH target sees it (behind Docker's NAT the Docker host's); several addresses or networks comma-separated; only for `from=` in the setup block |
+| `ACME_DIRECTORY` | – | directory URL of an ACME CA (`https://`); ACME is in the making, so far only the account (`proxykeep acme-register`) |
+| `ACME_KEY_SECRET` | – | encrypts the ACME keys under `/data/acme` (at least 32 characters, not in the same backup as `/data`); without it ACME is off |
+| `ACME_EAB_KID`, `ACME_EAB_HMAC` | – | external account binding from the CA's customer account, only for the registration; both or neither |
+| `ACME_EMAIL` | – | contact address of the ACME account |
 
 ### Database
 

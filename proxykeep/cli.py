@@ -9,7 +9,8 @@ Commands:
     db-status      show the schema version; exit code 3 if it is older than the code
     hash-password  print a hash for ADMIN_PASSWORD_HASH (password from the terminal or stdin)
     set-password   set the password of an account in the database (creates it if missing)
-    check          run the connection test against NPM and the DNS provider
+    check          run the connection test against NPM, the DNS provider and the ACME CA
+    acme-register  create the account at the ACME CA (once; needs --accept-terms)
     healthcheck    exit 0 if the web application answers on LISTEN_PORT, over HTTPS when TLS is on
     version        print the version
 """
@@ -159,12 +160,53 @@ def cmd_check(settings: config.Settings, _args) -> int:
                   f"{tr.t('en', f'targets.key.err.{exc.code}', file=settings.ssh_key_file)}")
     else:
         print("ssh: not configured (SSH_KEY_FILE)")
+    if settings.acme_configured:
+        from proxykeep.acme import account
+        for c in account.check(settings):
+            failed = failed or c.state == "fail"
+            print(f"{c.state.upper():8} {c.area:4} {c.name:12} {tr.t('en', c.detail, **c.params)}")
+    elif settings.acme_directory:
+        print("acme: off (ACME_KEY_SECRET is not set)")
+    else:
+        print("acme: not configured (ACME_DIRECTORY)")
     return 1 if failed else 0
+
+
+def cmd_acme_register(settings: config.Settings, args) -> int:
+    from proxykeep.acme import account
+    from proxykeep.acme.keystore import KeyStoreError
+    from proxykeep.providers import ProviderError
+    from proxykeep.web.i18n import Translator
+    if not settings.acme_configured:
+        raise config.ConfigError("set ACME_DIRECTORY and ACME_KEY_SECRET first")
+
+    def fail(text: str) -> int:
+        print(f"error: {text}", file=sys.stderr)
+        return 1
+
+    try:
+        result = account.register(settings, accept_terms=args.accept_terms)
+    except account.TermsNotAccepted as exc:
+        return fail(f"the CA asks to accept its terms ({exc.terms or 'it names no address for them'}); "
+                    "read them, then run this again with --accept-terms")
+    except account.BindingMissing:
+        return fail("this CA wants an external account binding: set ACME_EAB_KID and ACME_EAB_HMAC")
+    except KeyStoreError as exc:
+        return fail(Translator().t("en", f"detail.acme.key_{exc.code}"))
+    except ProviderError as exc:
+        problem = getattr(exc, "problem", None)
+        if problem is not None:
+            return fail(f"the CA refused ({problem.type or 'no type'}): {problem.detail}")
+        return fail(Translator().t("en", f"err.{exc.kind}", status=exc.status or ""))
+    print(f"ACME account {'created' if result.created else 'exists already'}, status {result.status}")
+    if settings.acme_eab_kid and result.status == "valid":
+        print("ACME_EAB_KID and ACME_EAB_HMAC are no longer needed; remove them from the configuration")
+    return 0 if result.status == "valid" else 1
 
 
 COMMANDS = {
     "serve": cmd_serve, "migrate": cmd_migrate, "db-status": cmd_db_status, "hash-password": cmd_hash_password,
-    "set-password": cmd_set_password, "check": cmd_check,
+    "set-password": cmd_set_password, "check": cmd_check, "acme-register": cmd_acme_register,
 }
 
 
@@ -204,6 +246,8 @@ def main(argv: list[str] | None = None) -> int:
         sub.add_parser(name)
     sp = sub.add_parser("set-password")
     sp.add_argument("--user", help="account name (default: ADMIN_USER)")
+    ar = sub.add_parser("acme-register")
+    ar.add_argument("--accept-terms", action="store_true", help="you have read and accept the terms of the CA")
     args = parser.parse_args(argv)
 
     if args.command == "version":
