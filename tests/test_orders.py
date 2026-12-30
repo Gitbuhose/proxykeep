@@ -490,6 +490,15 @@ def test_stop_while_the_records_are_added(site):
     assert o.status == "stopped" and o.tidy and site.dns.values(RECORD) == []
 
 
+def test_stop_while_the_order_is_sent(site):
+    """Nothing is added to the zone after the click."""
+    i = site.start()
+    site.ca.hook = lambda m, p: orders.end(site.engine, site.get(i), site.at,
+                                           orders.STOPPED) and None if p == "/new-order" else None
+    site.worker.tick()
+    assert site.get(i).status == "stopped" and site.dns.calls == [] and site.settle(i).tidy and site.keys() == []
+
+
 def test_record_that_arrives_late_is_deleted_as_well(site):
     i = site.start()
     site.tick(i)
@@ -512,6 +521,18 @@ def test_records_that_cannot_be_deleted_are_named(site):
     page = site.c.get(f"/orders/{i}").text
     assert 'id="order-records"' in page and all(v in page for _n, v in o.records)
     assert f"/orders/{i}" in site.c.get("/").text
+
+
+def test_order_that_cannot_be_cleaned_does_not_block_the_next(site, monkeypatch):
+    i = site.start()
+    site.tick(i)
+    site.post(f"/orders/{i}/end", page=f"/orders/{i}")
+    monkeypatch.setattr(worker.Worker, "_remove_records", lambda self, o: 1 / 0)
+    j = site.start()
+    site.worker.tick()
+    assert site.get(j).status == "dns" and site.get(i).next_at > site.at
+    monkeypatch.undo()
+    assert site.settle(i).tidy
 
 
 def test_cleaning_up_spares_the_records_of_the_next_order(site):
@@ -611,8 +632,9 @@ def test_by_itself_again_a_day_after_a_failure(site):
 @pytest.mark.parametrize("env", [{"ACME_RENEW_DAYS": "0"}, {"ACME_NAMES": None}, {"ACME_DNS_PROVIDER": None}])
 def test_not_by_itself(make, env):
     site = make(env)
-    main_ends_in(site, 5)
-    assert automatic(site) is None
+    for days in (5, -1):
+        main_ends_in(site, days)
+        assert automatic(site) is None
 
 
 def test_not_by_itself_for_another_certificate(site):
@@ -692,7 +714,8 @@ def test_into_npm_with_a_click(site):
     sent = site.npm.find_cert(o.npm_cert_id)
     assert sent["nice_name"] == "from the CA"
     assert len(site.npm.keys) == 1 and "PRIVATE KEY" in site.npm.keys[0]
-    assert site.settle(i).tidy and site.keys() == []          # no SSH target: the key goes at once
+    at = site.at
+    assert site.settle(i).tidy and site.keys() == [] and site.at == at          # no SSH target: at once
     assert 'id="order-upload"' not in site.c.get(f"/orders/{i}").text
 
 

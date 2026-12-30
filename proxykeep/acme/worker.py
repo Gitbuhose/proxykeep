@@ -422,7 +422,11 @@ class Worker:
                 key_gone = True
             if o.records:
                 self._remove_records(o)
-        except (TxtError, KeyStoreError) as exc:
+        except LockLost:
+            raise
+        except Exception as exc:  # noqa: BLE001 - one row that cannot be cleaned must not block the others
+            if not isinstance(exc, (TxtError, KeyStoreError)):
+                log.exception("order %d: unexpected error", o.id)
             give_up = at - (o.finished_at or o.started_at) > CLEAN_AGE and isinstance(exc, TxtError)
             wait = min(CLEAN_MAX, timedelta(minutes=2 ** min(o.tries, 10)))
             later = o.key_until if o.key_until is not None and o.key_until > at else None
