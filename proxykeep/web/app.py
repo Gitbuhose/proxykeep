@@ -1241,7 +1241,8 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
             "elsewhere": elsewhere, "clicked": clicked, "action": action, "pushed": pushed,
             "targets": targets, "ssh_key": key, "ca": ca_name(order.directory),
             "name": name if name is not None else (upload.default_name(info) if info else ""),
-            "wait": settings.acme_dns_wait, "can": order_can(order), "replaced": settings.acme_renew_days > 0,
+            "wait": settings.acme_dns_wait, "can": order_can(order), "key_left": order.key_left(state.worker.now()),
+            "replaced": settings.acme_renew_days > 0,
             "ticked": ticked if ticked is not None else {r.id for r in targets if r.push_default}},
             sess=sess, status=status)
 
@@ -1414,7 +1415,7 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
                 found.append(inventory.Finding("warn", "order_failed", params, link))
             if fresh and (o.records_left or (o.records and late and not o.running)):
                 found.append(inventory.Finding("warn", "order_records", params, link))
-            if fresh and o.key_left(at):
+            if o.key_left(at):
                 found.append(inventory.Finding("warn", "order_key", params, link))
         return found
 

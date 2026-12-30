@@ -348,6 +348,12 @@ def test_dns_provider_refuses_and_recovers(site):
     site.dns.hook = lambda r: error(401, "UNAUTHORIZED")
     o = site.tick(i)
     assert (o.status, o.error, o.params["code"], o.records_at) == ("dns", "dns", "UNAUTHORIZED", None)
+    waits = []
+    for _ in range(6):                                        # less and less often
+        before = site.at
+        site.tick(i)
+        waits.append((site.at - before).total_seconds() / 60)
+    assert waits == [1, 2, 4, 8, 15, 15]
     assert "UNAUTHORIZED" in site.c.get(f"/orders/{i}").text
     assert "keeps trying" in site.c.get("/", headers={"accept-language": "en"}).text
     site.dns.hook = None
@@ -388,15 +394,18 @@ def test_certificate_that_waited_at_the_ca_is_fetched(site, days):
     assert site.tick(i).status == "fetched" and site.keys()
 
 
-@pytest.mark.parametrize("path", ["/directory", "/cert/"])
-def test_one_failed_look_at_an_old_order_costs_nothing(site, path):
+@pytest.mark.parametrize("path,days", [("/directory", 8), ("/cert/", 8), ("/directory", 40), ("/cert/", 40)])
+def test_one_failed_look_at_an_old_order_costs_nothing(site, path, days):
     i = site.start()
     site.drive(i, "issuing")
+    with site.engine.begin() as conn:                         # asked for days before that
+        conn.execute(acme_order.update().values(tries=500))
     site.ca.processing_polls = 0
-    site.at += timedelta(days=8)
+    site.at += timedelta(days=days)
     site.restart()
     site.ca.hook = lambda m, p: httpx.Response(503) if p.startswith(path) else None
-    o = site.tick(i)
+    for _ in range(50):
+        o = site.tick(i)
     assert (o.status, o.error) == ("issuing", "ca") and site.keys()
     site.ca.hook = None
     assert site.drive(i, "fetched")
@@ -886,7 +895,9 @@ def test_key_that_cannot_be_deleted_is_never_given_up(site, monkeypatch):
         assert site.tick(i).next_at is not None
     assert site.get(i).records == () and site.dns.values(RECORD) == []         # these go all the same
     monkeypatch.setattr(orders, "now", lambda conn: site.at)
-    assert f"The key of order {i} could not be deleted" in site.c.get("/").text
+    site.at += timedelta(days=60)
+    for page in ("/", f"/orders/{i}"):
+        assert f"The key of order {i} could not be deleted" in site.c.get(page).text
     monkeypatch.undo()
     assert site.settle(i).key_gone and site.keys() == []
 
@@ -1314,6 +1325,22 @@ def test_cleaning_given_up_while_the_key_is_kept(with_target):
     assert o.next_at == o.key_until and not o.key_gone and site.keys()
     o = site.settle(i)
     assert o.key_gone and o.records_left and site.keys() == []
+
+
+def test_records_that_stay_do_not_keep_the_key_longer(with_target, monkeypatch):
+    site = with_target
+    site.c.get("/lang/en")
+    i = fetched(site)
+    with site.engine.begin() as conn:
+        conn.execute(acme_order.update().values(records=json.dumps([[RECORD, "a" * 43]])))
+    site.dns.hook = lambda r: error(500, "X")
+    site.post(f"/orders/{i}/upload", page=f"/orders/{i}")
+    until = site.get(i).key_until
+    monkeypatch.setattr(orders, "now", lambda conn: site.at)
+    while not site.get(i).key_gone:
+        assert site.at <= until and "The key of order" not in site.c.get("/").text
+        site.tick(i)
+    assert site.at == until and site.keys() == []
 
 
 def test_row_says_at_once_that_the_key_is_gone(site):

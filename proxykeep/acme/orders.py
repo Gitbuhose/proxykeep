@@ -92,7 +92,7 @@ class Order:
     def key_left(self, at: datetime) -> bool:
         """The key should be deleted by now, and that failed several times."""
         return (self.status in (UPLOADED, DISCARDED, FAILED, STOPPED) and not self.key_gone and self.tries >= 5
-                and (self.key_until or self.finished_at or self.started_at) < at)
+                and at - (self.key_until or self.finished_at or self.started_at) > timedelta(hours=1))
 
     def overdue(self, at: datetime, by: timedelta) -> bool:
         """The background job should have looked long ago: the container with the key is off or gone."""

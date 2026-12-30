@@ -1024,7 +1024,8 @@ click). It runs only with `ACME_DIRECTORY` and `ACME_KEY_SECRET` set. States:
   unreadable answer only waits; the CA's verdict on the order itself ends it. Given up after
   three days; an order the CA keeps `ready` after seven (it has no request, nothing is lost); and
   seven days after the last hand-in if the CA itself says "still processing", fourteen if it
-  cannot be asked.
+  cannot be asked (and that a hundred times in a row, so one failed look after a long pause ends
+  nothing).
 - A challenge the CA leaves untouched for ten minutes is answered again.
 - **Cleaning up:** the records go once the CA has checked, and again 10 minutes after the end
   (a write whose answer was lost may arrive late), except values the running order needs as

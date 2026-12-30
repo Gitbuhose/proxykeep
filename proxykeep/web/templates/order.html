@@ -29,6 +29,7 @@
   <ul class="mb-0 font-monospace small">{% for name, value in o.records %}<li class="text-break">{{ name }} TXT {{ value }}</li>{% endfor %}</ul>
 </div>
 {% endif %}
+{% if key_left %}<div class="alert alert-warning py-2" role="alert" id="order-key-left">{{ t('finding.order_key', id=o.id) }}</div>{% endif %}
 {% if action and action.status == 'ok' %}
 <div class="alert alert-success py-2" role="status">{{ action_msg(action) }} <a href="/certificates">{{ t('nav.certificates') }}</a></div>
 {% endif %}

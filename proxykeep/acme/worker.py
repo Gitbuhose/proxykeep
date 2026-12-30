@@ -49,7 +49,8 @@ TICK = 15.0                                 # seconds between two looks at the t
 AUTO_EVERY = timedelta(hours=1)             # how often the main certificate's expiry is looked at
 MAX_AGE = timedelta(days=3)                 # an order that does not get as far as the request by then ends
 MAX_AGE_ISSUING = timedelta(days=7)         # ... that the CA keeps `ready`; and how long it may issue
-MAX_AGE_SILENT = timedelta(days=14)         # ... if the CA could not say how far it is
+MAX_AGE_SILENT = timedelta(days=14)         # ... if the CA could not say how far it is ...
+SILENT_TRIES = 100                          # ... in so many looks in a row (a day): not after a long sleep
 ABANDONED = timedelta(days=7)               # so long overdue: the container with the key is gone
 ANSWER_AGAIN = timedelta(minutes=10)        # a challenge still untouched: tell the CA once more
 HANDED_IN = (orders.READY, orders.ISSUING)
@@ -229,7 +230,8 @@ class Worker:
         # the certificate may lie there ready: only the CA's own "not yet" ends the wait after a
         # week, not a look that failed. The time runs from the last time the request was sent.
         age = MAX_AGE_ISSUING if self._ca_state == client.PROCESSING else MAX_AGE_SILENT
-        if o.status in HANDED_IN and at - (o.handed_in_at or o.started_at) > age:
+        if (o.status in HANDED_IN and at - (o.handed_in_at or o.started_at) > age
+                and (self._ca_state == client.PROCESSING or o.tries >= SILENT_TRIES)):
             self._fail(o.id, _too_long(o, age))
 
     def _try(self, o: Order) -> None:
@@ -279,8 +281,9 @@ class Worker:
 
     def _later(self, order_id: int, key: str, params: dict, at_least: timedelta = timedelta()) -> None:
         o, at = self._fresh(order_id), self.now()
-        wait = max(at_least, min(RETRY_MAX, timedelta(minutes=2 ** min(o.tries, 10))))
-        orders.save(self._engine, o, at, error=key, params=params, tries=o.tries + 1, next_at=at + wait)
+        tries = o.tries if o.error is not None else 0        # failed looks in a row, no good ones
+        wait = max(at_least, min(RETRY_MAX, timedelta(minutes=2 ** min(tries, 10))))
+        orders.save(self._engine, o, at, error=key, params=params, tries=tries + 1, next_at=at + wait)
         log.warning("ACME order %d: %s %s; next try in %d s", o.id, key, params, wait.total_seconds())
 
     def _good(self, o: Order, **values) -> Order:
@@ -408,9 +411,10 @@ class Worker:
         provider = txt.open_provider(self._settings, transport=self._txt_transport)
         if provider is None:
             raise Failed("no_dns")
-        # written down before they are added: whatever happens now, somebody deletes them
-        o = self._good(o, status=orders.DNS, records=tuple(sorted({*o.records, *records})), records_at=None,
-                       answered_at=None, removals=0)
+        # written down before they are added: whatever happens now, somebody deletes them. No
+        # progress yet, so an error of the last try stays until they are there
+        o = orders.save(self._engine, o, self.now(), status=orders.DNS, records_at=None, answered_at=None,
+                        records=tuple(sorted({*o.records, *records})), removals=0)
         with provider:
             for name, value in sorted(records):
                 self._beat()
@@ -506,6 +510,8 @@ class Worker:
             next_at = at + SECOND_REMOVAL
         elif problems and not given_up:
             next_at = at + min(CLEAN_MAX, timedelta(minutes=2 ** min(o.tries, 10)))
+            if o.key_until is not None and o.key_until > at:
+                next_at = min(next_at, o.key_until)
         else:
             next_at = None if key_gone or o.status == orders.FETCHED else o.key_until
         orders.save(self._engine, o, at, tries=o.tries + 1 if problems else 0, next_at=next_at, key_gone=key_gone,
