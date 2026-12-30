@@ -1,0 +1,475 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""The background job for ACME orders (stage 4c): one thread in the application, one row of
+work at a time, under a lock in the database so that two containers do not both work.
+
+Nothing waits inside a step. `_advance` asks the CA for its state of the order and does the
+one thing that comes next; the row says when to look again. Everything that must not be done
+twice, or must be undone, is written down before it is done: the TXT records before they are
+added, the key before the order is sent. So the process may end anywhere.
+
+- pending: add the TXT records, wait ACME_DNS_WAIT, tell the CA to look, ask until it has.
+- ready: hand in the request. A `serverInternal` means that the CA still works on another
+  order (measured), so later again, not a failure. After a lost answer the CA's state decides:
+  still `ready` means it never arrived.
+- processing: ask, from every minute to every quarter of an hour, for up to three days (25
+  minutes to hours were measured).
+- valid: fetch the chain and check that it belongs to our key and names.
+
+What the CA refuses in its own words ends the order. Everything else – no answer, a wrong API
+key, a locked account key – is tried again until the order is too old, and the page shows why.
+"""
+
+from __future__ import annotations
+
+import logging
+import threading
+from collections.abc import Callable
+from datetime import datetime, timedelta
+
+import httpx
+from sqlalchemy import Engine
+
+from proxykeep import certcheck, certs, runs, upload
+from proxykeep.acme import account, client, keystore, orders
+from proxykeep.acme.client import AcmeClient, AcmeError
+from proxykeep.acme.keystore import KeyStoreError
+from proxykeep.acme.orders import Gone, Order
+from proxykeep.config import Settings
+from proxykeep.inventory import Inventory
+from proxykeep.providers import RATE_LIMITED, txt
+from proxykeep.providers.txt import TxtError
+
+log = logging.getLogger("proxykeep.acme")
+
+LOCK = "acme"
+TICK = 15.0                                 # seconds between two looks at the table
+AUTO_EVERY = timedelta(hours=1)             # how often the main certificate's expiry is looked at
+MAX_AGE = timedelta(days=3)                 # an order the CA has not finished by then is given up
+RETRY_MAX = timedelta(minutes=15)
+BUSY = timedelta(minutes=15)
+CHECK_FIRST, ISSUE_FIRST = timedelta(seconds=10), timedelta(minutes=1)
+SECOND_REMOVAL = timedelta(minutes=10)      # a late "add" may land after the first deletion
+CLEAN_MAX = timedelta(hours=6)
+CLEAN_AGE = timedelta(days=7)               # then nobody tries any more; the page says so
+STEPS = 12                                  # steps of one order in a row
+
+
+class LockLost(RuntimeError):
+    pass
+
+
+class Failed(Exception):
+    """The order ends here: an error key (`order.err.<key>`) and its parameters."""
+
+    def __init__(self, key: str, **params):
+        self.key, self.params = key, params
+        super().__init__(key)
+
+
+def missing(settings: Settings) -> list[str]:
+    """What an order still needs, as keys `order.need.<key>`. Looks at settings and files only."""
+    need = []
+    if not settings.acme_directory:
+        need.append("directory")
+    if not settings.acme_key_secret:
+        need.append("secret")
+    if settings.acme_configured:
+        try:
+            account.store(settings).account(settings.acme_directory)
+        except KeyStoreError as exc:
+            need.append("account" if exc.code == keystore.MISSING else "account_key")
+    if settings.acme_dns_provider == "none":
+        need.append("dns")
+    if not settings.acme_names:
+        need.append("names")
+    return need
+
+
+def _refused(exc: AcmeError) -> bool:
+    """The CA said no in its own words and will say so again; anything else may pass."""
+    return (exc.problem is not None and bool(exc.type) and exc.kind != RATE_LIMITED
+            and exc.status is not None and 400 <= exc.status < 500
+            and exc.type not in (client.BAD_NONCE, client.SERVER_INTERNAL, client.NOT_READY))
+
+
+def _words(problem: client.Problem | None) -> dict:
+    return {"type": problem.type or "?", "detail": problem.detail} if problem else {"type": "?", "detail": ""}
+
+
+class Worker:
+    def __init__(self, settings: Settings, engine: Engine, *, trust: certcheck.TrustStore,
+                 load: Callable[[], Inventory], acme_transport: httpx.BaseTransport | None = None,
+                 txt_transport: httpx.BaseTransport | None = None, clock: Callable[[], datetime] | None = None):
+        self._settings, self._engine, self._trust, self._load = settings, engine, trust, load
+        self._acme_transport, self._txt_transport, self._clock = acme_transport, txt_transport, clock
+        self._wake, self._stop = threading.Event(), threading.Event()
+        self._thread: threading.Thread | None = None
+        self._auto_at: datetime | None = None
+        self._holder: str | None = None
+
+    # --- the thread ----------------------------------------------------------------------
+
+    def start(self) -> None:
+        self._thread = threading.Thread(target=self._run, name="proxykeep-acme", daemon=True)
+        self._thread.start()
+
+    def stop(self, timeout: float = 2.0) -> None:
+        """Ends after the call that is running now; what is left goes on after the next start."""
+        self._stop.set()
+        self._wake.set()
+        if self._thread is not None:
+            self._thread.join(timeout)
+
+    def wake(self) -> None:
+        """Somebody ordered or stopped something: do not wait for the next look."""
+        self._wake.set()
+
+    def _run(self) -> None:
+        while not self._stop.is_set():
+            self._wake.clear()
+            try:
+                self.tick()
+            except Exception:  # noqa: BLE001 - the database may be away; the next look is soon
+                log.exception("the background job for ACME orders failed; it goes on")
+            self._wake.wait(TICK)
+
+    def now(self) -> datetime:
+        if self._clock is not None:
+            return self._clock()
+        with self._engine.connect() as conn:
+            return orders.now(conn)
+
+    def tick(self) -> None:
+        """Everything that is due now."""
+        at = self.now()
+        with self._engine.connect() as conn:
+            ids = orders.due(conn, at)
+        auto = self._auto_at is None or at >= self._auto_at
+        if not ids and not auto:
+            return
+        self._holder = runs.acquire(self._engine, name=LOCK)
+        if self._holder is None:                    # another container works
+            return
+        try:
+            for order_id in ids:
+                self._handle(order_id)
+            if auto:
+                self._auto_at = at + AUTO_EVERY
+                started = self._automatic(at)
+                if started is not None:
+                    self._handle(started)
+        except LockLost:
+            if not self._stop.is_set():
+                log.warning("the lock for ACME orders was lost (a call took too long)")
+        finally:
+            runs.release(self._engine, self._holder, name=LOCK)
+
+    def _beat(self) -> None:
+        """Before every call that leaves the process: each of them ends well within the time
+        after which the lock counts as abandoned."""
+        if self._stop.is_set() or not runs.heartbeat(self._engine, self._holder or "", name=LOCK):
+            raise LockLost
+
+    def _handle(self, order_id: int) -> None:
+        for _ in range(STEPS):
+            at = self.now()
+            with self._engine.connect() as conn:
+                o = orders.get(conn, order_id)
+            if o is None or o.next_at is None or o.next_at > at:
+                return
+            self._beat()
+            try:
+                if o.running:
+                    self._step(o, at)
+                elif o.status == orders.UPLOADING:  # the process that uploaded it ended
+                    orders.save(self._engine, o, at, status=orders.FETCHED, next_at=at)
+                else:
+                    self._clean(o, at)
+            except Gone:                            # a click in between: look at the row again
+                continue
+
+    # --- one step of a running order ------------------------------------------------------
+
+    def _step(self, o: Order, at: datetime) -> None:
+        try:
+            if at - o.started_at > MAX_AGE:
+                raise Failed("too_long", hours=int(MAX_AGE.total_seconds() // 3600))
+            self._advance(o)
+        except Failed as exc:
+            self._fail(o.id, exc)
+        except AcmeError as exc:
+            if _refused(exc):
+                self._fail(o.id, Failed("refused", **_words(exc.problem)))
+            elif exc.type == client.SERVER_INTERNAL:
+                self._later(o.id, "busy", _words(exc.problem), at_least=BUSY)
+            else:
+                params = {"kind": exc.kind, "status": exc.status or ""}
+                if exc.problem is not None:
+                    params |= _words(exc.problem)
+                self._later(o.id, "ca", params, at_least=timedelta(seconds=exc.retry_after or 0))
+        except TxtError as exc:
+            self._later(o.id, "dns", {"kind": exc.kind, "status": exc.status or "", "code": exc.code or ""})
+        except KeyStoreError as exc:
+            self._later(o.id, "key", {"code": exc.code})
+        except (Gone, LockLost):
+            raise
+        except Exception:  # noqa: BLE001 - never the key in a message: tracebacks hold no values
+            log.exception("order %d: unexpected error", o.id)
+            self._later(o.id, "internal", {})
+
+    def _fresh(self, order_id: int) -> Order:
+        with self._engine.connect() as conn:
+            o = orders.get(conn, order_id)
+        if o is None or not o.running:
+            raise Gone(f"order {order_id} has ended")
+        return o
+
+    def _fail(self, order_id: int, exc: Failed) -> None:
+        o = self._fresh(order_id)
+        orders.end(self._engine, o, self.now(), orders.FAILED, error=exc.key, params=exc.params)
+        log.warning("ACME order %d failed: %s %s", o.id, exc.key, exc.params)
+
+    def _later(self, order_id: int, key: str, params: dict, at_least: timedelta = timedelta()) -> None:
+        o, at = self._fresh(order_id), self.now()
+        wait = max(at_least, min(RETRY_MAX, timedelta(minutes=2 ** min(o.tries, 10))))
+        orders.save(self._engine, o, at, error=key, params=params, tries=o.tries + 1, next_at=at + wait)
+        log.warning("ACME order %d: %s %s; next try in %d s", o.id, key, params, wait.total_seconds())
+
+    def _good(self, o: Order, **values) -> Order:
+        """Progress: the last error is over."""
+        return orders.save(self._engine, o, self.now(), **{"error": None, "params": {}, **values})
+
+    def _poll(self, o: Order, status: str, first: timedelta, hint: int | None) -> None:
+        """Look again, less and less often; `hint` is the CA's own wish."""
+        tries = o.tries if o.status == status and o.error is None else 0
+        wait = max(min(RETRY_MAX, first * 2 ** min(tries, 10)), min(RETRY_MAX, timedelta(seconds=hint or 0)))
+        self._good(o, status=status, tries=tries + 1, next_at=self.now() + wait)
+
+    def _advance(self, o: Order) -> None:
+        if o.directory != self._settings.acme_directory:
+            raise Failed("other_ca")
+        keys = account.store(self._settings)
+        try:
+            key = keys.account(o.directory)
+        except KeyStoreError as exc:
+            if exc.code == keystore.MISSING:
+                raise Failed("no_account") from None
+            raise
+        url = keys.account_url(o.directory, key)
+        with account.open_client(self._settings, key, url, transport=self._acme_transport) as ca:
+            self._beat()
+            if url is None:
+                found = ca.find_account()
+                if found is None:
+                    raise Failed("no_account")
+                keys.save_account_url(o.directory, key, found.url)
+                self._beat()
+            if o.order_url is None:
+                self._order_key(keys, o, create=True)
+                order = ca.new_order(o.names)
+                o = self._good(o, order_url=order.url, status=orders.DNS, tries=0)
+                log.info("ACME order %d for %s placed", o.id, ", ".join(o.names))
+            else:
+                order = ca.order(o.order_url)
+            if order.status == client.PENDING:
+                self._authorise(ca, o, order)
+            elif order.status == client.READY:
+                self._finalise(ca, keys, o, order)
+            elif order.status == client.PROCESSING:
+                self._poll(o, orders.ISSUING, ISSUE_FIRST, order.retry_after)
+            elif order.status == client.VALID:
+                self._fetch(ca, keys, o, order)
+            else:
+                raise Failed("invalid", **self._why_invalid(ca, order))
+
+    @staticmethod
+    def _order_key(keys: keystore.KeyStore, o: Order, *, create: bool = False):
+        try:
+            return keys.order(str(o.id))
+        except KeyStoreError as exc:
+            if exc.code != keystore.MISSING:
+                raise
+            if not create:
+                raise Failed("no_key") from None
+            return keys.create_order(str(o.id))
+
+    def _why_invalid(self, ca: AcmeClient, order: client.Order) -> dict:
+        """The reason stands at the order or, for a name that was not proved, at its challenge."""
+        for url in order.authorisations:
+            self._beat()
+            auth = ca.authorisation(url)
+            if auth.dns is not None and auth.dns.problem is not None:
+                return {**_words(auth.dns.problem), "name": auth.name}
+        return _words(order.problem)
+
+    def _authorise(self, ca: AcmeClient, o: Order, order: client.Order) -> None:
+        auths = []
+        for url in order.authorisations:
+            self._beat()
+            auths.append(ca.authorisation(url))
+        ours = {n.removeprefix("*.") for n in o.names}
+        for a in auths:
+            if a.name not in ours:                    # its record would go into our zone
+                raise Failed("strange", name=a.name[:253])
+            if a.status not in (client.PENDING, client.VALID) or (a.dns and a.dns.status == client.INVALID):
+                raise Failed("authorisation", name=a.name, **_words(a.dns.problem if a.dns else None))
+        todo = [a for a in auths if a.status == client.PENDING]
+        if not todo:                                  # all proved, the order just does not say so yet
+            self._poll(o, orders.CHECKING, CHECK_FIRST, order.retry_after)
+            return
+        if any(a.dns is None for a in todo):
+            raise Failed("no_dns01")
+        records = {(client.dns_name(a.name), ca.dns_value(a.dns)) for a in todo}
+        if o.records_at is None or not records <= set(o.records):
+            self._add_records(o, records)
+        elif o.answered_at is None:
+            due = o.records_at + timedelta(seconds=self._settings.acme_dns_wait)
+            if self.now() < due:                      # woken up too early
+                self._good(o, next_at=due)
+                return
+            for a in todo:
+                if a.dns.status == client.PENDING:
+                    self._beat()
+                    self._answer(ca, a)
+            self._good(o, answered_at=self.now(), status=orders.CHECKING, tries=0, next_at=self.now() + CHECK_FIRST)
+        else:
+            self._poll(o, orders.CHECKING, CHECK_FIRST, max((a.retry_after or 0 for a in todo), default=0))
+
+    @staticmethod
+    def _answer(ca: AcmeClient, a: client.Authorisation) -> None:
+        try:
+            ca.answer(a.dns)
+        except AcmeError as exc:
+            # "not pending any more" after a lost answer looks like any other refusal; the state
+            # of the order, asked for next, tells what is true
+            if not _refused(exc):
+                raise
+            log.info("the CA did not take the answer for %s (%s)", a.name, exc.type)
+
+    def _add_records(self, o: Order, records: set[tuple[str, str]]) -> None:
+        provider = txt.open_provider(self._settings, transport=self._txt_transport)
+        if provider is None:
+            raise Failed("no_dns")
+        # written down before they are added: whatever happens now, somebody deletes them
+        o = self._good(o, status=orders.DNS, records=tuple(sorted({*o.records, *records})), records_at=None,
+                       answered_at=None, removals=0)
+        with provider:
+            for name, value in sorted(records):
+                self._beat()
+                provider.add(name, value)
+        at = self.now()
+        self._good(o, records_at=at, tries=0, next_at=at + timedelta(seconds=self._settings.acme_dns_wait))
+        log.info("ACME order %d: %d TXT record(s) set, waiting %d s", o.id, len(records), self._settings.acme_dns_wait)
+
+    def _finalise(self, ca: AcmeClient, keys: keystore.KeyStore, o: Order, order: client.Order) -> None:
+        if o.records and not o.removals:              # the CA has looked; a problem here can wait
+            try:
+                self._remove_records(o)
+                o = self._good(o, status=orders.READY, removals=1)
+            except TxtError as exc:
+                log.warning("ACME order %d: TXT records not deleted yet (%s)", o.id, exc)
+        elif o.status != orders.READY:
+            o = self._good(o, status=orders.READY)
+        csr = keystore.csr_der(self._order_key(keys, o), o.names)
+        self._beat()
+        done = ca.finalize(order, csr)
+        log.info("ACME order %d handed in, the CA is issuing", o.id)
+        if done.status == client.VALID:
+            self._good(o, status=orders.ISSUING, tries=0, next_at=self.now())
+        else:
+            self._poll(o, orders.ISSUING, ISSUE_FIRST, done.retry_after)
+
+    def _fetch(self, ca: AcmeClient, keys: keystore.KeyStore, o: Order, order: client.Order) -> None:
+        key = keystore.key_pem(self._order_key(keys, o))
+        self._beat()
+        chain = ca.certificate(order)
+        checked = upload.check("", chain, "", key, self._trust)
+        if checked.info is None:
+            raise Failed("bad_certificate", problem="cert_unreadable")
+        # other problems (a chain that ends nowhere) are shown before the upload: the certificate
+        # is paid for and stays
+        if any(p.key == "key_mismatch" for p in checked.problems):
+            raise Failed("bad_certificate", problem="key_mismatch")
+        if len(chain) > orders.MAX_CERTIFICATE or not {n.lower() for n in checked.info.names} >= set(o.names):
+            raise Failed("bad_certificate", problem="names")
+        orders.end(self._engine, o, self.now(), orders.FETCHED, certificate=chain, sha256=checked.info.sha256,
+                   not_after=checked.info.not_after, error=None, params={})
+        log.info("ACME order %d: certificate fetched, valid until %s", o.id, certs.info(checked.leaf).not_after)
+
+    # --- after the order ------------------------------------------------------------------
+
+    def _remove_records(self, o: Order) -> None:
+        """Delete the order's TXT records, except those the running order needs as well (the CA
+        may give two orders the same open authorisation)."""
+        with self._engine.connect() as conn:
+            other = orders.running(conn)
+        spare = set(other.records) if other is not None and other.id != o.id else set()
+        provider = txt.open_provider(self._settings, transport=self._txt_transport)
+        if provider is None:
+            raise TxtError("dns", txt.NO_ZONE)
+        with provider:
+            for name, value in o.records:
+                if (name, value) not in spare:
+                    self._beat()
+                    provider.remove(name, value)
+
+    def _clean(self, o: Order, at: datetime) -> None:
+        """Key and TXT records of an order that ended, until nothing is left."""
+        key_gone = False
+        try:
+            if o.status != orders.FETCHED and (o.key_until is None or o.key_until <= at):
+                account.store(self._settings).delete_order(str(o.id))
+                key_gone = True
+            if o.records:
+                self._remove_records(o)
+        except (TxtError, KeyStoreError) as exc:
+            give_up = at - (o.finished_at or o.started_at) > CLEAN_AGE and isinstance(exc, TxtError)
+            wait = min(CLEAN_MAX, timedelta(minutes=2 ** min(o.tries, 10)))
+            later = o.key_until if o.key_until is not None and o.key_until > at else None
+            orders.save(self._engine, o, at, tries=o.tries + 1, next_at=later if give_up else at + wait)
+            log.warning("ACME order %d: cleaning up failed (%s)%s", o.id, exc, "; given up" if give_up else "")
+            return
+        if o.records and o.removals < 1:
+            orders.save(self._engine, o, at, removals=1, tries=0, next_at=at + SECOND_REMOVAL)
+            return
+        until = None if key_gone or o.status == orders.FETCHED else o.key_until
+        orders.save(self._engine, o, at, records=(), tries=0, next_at=until, tidy=key_gone)
+
+    # --- by itself ------------------------------------------------------------------------
+
+    def _automatic(self, at: datetime) -> int | None:
+        """An order when the main certificate ends soon and no successor is there or on its way."""
+        s = self._settings
+        if not s.acme_renew_days or missing(s):
+            return None
+        with self._engine.connect() as conn:
+            last = next(iter(orders.recent(conn, 1)), None)
+            waiting = [o for o in orders.with_certificate(conn) if o.status == orders.FETCHED]
+        if last is not None and (last.running or last.tidy is False and last.status == orders.UPLOADING):
+            return None
+        self._beat()
+        inv = self._load()
+        main = inv.main_cert
+        if main is None or main.info is None or not set(main.info.names) & set(s.acme_names):
+            return None                               # NPM is away, or its main certificate is another one
+        if main.not_after - at > timedelta(days=s.acme_renew_days):
+            return None
+        there = [o.not_after for o in waiting if set(o.names) >= set(s.acme_names)]
+        there += [c.not_after for c in inv.certs.values()
+                  if c.info is not None and set(c.info.names) >= set(s.acme_names)]
+        if any(orders.is_successor(end, main.not_after, at) for end in there):
+            return None                               # it waits for a click or, in NPM, for the switch
+        until = orders.pause_until(last)
+        if until is not None and at < until:
+            return None
+        order_id = orders.start(self._engine, names=s.acme_names, directory=s.acme_directory, actor="",
+                                automatic=True, at=at)
+        if order_id is not None:
+            log.info("ACME order %d started: the main certificate ends on %s", order_id,
+                     main.not_after.strftime("%Y-%m-%d"))
+            for o in waiting:                         # no successor of anything any more: its key can go
+                try:
+                    orders.end(self._engine, o, at, orders.DISCARDED)
+                except Gone:
+                    pass
+        return order_id

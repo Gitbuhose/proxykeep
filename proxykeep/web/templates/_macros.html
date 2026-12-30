@@ -148,3 +148,18 @@
 {% if not source %}<p class="mb-2 text-warning-emphasis" id="setup-no-source">{{ t('targets.setup.no_source') }}</p>{% endif %}
 <pre class="pk-pre pk-copy small mb-0" id="setup-block">{{ text }}</pre>
 {% endmacro %}
+
+{% macro order_status(o) -%}
+<span class="badge pk-lvl-{{ {'fetched': 'target', 'uploading': 'info', 'uploaded': 'ok', 'failed': 'danger', 'stopped': 'muted', 'discarded': 'muted'}.get(o.status, 'warn' if o.error else 'info') }}">{{ t('order.status.' ~ o.status) }}</span>
+{%- endmacro %}
+
+{# Why an order waits or failed: our key, the provider's error kind, the CA's own words. #}
+{% macro order_error(o) -%}
+{% set p = o.params %}
+{%- if o.error == 'key' %}{{ t('order.key.' ~ p.code) }}
+{%- elif o.error == 'bad_certificate' %}{{ t('order.err.bad_certificate') }} {{ t('order.bad.' ~ p.problem) }}
+{%- else %}{{ t('order.err.' ~ o.error, **p) }}{% endif %}
+{%- if p.kind %} {{ t('err.' ~ p.kind, status=p.status) }}{% if p.code and o.error == 'dns' %} ({{ p.code }}){% endif %}{% endif %}
+{%- if p.name and o.error != 'strange' %} {{ p.name }}:{% endif %}
+{%- if p.type and (p.type != '?' or p.detail) %} {{ p.type }}{% if p.detail %}: {{ p.detail }}{% endif %}{% endif %}
+{%- endmacro %}

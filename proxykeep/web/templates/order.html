@@ -1,0 +1,74 @@
+{% extends "base.html" %}
+{% from "_macros.html" import order_status, order_error, problems, hints, action_msg, push_summary, target_boxes with context %}
+{% block head %}{% if o.running or o.status == 'uploading' %}<meta http-equiv="refresh" content="10">{% endif %}{% endblock %}
+{% block title %}{{ t('order.title', id=o.id) }}{% endblock %}
+{% block content %}
+<h1 class="h3 mb-2">{{ t('order.title', id=o.id) }}</h1>
+{% if error %}<div class="alert alert-danger py-2" role="alert" id="order-error">{{ t(error) }}</div>{% endif %}
+<dl class="row small mb-3">
+  <dt class="col-sm-3">{{ t('orders.status') }}</dt><dd class="col-sm-9" id="order-status">{{ order_status(o) }} {{ t('order.about.' ~ o.status, wait=wait) }}</dd>
+  {% if o.error %}<dt class="col-sm-3">{{ t('order.problem') if o.running else t('order.reason') }}</dt><dd class="col-sm-9 text-break" id="order-problem">{{ order_error(o) }}</dd>{% endif %}
+  {% if o.running and o.next_at %}<dt class="col-sm-3">{{ t('order.next') }}</dt><dd class="col-sm-9">{{ fmt_dt(o.next_at) }}</dd>{% endif %}
+  <dt class="col-sm-3">{{ t('orders.names') }}</dt><dd class="col-sm-9 text-break">{{ o.names | join(', ') }}</dd>
+  <dt class="col-sm-3">{{ t('orders.ca') }}</dt><dd class="col-sm-9 text-break">{{ ca }}</dd>
+  <dt class="col-sm-3">{{ t('orders.started') }}</dt><dd class="col-sm-9">{{ fmt_dt(o.started_at) }} · {{ t('orders.by_itself') if o.automatic else o.actor }}</dd>
+  {% if o.finished_at %}<dt class="col-sm-3">{{ t('order.finished') }}</dt><dd class="col-sm-9">{{ fmt_dt(o.finished_at) }}</dd>{% endif %}
+  {% if info %}
+  <dt class="col-sm-3">{{ t('order.validity') }}</dt><dd class="col-sm-9">{{ fmt_date(info.not_before) }} – {{ fmt_date(info.not_after) }}</dd>
+  <dt class="col-sm-3">{{ t('certs.issuer') }}</dt><dd class="col-sm-9 text-break">{{ info.issuer or '–' }}<div class="font-monospace text-body-secondary pk-fp" title="SHA-256">{{ info.sha256 }}</div></dd>
+  {% endif %}
+</dl>
+{% if o.records_left %}
+<div class="alert alert-warning py-2" role="alert" id="order-records">{{ t('order.records_left') }}
+  <ul class="mb-0 font-monospace small">{% for name, value in o.records %}<li class="text-break">{{ name }} TXT {{ value }}</li>{% endfor %}</ul>
+</div>
+{% endif %}
+{% if action and action.status == 'ok' %}
+<div class="alert alert-success py-2" role="status">{{ action_msg(action) }} <a href="/certificates">{{ t('nav.certificates') }}</a></div>
+{% endif %}
+{% if pushed %}{{ push_summary(pushed) }}{% endif %}
+{% if checked and checked.problems %}
+<div class="alert alert-danger py-2" role="alert" id="upload-problems">
+  <div class="fw-semibold">{{ t('upload.check_failed') }}</div>
+  {{ problems(checked.problems) }}
+</div>
+{% endif %}
+{% if longer is sameas false %}
+<div class="alert alert-warning py-2" role="status" id="order-shorter">{{ t('order.not_longer', end=fmt_date(main_ends)) }}</div>
+{% endif %}
+{% if checked and checked.hints and o.status == 'fetched' %}
+<div class="alert alert-info py-2" role="status" id="upload-hints">
+  <div class="fw-semibold">{{ t('upload.hints') }}</div>
+  {{ hints(checked.hints) }}
+</div>
+{% endif %}
+{% if o.has_key and (o.status == 'fetched' or targets) %}
+<form method="post" action="/orders/{{ o.id }}/upload" class="card mb-3" id="order-upload">
+  <input type="hidden" name="csrf_token" value="{{ csrf_for('/orders/' ~ o.id ~ '/upload') }}">
+  <div class="card-body">
+    {% if o.status == 'fetched' %}
+    <div class="mb-2">
+      <label class="form-label small mb-1" for="up-name">{{ t('upload.name') }}</label>
+      <input class="form-control form-control-sm" id="up-name" name="name" maxlength="100" value="{{ name }}" spellcheck="false">
+    </div>
+    {{ target_boxes(targets, ticked, ssh_key) }}
+    <button class="btn btn-sm btn-primary" type="submit">{{ t('order.upload') }}</button>
+    <div class="form-text">{{ t('order.upload_help') }}</div>
+    {% else %}
+    <p class="small mb-2">{{ t('order.key_until', date=fmt_dt(o.key_until)) }}</p>
+    {{ target_boxes(targets, ticked, ssh_key, standalone=True) }}
+    <button class="btn btn-sm btn-primary" type="submit"{% if not ssh_key %} disabled{% endif %}>{{ t('push.form.submit') }}</button>
+    {% endif %}
+  </div>
+</form>
+{% endif %}
+{% if o.running or o.has_key %}
+{% set what = 'stop' if o.running else ('discard' if o.status == 'fetched' else 'forget') %}
+<form method="post" action="/orders/{{ o.id }}/end" id="order-end">
+  <input type="hidden" name="csrf_token" value="{{ csrf_for('/orders/' ~ o.id ~ '/end') }}">
+  <button class="btn btn-sm btn-outline-danger" type="submit">{{ t('order.' ~ what) }}</button>
+  <div class="form-text">{{ t('order.' ~ what ~ '_help') }}</div>
+</form>
+{% endif %}
+<p class="small mt-3"><a href="/orders">{{ t('orders.all') }}</a></p>
+{% endblock %}

@@ -1,0 +1,852 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Orders at the ACME CA (stage 4c), against SQLite and MySQL: the background job from the
+click to the fetched certificate, stops and lost answers at every point, what is written down
+before it is done, cleaning up, ordering by itself, and the pages up to the upload into NPM."""
+
+import json
+import logging
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+import httpx
+import pytest
+from sqlalchemy import select
+
+from proxykeep import certs, config, runs, sshdeliver, sshpush, sshtargets
+from proxykeep.acme import account, orders, worker
+from proxykeep.acme.worker import LOCK, LockLost
+from proxykeep.db.tables import acme_order, cert_action
+from proxykeep.providers import txt
+
+import scenario
+from certgen import leaf, pem
+from fakes.acme import DIRECTORY, KID, MAC, FakeAcme, b64
+from fakes.ionos import KEY as DNS_KEY
+from fakes.ionos import FakeIonos, error
+from switchhelp import FakeProbe, trust
+from webhelp import login, make_client, setup_account, token
+
+RECORD = "_acme-challenge.example.org"
+ENV = {"NPM_URL": "http://npm.example.org:81", "NPM_USER": "proxykeep@example.org", "NPM_PASSWORD": "npm-password-123",
+       "DNS_PROVIDER": "none", "DOMAINS": "example.org", "ACME_DIRECTORY": DIRECTORY, "ACME_KEY_SECRET": "s" * 40,
+       "ACME_EAB_KID": KID, "ACME_EAB_HMAC": b64(MAC), "ACME_DNS_PROVIDER": "ionos", "IONOS_API_KEY": DNS_KEY,
+       "ACME_NAMES": "*.example.org,example.org"}
+
+
+class Site:
+    def __init__(self, settings, tmp_path, **kw):
+        self.ca, self.dns, self.npm = FakeAcme(), FakeIonos(), scenario.npm()
+        self.npm.certs = [c for c in self.npm.certs if c["id"] not in (27, 30)]      # no successor there yet
+        self.dns.changed = lambda name, values: setattr(self.ca, "txt", set(values))
+        self.at = datetime.now(UTC).replace(microsecond=0)
+        self.settings, self.folder = settings, Path(tmp_path, "acme")
+        self.kw = {"npm_transport": self.npm.transport(), "trust": trust(), "spawn": lambda w: w(),
+                   "probe": FakeProbe(self.npm), "sleep": lambda s: None, "acme_transport": self.ca.transport(),
+                   "txt_transport": self.dns.transport(), "clock": lambda: self.at, **kw}
+        if settings.acme_configured:
+            account.register(settings, accept_terms=True, transport=self.ca.transport())
+        self.c = make_client(settings, **self.kw)
+        setup_account(self.c)
+        self.worker._auto_at = self.at + timedelta(days=9999)          # only where a test asks for it
+
+    @property
+    def worker(self) -> worker.Worker:
+        return self.c.app.state.pk.worker
+
+    @property
+    def engine(self):
+        return self.c.app.state.pk.engine
+
+    def restart(self) -> None:
+        """A new process on the same data."""
+        self.c = make_client(self.settings, **self.kw)
+        login(self.c)
+        self.worker._auto_at = self.at + timedelta(days=9999)
+
+    def start(self) -> int:
+        r = self.post("/orders/new", page="/orders")
+        assert r.status_code == 303, r.text
+        return int(r.headers["location"].rsplit("/", 1)[1])
+
+    def get(self, order_id: int) -> orders.Order:
+        with self.engine.connect() as conn:
+            return orders.get(conn, order_id)
+
+    def post(self, action: str, page: str, **data):
+        return self.c.post(action, data={"csrf_token": token(self.c.get(page).text, action), **data})
+
+    def tick(self, order_id: int | None = None) -> orders.Order | None:
+        """Let the time pass until the order is due, then one look."""
+        if order_id is not None and (due := self.get(order_id).next_at) is not None:
+            self.at = max(self.at, due)
+        self.worker.tick()
+        return self.get(order_id) if order_id is not None else None
+
+    def drive(self, order_id: int, *until: str, steps: int = 40) -> orders.Order:
+        for _ in range(steps):
+            o = self.tick(order_id)
+            if o.status in until:
+                return o
+        raise AssertionError(f"still {o.status} {o.error} {o.params}")
+
+    def settle(self, order_id: int) -> orders.Order:
+        """Until the background job has nothing left to do with it."""
+        for _ in range(40):
+            o = self.get(order_id)
+            if o.next_at is None:
+                return o
+            self.tick(order_id)
+        raise AssertionError("never settles")
+
+    def keys(self) -> list[str]:
+        return sorted(p.name for p in self.folder.glob(".*order-*")) + sorted(p.name for p in
+                                                                             self.folder.glob("order-*"))
+
+
+@pytest.fixture
+def make(settings_factory, tmp_path):
+    def build(env=None, **kw) -> Site:
+        merged = {k: v for k, v in {**ENV, **(env or {})}.items() if v is not None}
+        return Site(settings_factory(**merged), tmp_path, **kw)
+    return build
+
+
+@pytest.fixture
+def site(make):
+    return make()
+
+
+# --- settings and rules -------------------------------------------------------------------------
+
+def test_settings():
+    s = config.load({"ACME_NAMES": " *.Example.org , example.org.,", "ACME_RENEW_DAYS": "0", "ACME_DNS_WAIT": "10"})
+    assert (s.acme_names, s.acme_renew_days, s.acme_dns_wait) == (("*.example.org", "example.org"), 0, 10)
+    s = config.load({})
+    assert (s.acme_names, s.acme_renew_days, s.acme_dns_wait) == ((), 20, 120)
+    for env in ({"ACME_NAMES": "*.*.example.org"}, {"ACME_NAMES": "example"}, {"ACME_NAMES": "a.example.org,A.example.org"},
+                {"ACME_NAMES": ",".join(f"n{i}.example.org" for i in range(101))}, {"ACME_NAMES": "ex ample.org"},
+                {"ACME_RENEW_DAYS": "-1"}, {"ACME_DNS_WAIT": "9"}, {"ACME_DNS_WAIT": "soon"}):
+        with pytest.raises(config.ConfigError):
+            config.load(env)
+
+
+@pytest.mark.parametrize("gain,left,want", [
+    (90, 18, True), (7, 18, True), (6.9, 18, False), (1, 18, False), (0, 18, False), (-5, 18, False),
+    (1, 3, True), (1, 3.1, False), (0, 2, False), (-1, 2, False), (30, -2, True), (1, -2, False), (3, -2, True)])
+def test_successor(gain, left, want):
+    at = datetime(2026, 6, 1, tzinfo=UTC)
+    main = at + timedelta(days=left)
+    assert orders.is_successor(main + timedelta(days=gain), main, at) is want
+
+
+def test_successor_without_a_main_certificate():
+    at = datetime(2026, 6, 1, tzinfo=UTC)
+    assert orders.is_successor(at + timedelta(days=1), None, at) and not orders.is_successor(None, None, at)
+
+
+# --- from the click to the certificate ----------------------------------------------------------
+
+def test_order_to_certificate(site, caplog):
+    caplog.set_level(logging.DEBUG)
+    i = site.start()
+    assert site.get(i).status == "new" and site.ca.orders == [] and site.keys() == []
+    o = site.tick(i)
+    assert (o.status, o.error, len(o.records)) == ("dns", None, 2)
+    assert sorted(site.dns.values(RECORD)) == sorted(v for _n, v in o.records)
+    assert o.next_at - o.records_at == timedelta(seconds=120) and o.answered_at is None
+    calls = len(site.ca.calls)
+    site.worker.tick()                                       # not due: nobody is asked
+    assert len(site.ca.calls) == calls and site.keys() == [f"order-{i}.pem"]
+    o = site.tick(i)
+    assert (o.status, o.answered_at) == ("checking", site.at)
+    o = site.tick(i)
+    assert o.status == "issuing" and site.dns.values(RECORD) == [] and o.removals == 1
+    waits = []
+    while o.status == "issuing":
+        before = site.at
+        o = site.tick(i)
+        waits.append((site.at - before).total_seconds())
+    assert o.status == "fetched" and waits == [60, 120, 240]
+    assert set(certs.info(certs.load_all(o.certificate)[0]).names) == {"*.example.org", "example.org"}
+    assert o.records == () and o.next_at is None and not o.tidy and site.keys() == [f"order-{i}.pem"]
+    assert [x for x in site.ca.calls if "finalize" in x] == ["POST /finalize/0"]
+    text = caplog.text + json.dumps(raw(site, i), default=str)
+    assert "PRIVATE KEY" not in text and DNS_KEY not in text and "s" * 40 not in text
+
+
+def raw(site, order_id) -> dict:
+    with site.engine.connect() as conn:
+        return dict(conn.execute(select(acme_order).where(acme_order.c.id == order_id)).first()._mapping)
+
+
+def test_restart_at_every_step(site):
+    i = site.start()
+    seen = []
+    for _ in range(12):
+        site.restart()
+        seen.append(site.tick(i).status)
+        if seen[-1] == "fetched":
+            break
+    assert seen[-1] == "fetched" and len(site.ca.orders) == 1
+    assert sum("finalize" in x for x in site.ca.calls) == 1 and site.dns.values(RECORD) == []
+
+
+@pytest.mark.parametrize("n", range(1, 26))
+def test_stopped_before_any_call(make, n):
+    """The process ends before its n-th call to the outside; the next one goes on, places at
+    most the one order it had not written down yet a second time, and nothing stays behind."""
+    site = make()
+    i = site.start()
+    left = n
+
+    def beat(real):
+        def wrapped(self):
+            nonlocal left
+            left -= 1
+            if left == 0:
+                raise LockLost
+            real(self)
+        return wrapped
+    mp = pytest.MonkeyPatch()
+    mp.setattr(worker.Worker, "_beat", beat(worker.Worker._beat))
+    try:
+        while left > 0 and site.get(i).status != "fetched":
+            site.tick(i)
+    finally:
+        mp.undo()
+    site.restart()
+    o = site.drive(i, "fetched")
+    assert o.certificate and len(site.ca.orders) == 1
+    assert site.settle(i).records == () and site.dns.values(RECORD) == []
+
+
+def test_records_are_written_down_before_they_are_added(site):
+    i = site.start()
+    seen = []
+
+    def hook(request):
+        if request.method == "POST":
+            seen.append(len(site.get(i).records))
+    site.dns.hook = hook
+    site.tick(i)
+    assert seen == [2, 2]
+
+
+def test_key_is_there_before_the_order_is_sent(site):
+    i = site.start()
+    seen = []
+    site.ca.hook = lambda m, p: seen.append(site.keys()) if p == "/new-order" else None
+    site.tick(i)
+    assert seen == [[f"order-{i}.pem"]]
+
+
+def test_lost_answer_to_the_order(site):
+    i = site.start()
+    site.ca.hook = lambda m, p: httpx.Response(502) if p == "/new-order" else None
+    o = site.tick(i)
+    assert (o.status, o.error, o.params["status"], o.tries) == ("new", "ca", 502, 1)
+    assert (o.next_at - site.at) == timedelta(minutes=1)
+    waits = []
+    for _ in range(6):
+        o = site.tick(i)
+        waits.append((o.next_at - site.at).total_seconds() / 60)
+    assert waits == [2, 4, 8, 15, 15, 15]
+    site.ca.hook = None
+    assert site.tick(i).error is None
+    assert site.drive(i, "fetched").error is None
+
+
+@pytest.mark.parametrize("arrived", [True, False])
+def test_lost_answer_to_finalise(site, arrived):
+    i = site.start()
+    lost = []
+
+    def hook(method, path):
+        if path.startswith("/finalize") and not lost:
+            lost.append(1)
+            if arrived:
+                site.ca.orders[0].update(status="processing", pem=None)
+            return httpx.Response(504)
+    site.ca.hook = hook
+    o = site.drive(i, "ready")
+    assert o.error == "ca" and lost
+    if arrived:                                               # no second hand-in, only questions
+        o = site.tick(i)
+        assert (o.status, o.error) == ("issuing", None)
+        assert sum("finalize" in x for x in site.ca.calls) == 1
+    else:
+        assert site.drive(i, "fetched")
+        assert sum("finalize" in x for x in site.ca.calls) == 2
+
+
+def test_ca_still_busy_with_another_order(site):
+    i = site.start()
+    site.ca.orders.append({"n": 0, "status": "processing"})
+    o = site.drive(i, "ready")
+    assert o.error == "busy" and "Failed to obtain certificate" in o.params["detail"]
+    assert o.next_at - site.at == timedelta(minutes=15)
+    site.ca.orders[0]["status"] = "valid"
+    assert site.drive(i, "fetched").error is None
+
+
+def test_refused_order_fails_with_the_words_of_the_ca(site):
+    i = site.start()
+    site.ca.hook = lambda m, p: httpx.Response(403, json={
+        "type": "urn:ietf:params:acme:error:rejectedIdentifier", "detail": "No <b>certificate</b> for you"},
+        headers={"Replay-Nonce": site.ca.nonce()}) if p == "/new-order" else None
+    o = site.tick(i)
+    assert (o.status, o.error, o.params["type"]) == ("failed", "refused", "rejectedIdentifier")
+    html = site.c.get(f"/orders/{i}").text
+    assert "No &lt;b&gt;certificate&lt;/b&gt; for you" in html
+    assert site.settle(i).tidy and site.keys() == []
+    assert "Order 1 at the CA failed" in site.c.get("/", headers={"accept-language": "en"}).text
+    assert site.start() == i + 1
+
+
+def test_rate_limit_waits_as_long_as_the_ca_says(site):
+    i = site.start()
+    site.ca.hook = lambda m, p: httpx.Response(429, headers={"Retry-After": "1800"}) if p == "/new-order" else None
+    o = site.tick(i)
+    assert (o.status, o.error) == ("new", "ca") and o.next_at - site.at == timedelta(minutes=30)
+
+
+def test_wrong_record_ends_the_order(site):
+    i = site.start()
+    site.tick(i)
+    site.ca.txt = set()
+    o = site.drive(i, "failed")
+    assert (o.error, o.params["type"], o.params["name"]) == ("invalid", "unauthorized", "example.org")
+    assert "Correct value not found" in site.c.get(f"/orders/{i}").text
+    o = site.settle(i)
+    assert o.tidy and o.records == () and o.removals == 1 and site.dns.values(RECORD) == [] and site.keys() == []
+
+
+def test_name_that_was_not_ordered(site):
+    """A record for it would go into our zone."""
+    i = site.start()
+    site.worker.tick()
+    j = i
+    site.ca.orders[0]["auths"][0]["name"] = "www.example.org"
+    with site.engine.begin() as conn:
+        conn.execute(acme_order.update().values(records=None, records_at=None))
+    o = site.drive(j, "failed")
+    assert o.error == "strange" and o.params["name"] == "www.example.org"
+    assert site.dns.values("_acme-challenge.www.example.org") == []
+
+
+def test_dns_provider_refuses_and_recovers(site):
+    i = site.start()
+    site.dns.hook = lambda r: error(401, "UNAUTHORIZED")
+    o = site.tick(i)
+    assert (o.status, o.error, o.params["code"], o.records_at) == ("dns", "dns", "UNAUTHORIZED", None)
+    assert "UNAUTHORIZED" in site.c.get(f"/orders/{i}").text
+    assert "keeps trying" in site.c.get("/", headers={"accept-language": "en"}).text
+    site.dns.hook = None
+    assert site.drive(i, "fetched") and len(site.ca.orders) == 1
+
+
+def test_given_up_after_three_days(site):
+    i = site.start()
+    site.ca.processing_polls = 10 ** 6
+    site.drive(i, "issuing")
+    begun = site.get(i).started_at
+    o = site.drive(i, "failed", steps=400)
+    assert (o.error, o.params["hours"]) == ("too_long", 72)
+    assert timedelta(days=3) < site.at - begun < timedelta(days=3, minutes=16)
+    assert sum("finalize" in x for x in site.ca.calls) == 1
+
+
+def test_locked_account_key_waits_for_a_person(site):
+    i = site.start()
+    path = next(site.folder.glob("account-*.pem"))
+    good = path.read_bytes()
+    path.write_bytes(good.replace(b"M", b"N", 3))
+    o = site.tick(i)
+    assert o.running and (o.error, o.params["code"]) == ("key", "locked")
+    path.write_bytes(good)
+    assert site.drive(i, "fetched")
+    j = site.start()
+    path.unlink()
+    o = site.tick(j)
+    assert (o.status, o.error) == ("failed", "no_account")
+
+
+def test_lost_order_key_fails(site):
+    i = site.start()
+    site.drive(i, "checking")
+    next(site.folder.glob("order-*.pem")).unlink()
+    o = site.drive(i, "failed")
+    assert o.error == "no_key" and not any("finalize" in x for x in site.ca.calls)
+
+
+@pytest.mark.parametrize("what", ["key", "names", "text"])
+def test_wrong_certificate_is_not_taken(site, what):
+    i = site.start()
+    site.drive(i, "issuing")
+    bad = {"key": pem(leaf()), "text": "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----"}
+    if what == "names":
+        from cryptography import x509
+        from cryptography.hazmat.primitives import hashes, serialization
+        key = account.store(site.settings).order(str(i))
+        csr = (x509.CertificateSigningRequestBuilder().subject_name(x509.Name([]))
+               .add_extension(x509.SubjectAlternativeName([x509.DNSName("example.org")]), critical=False)
+               .sign(key, hashes.SHA256()))
+        assert csr.public_bytes(serialization.Encoding.DER)
+        bad["names"] = site.ca.issue(csr)
+    site.ca.orders[0]["pem"] = bad[what]
+    o = site.drive(i, "failed")
+    assert (o.error, o.params["problem"]) == ("bad_certificate", {"key": "key_mismatch", "names": "names",
+                                                                 "text": "cert_unreadable"}[what])
+    assert o.certificate is None and site.c.get(f"/orders/{i}").status_code == 200
+
+
+def test_unexpected_error_does_not_stop_the_job(site, monkeypatch):
+    i = site.start()
+    monkeypatch.setattr(worker.Worker, "_advance", lambda self, o: 1 / 0)
+    o = site.tick(i)
+    assert o.running and o.error == "internal" and site.c.get(f"/orders/{i}").status_code == 200
+    monkeypatch.undo()
+    assert site.drive(i, "fetched")
+
+
+def test_reused_authorisations_need_no_records(site):
+    i = site.start()
+
+    def ready(method, path):
+        if path == "/new-order" and not site.ca.orders:
+            return None
+        for o in site.ca.orders:
+            if o["status"] == "pending":
+                o["status"] = "ready"
+                for a in o["auths"]:
+                    a["status"] = "valid"
+    site.ca.hook = ready
+    assert site.drive(i, "fetched") and not any(x.startswith("POST") for x in site.dns.calls)
+
+
+# --- one at a time ------------------------------------------------------------------------------
+
+def test_one_order_at_a_time(site):
+    i = site.start()
+    page = site.c.get("/orders").text
+    assert "disabled" in page
+    r = site.post("/orders/new", page="/orders")
+    assert r.status_code == 409 and orders.start(site.engine, names=("a.example.org",), directory=DIRECTORY,
+                                                 actor="x") is None
+    with site.engine.connect() as conn:
+        assert [o.id for o in orders.recent(conn)] == [i] and orders.running(conn).id == i
+
+
+def test_two_containers_do_not_both_work(site):
+    i = site.start()
+    holder = runs.acquire(site.engine, name=LOCK)
+    assert holder and runs.acquire(site.engine) is not None   # the switch has a lock of its own
+    assert site.tick(i).status == "new"
+    runs.release(site.engine, holder, name=LOCK)
+    assert site.tick(i).status == "dns"
+
+
+def test_lost_lock_ends_the_work(site):
+    """Somebody else took over: nothing more is sent."""
+    i = site.start()
+
+    def hook(method, path):
+        if path == "/new-order":
+            with site.engine.begin() as conn:
+                conn.exec_driver_sql("UPDATE run_lock SET holder = 'another' WHERE name = 'acme'")
+    site.ca.hook = hook
+    o = site.tick(i)
+    assert o.order_url and o.records == () and site.dns.calls == []
+
+
+# --- stopping and cleaning up -------------------------------------------------------------------
+
+@pytest.mark.parametrize("status", ["new", "dns", "checking", "issuing"])
+def test_stop(site, status):
+    i = site.start()
+    if status != "new":
+        site.drive(i, status)
+    assert site.post(f"/orders/{i}/end", page=f"/orders/{i}").status_code == 303
+    assert site.get(i).status == "stopped"
+    calls = len(site.ca.calls)
+    o = site.settle(i)
+    assert o.tidy and o.records == () and len(site.ca.calls) == calls
+    assert site.dns.values(RECORD) == [] and site.keys() == []
+    assert site.start() == i + 1
+
+
+def test_stop_while_the_records_are_added(site):
+    """The click comes between two calls: the job notices, and all records go again."""
+    i = site.start()
+
+    def hook(request):
+        if request.method == "POST" and site.get(i).running:
+            o = site.get(i)
+            orders.end(site.engine, o, site.at, orders.STOPPED)
+    site.dns.hook = hook
+    site.worker.tick()
+    o = site.settle(i)
+    assert o.status == "stopped" and o.tidy and site.dns.values(RECORD) == []
+
+
+def test_record_that_arrives_late_is_deleted_as_well(site):
+    i = site.start()
+    site.tick(i)
+    late = site.get(i).records[0]
+    site.post(f"/orders/{i}/end", page=f"/orders/{i}")
+    o = site.tick(i)
+    assert site.dns.values(RECORD) == [] and o.removals == 1 and o.next_at - site.at == timedelta(minutes=10)
+    site.dns.put("example.org", "_acme-challenge", "TXT", f'"{late[1]}"')
+    assert site.tick(i).tidy and site.dns.values(RECORD) == []
+
+
+def test_records_that_cannot_be_deleted_are_named(site):
+    i = site.start()
+    site.tick(i)
+    site.post(f"/orders/{i}/end", page=f"/orders/{i}")
+    site.dns.hook = lambda r: error(500, "INTERNAL_SERVER_ERROR") if r.method == "DELETE" else None
+    o = site.settle(i)
+    assert not o.tidy and o.records_left and site.keys() == []
+    assert timedelta(days=7) < site.at - o.finished_at < timedelta(days=8)
+    page = site.c.get(f"/orders/{i}").text
+    assert 'id="order-records"' in page and all(v in page for _n, v in o.records)
+    assert f"/orders/{i}" in site.c.get("/").text
+
+
+def test_cleaning_up_spares_the_records_of_the_next_order(site):
+    """A CA may hand the same open authorisation to two orders: same name, same value."""
+    i = site.start()
+    site.tick(i)
+    site.post(f"/orders/{i}/end", page=f"/orders/{i}")
+    site.dns.hook = lambda r: error(500, "X") if r.method == "DELETE" else None
+    site.tick(i)                                              # the first deletion fails
+    site.dns.hook = None
+    j = site.start()
+    records = site.get(i).records
+    with site.engine.begin() as conn:
+        conn.execute(acme_order.update().where(acme_order.c.id == j).values(
+            records=json.dumps(records[:1]), next_at=datetime(2099, 1, 1)))
+    site.tick(i)
+    assert site.dns.values(RECORD) == [records[0][1]]
+
+
+# --- by itself ----------------------------------------------------------------------------------
+
+def automatic(site) -> orders.Order | None:
+    site.worker._auto_at = None
+    site.worker.tick()
+    with site.engine.connect() as conn:
+        return next(iter(orders.recent(conn, 1)), None)
+
+
+def main_ends_in(site, days: float, names=("*.example.org", "example.org")) -> None:
+    """NPM's main certificate, as seen from the test's clock."""
+    left = (site.at - datetime.now(UTC)).total_seconds() / 86400 + days
+    cert = site.npm.find_cert(26)
+    cert["meta"]["certificate"] = pem(leaf(names, days_left=left))
+
+
+def test_by_itself(site):
+    main_ends_in(site, 20.5)
+    assert automatic(site) is None
+    main_ends_in(site, 19.9)
+    o = automatic(site)
+    assert (o.automatic, o.actor, o.status) == (True, "", "dns")
+    assert automatic(site).id == o.id                        # one is running
+    o = site.drive(o.id, "fetched")
+    assert automatic(site).id == o.id                        # the successor waits for a click
+    site.at += timedelta(days=5)
+    assert automatic(site).id == o.id
+
+
+def test_by_itself_not_with_a_successor_in_npm(site):
+    """Bought and uploaded by hand, or an order's own upload: it only waits for the switch."""
+    main_ends_in(site, 5)
+    end = (site.at - datetime.now(UTC)).total_seconds() / 86400 + 60
+    site.npm.cert(31, "next", pem(leaf(days_left=end)))
+    assert automatic(site) is None
+    site.npm.find_cert(31)["meta"]["certificate"] = pem(leaf(("example.org",), days_left=end))
+    assert automatic(site).automatic                          # that one lacks a name
+
+
+def test_by_itself_looks_once_an_hour(site):
+    main_ends_in(site, 30)
+    automatic(site)
+    asked = len(site.npm.calls)
+    site.worker.tick()
+    assert len(site.npm.calls) == asked
+    site.at += timedelta(hours=1)
+    site.worker.tick()
+    assert len(site.npm.calls) > asked
+
+
+def test_by_itself_again_after_a_reissue(site):
+    """The CA gave the old expiry again: no successor, another try three days later; the
+    useless result goes then, with its key."""
+    main_ends_in(site, 15)
+    site.ca.days = 16
+    first = site.drive(automatic(site).id, "fetched")
+    assert automatic(site).id == first.id
+    site.at += timedelta(days=2, hours=23)
+    assert automatic(site).id == first.id
+    site.at += timedelta(hours=2)
+    second = automatic(site)
+    assert second.id == first.id + 1 and second.running
+    assert site.get(first.id).status == "discarded" and site.settle(first.id).tidy
+
+
+def test_by_itself_again_a_day_after_a_failure(site):
+    main_ends_in(site, 15)
+    site.ca.hook = lambda m, p: httpx.Response(403, json={"type": "urn:ietf:params:acme:error:unauthorized"},
+                                               headers={"Replay-Nonce": site.ca.nonce()}) if p == "/new-order" else None
+    first = automatic(site)
+    assert first.status == "failed"
+    site.at += timedelta(hours=23)
+    assert automatic(site).id == first.id
+    site.at += timedelta(hours=2)
+    assert automatic(site).id == first.id + 1
+
+
+@pytest.mark.parametrize("env", [{"ACME_RENEW_DAYS": "0"}, {"ACME_NAMES": None}, {"ACME_DNS_PROVIDER": None}])
+def test_not_by_itself(make, env):
+    site = make(env)
+    main_ends_in(site, 5)
+    assert automatic(site) is None
+
+
+def test_not_by_itself_for_another_certificate(site):
+    main_ends_in(site, 5, names=("*.example.net",))
+    assert automatic(site) is None
+    main_ends_in(site, 5)
+    site.npm.password = "changed"
+    site.npm.revoke()
+    assert automatic(site) is None
+
+
+# --- pages --------------------------------------------------------------------------------------
+
+def test_pages_need_sign_in_and_token(site):
+    i = site.start()
+    for path in ("/orders/new", f"/orders/{i}/end", f"/orders/{i}/upload"):
+        assert site.c.post(path, data={"csrf_token": "x"}).status_code == 403
+    for path in ("/orders/99", "/orders/0", "/orders/01", "/orders/x"):
+        assert site.c.get(path).status_code == 404
+    for path in ("/orders/99/end", "/orders/99/upload"):
+        assert site.c.post(path, data={"csrf_token": "x"}).status_code == 403
+    site.c.cookies.clear()
+    for r in (site.c.get("/orders"), site.c.get(f"/orders/{i}"), site.c.post("/orders/new"),
+              site.c.post(f"/orders/{i}/end"), site.c.post(f"/orders/{i}/upload")):
+        assert r.headers["location"] == "/login"
+    assert site.get(i).running
+
+
+def test_page_says_what_is_missing(make):
+    site = make({"ACME_KEY_SECRET": None, "ACME_DNS_PROVIDER": None, "ACME_NAMES": None})
+    page = site.c.get("/orders").text
+    assert all(x in page for x in ("ACME_KEY_SECRET", "ACME_DNS_PROVIDER", "ACME_NAMES")) and "/orders/new" not in page
+    assert worker.missing(config.load({})) == ["directory", "secret", "dns", "names"]
+
+
+def test_page_without_an_account(site):
+    next(site.folder.glob("account-*.pem")).unlink()
+    page = site.c.get("/orders").text
+    assert "acme-register" in page and "/orders/new" not in page
+
+
+def test_menu_only_with_a_ca(make):
+    assert 'href="/orders"' not in make({"ACME_DIRECTORY": None}).c.get("/").text
+
+
+def test_menu_with_a_ca(site):
+    assert 'href="/orders"' in site.c.get("/").text
+
+
+def test_pages_in_every_state(site):
+    i = site.start()
+    for lang in ("de", "en"):
+        site.c.get(f"/lang/{lang}")
+        for status in (*orders.RUNNING, "fetched", "uploading", "uploaded", "discarded", "failed", "stopped"):
+            with site.engine.begin() as conn:
+                conn.execute(acme_order.update().values(status=status, error=None))
+            for path in ("/orders", f"/orders/{i}"):
+                page = site.c.get(path)
+                assert page.status_code == 200 and "order." not in page.text.replace("order.pem", ""), status
+
+
+def fetched(site) -> int:
+    i = site.start()
+    site.drive(i, "fetched")
+    return i
+
+
+def test_into_npm_with_a_click(site):
+    i = fetched(site)
+    page = site.c.get(f"/orders/{i}", headers={"accept-language": "en"}).text
+    assert 'id="order-upload"' in page and "upload-problems" not in page and "waits to be put" in site.c.get("/").text
+    before = {c["id"] for c in site.npm.certs}
+    r = site.post(f"/orders/{i}/upload", page=f"/orders/{i}", name="from the CA")
+    o = site.get(i)
+    assert o.status == "uploaded" and o.npm_cert_id not in before
+    assert r.headers["location"] == f"/switch?from=26&to={o.npm_cert_id}&upload={o.cert_action_id}"
+    sent = site.npm.find_cert(o.npm_cert_id)
+    assert sent["nice_name"] == "from the CA"
+    assert len(site.npm.keys) == 1 and "PRIVATE KEY" in site.npm.keys[0]
+    assert site.settle(i).tidy and site.keys() == []          # no SSH target: the key goes at once
+    assert 'id="order-upload"' not in site.c.get(f"/orders/{i}").text
+
+
+def test_second_click_uploads_nothing(site):
+    i = fetched(site)
+    tok = token(site.c.get(f"/orders/{i}").text, f"/orders/{i}/upload")
+    count = len(site.npm.certs)
+    for _ in range(2):
+        r = site.c.post(f"/orders/{i}/upload", data={"csrf_token": tok, "name": ""})
+    assert r.headers["location"] == f"/orders/{i}" and len(site.npm.certs) == count + 1
+    site.settle(i)
+    r = site.c.post(f"/orders/{i}/upload", data={"csrf_token": tok, "name": ""})
+    assert r.headers["location"] == f"/orders/{i}" and len(site.npm.certs) == count + 1
+
+
+def test_failed_upload_keeps_the_certificate(site):
+    i = fetched(site)
+    from proxykeep.providers.npm import NpmClient
+    mp = pytest.MonkeyPatch()
+    mp.setattr(NpmClient, "upload_certificate", lambda *a, **k: 1 / 0)
+    count = len(site.npm.certs)
+    r = site.post(f"/orders/{i}/upload", page=f"/orders/{i}")
+    mp.undo()
+    assert r.status_code == 502 and 'id="order-upload"' in r.text
+    assert site.settle(i).status == "fetched" and len(site.npm.certs) == count and site.keys()
+    assert site.post(f"/orders/{i}/upload", page=f"/orders/{i}").status_code == 303
+
+
+def test_upload_whose_process_ended(site):
+    i = fetched(site)
+    o = site.get(i)
+    orders.save(site.engine, o, site.at, status="uploading", next_at=site.at + timedelta(minutes=5))
+    assert site.c.post(f"/orders/{i}/upload", data={"csrf_token": token(
+        site.c.get("/orders").text, "/orders/new")}).status_code == 403
+    o = site.tick(i)
+    assert o.status == "fetched" and o.next_at is None and o.certificate and site.keys()
+
+
+def test_reissue_is_marked(site):
+    main_ends_in(site, 60)
+    site.ca.days = 61
+    page = site.c.get(f"/orders/{fetched(site)}").text
+    assert 'id="order-shorter"' in page and 'id="order-upload"' in page
+    main_ends_in(site, 30)
+    assert 'id="order-shorter"' not in site.c.get("/orders/1").text
+
+
+def test_discard(site):
+    i = fetched(site)
+    site.post(f"/orders/{i}/end", page=f"/orders/{i}")
+    assert site.get(i).status == "discarded" and site.settle(i).tidy and site.keys() == []
+
+
+@pytest.fixture
+def with_target(make, tmp_path):
+    from test_push_web import asyncssh
+    key = tmp_path / "ssh_key"
+    key.write_bytes(asyncssh.generate_private_key("ssh-ed25519").export_private_key())
+    key.chmod(0o600)
+    sent = []
+
+    def push(target, client_key, payload):
+        sent.append(payload.reveal())
+        sha = certs.info(certs.load_all(payload.reveal())[0]).sha256.replace(":", "").lower()
+        return sshpush.Outcome(sshpush.GREEN, "ok", f"ok {sha}", 0, sha)
+    site = make({"SSH_KEY_FILE": str(key)}, push=push)
+    host_key = asyncssh.generate_private_key("ssh-ed25519").export_public_key().decode().split()
+    site.target = sshtargets.add(site.engine, sshtargets.Checked(
+        name="box", host="192.0.2.20", port=22, username="deploy"), " ".join(host_key[:2]), True)
+    site.sent = sent
+    return site
+
+
+def test_to_ssh_targets_and_again_while_the_key_is_kept(with_target):
+    site = with_target
+    i = fetched(site)
+    site.post(f"/orders/{i}/upload", page=f"/orders/{i}", **{"name": "", f"ssh_{site.target}": "1"})
+    o = site.tick(i)
+    assert o.status == "uploaded" and not o.tidy and len(site.sent) == 1 and "PRIVATE KEY" in site.sent[0]
+    page = site.c.get(f"/orders/{i}").text
+    assert 'id="order-upload"' in page and 'id="push-summary"' in page and 'id="order-end"' in page
+    count = len(site.npm.certs)
+    r = site.post(f"/orders/{i}/upload", page=f"/orders/{i}", **{f"ssh_{site.target}": "1"})
+    assert r.headers["location"].startswith("/pushes/") and len(site.sent) == 2 and len(site.npm.certs) == count
+    assert site.post(f"/orders/{i}/upload", page=f"/orders/{i}").status_code == 400       # nothing ticked
+    with site.engine.connect() as conn:
+        assert all(p.cert_action_id == o.cert_action_id for p in sshdeliver.recent(conn))
+    assert site.keys() and o.key_until - site.at > timedelta(days=6)
+    assert site.settle(i).tidy and site.keys() == [] and site.at >= o.key_until
+
+
+def test_key_deleted_at_once_on_request(with_target):
+    site = with_target
+    i = fetched(site)
+    site.post(f"/orders/{i}/upload", page=f"/orders/{i}")
+    site.tick(i)
+    assert site.keys()
+    site.post(f"/orders/{i}/end", page=f"/orders/{i}")
+    site.worker.tick()
+    assert site.get(i).status == "uploaded" and site.get(i).tidy and site.keys() == []
+
+
+def test_no_key_in_database_or_pages(site):
+    i = fetched(site)
+    key = account.store(site.settings).order(str(i))
+    from proxykeep.acme.keystore import key_pem
+    line = key_pem(key).reveal().splitlines()[5]
+    pages = "".join(site.c.get(p).text for p in ("/orders", f"/orders/{i}", "/"))
+    r = site.post(f"/orders/{i}/upload", page=f"/orders/{i}")
+    pages += r.text + site.c.get("/runs").text
+    with site.engine.connect() as conn:
+        rows = [conn.execute(select(t)).all() for t in (acme_order, cert_action)]
+    assert line not in pages + str(rows) and "PRIVATE KEY" not in pages + str(rows)
+
+
+# --- the thread ---------------------------------------------------------------------------------
+
+def test_thread_works_and_stops(site):
+    import time
+    site.worker.start()
+    try:
+        i = site.start()
+        until = time.monotonic() + 10
+        while site.get(i).status != "dns" and time.monotonic() < until:
+            time.sleep(0.05)
+        assert site.get(i).status == "dns"
+    finally:
+        site.worker.stop()
+    assert not site.worker._thread.is_alive()
+
+
+def test_thread_survives_errors(site, monkeypatch):
+    import time
+    calls = []
+
+    def tick(self):
+        calls.append(1)
+        self.wake()
+        raise RuntimeError("the database is away")
+    monkeypatch.setattr(worker.Worker, "tick", tick)
+    monkeypatch.setattr(worker, "TICK", 0.01)
+    site.worker.start()
+    until = time.monotonic() + 10
+    while len(calls) < 3 and time.monotonic() < until:
+        time.sleep(0.01)
+    site.worker.stop()
+    assert len(calls) >= 3
+
+
+def test_no_provider_for_cleaning_up(site):
+    i = site.start()
+    site.tick(i)
+    site.post(f"/orders/{i}/end", page=f"/orders/{i}")
+    mp = pytest.MonkeyPatch()
+    mp.setattr(txt, "open_provider", lambda *a, **k: None)
+    o = site.tick(i)
+    mp.undo()
+    assert o.records and o.tries == 1 and site.settle(i).tidy

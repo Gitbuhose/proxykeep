@@ -159,3 +159,33 @@ ssh_push_target = Table(
     Column("finished_at", DateTime, nullable=True),
 )
 
+# stage 4c: orders at the ACME CA
+acme_order = Table(
+    "acme_order", metadata,
+    Column("id", Integer, primary_key=True),
+    Column("open_slot", Integer, nullable=True, unique=True),   # 1 while running, else NULL: one at a time
+    Column("names", Text, nullable=False),                   # comma-separated, as ordered
+    Column("directory", Text, nullable=False),               # directory URL of the CA
+    Column("actor", String(64), nullable=False),             # "" for an automatic order
+    Column("automatic", Boolean, nullable=False),
+    Column("status", String(12), nullable=False),            # see proxykeep.acme.orders
+    Column("order_url", Text, nullable=True),
+    Column("records", Text, nullable=True),                  # JSON [[name, value]]: TXT records to delete
+    Column("records_at", DateTime, nullable=True),           # when all of them were set
+    Column("answered_at", DateTime, nullable=True),          # when the CA was told to look
+    Column("removals", Integer, nullable=False),
+    Column("tries", Integer, nullable=False),
+    Column("next_at", DateTime, nullable=True),              # when the background job looks again
+    Column("error", String(64), nullable=True),              # translation key order.err.<error>
+    Column("params", Text, nullable=True),                   # JSON for the key
+    Column("certificate", Text, nullable=True),              # chain as PEM; never the key
+    Column("sha256", String(95), nullable=True),
+    Column("not_after", DateTime, nullable=True),
+    Column("npm_cert_id", Integer, nullable=True),
+    Column("cert_action_id", Integer, nullable=True),
+    Column("key_until", DateTime, nullable=True),            # the key goes at this time (NULL: at once)
+    Column("started_at", DateTime, nullable=False),
+    Column("updated_at", DateTime, nullable=False),
+    Column("finished_at", DateTime, nullable=True),
+    Column("tidy", Boolean, nullable=False),                 # records and key are gone
+)

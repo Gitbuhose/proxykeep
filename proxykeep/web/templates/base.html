@@ -24,8 +24,8 @@
       </svg><span>Proxy<b>Keep</b></span></a>
     {% if user %}
     <ul class="navbar-nav me-auto flex-wrap pk-nav">
-      {% for href, key in [('/', 'nav.overview'), ('/hosts', 'nav.hosts'), ('/certificates', 'nav.certificates'), ('/dns', 'nav.dns'), ('/switch', 'nav.switch'), ('/runs', 'nav.runs'), ('/targets', 'nav.targets'), ('/connection', 'nav.connection')] %}
-      <li class="nav-item"><a class="nav-link{% if path == href or (href == '/runs' and path.startswith('/runs/')) or (href == '/targets' and path.startswith('/targets/')) %} active{% endif %}" href="{{ href }}">{{ t(key) }}</a></li>
+      {% for href, key in [('/', 'nav.overview'), ('/hosts', 'nav.hosts'), ('/certificates', 'nav.certificates'), ('/dns', 'nav.dns'), ('/switch', 'nav.switch'), ('/runs', 'nav.runs'), ('/orders', 'nav.orders'), ('/targets', 'nav.targets'), ('/connection', 'nav.connection')] if href != '/orders' or acme %}
+      <li class="nav-item"><a class="nav-link{% if path == href or (href == '/runs' and path.startswith('/runs/')) or (href == '/targets' and path.startswith('/targets/')) or (href == '/orders' and path.startswith('/orders/')) %} active{% endif %}" href="{{ href }}">{{ t(key) }}</a></li>
       {% endfor %}
     </ul>
     {% endif %}

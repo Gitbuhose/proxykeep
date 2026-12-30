@@ -112,39 +112,40 @@ def db_now(conn: Connection) -> datetime:
     return utcnow()
 
 
-def acquire(engine: Engine, now: datetime | None = None) -> str | None:
-    """Take the switch lock; returns the holder token, or None if someone holds it."""
+def acquire(engine: Engine, now: datetime | None = None, *, name: str = LOCK_NAME) -> str | None:
+    """Take a lock (the switch lock unless `name` says otherwise); returns the holder token,
+    or None if someone holds it."""
     holder = secrets.token_hex(16)
     try:
         with engine.begin() as conn:
-            if conn.execute(select(run_lock.c.name).where(run_lock.c.name == LOCK_NAME)).first() is None:
-                conn.execute(insert(run_lock).values(name=LOCK_NAME, holder=None, run_id=None, heartbeat_at=None))
+            if conn.execute(select(run_lock.c.name).where(run_lock.c.name == name)).first() is None:
+                conn.execute(insert(run_lock).values(name=name, holder=None, run_id=None, heartbeat_at=None))
     except IntegrityError:
         pass                                       # created at the same moment by someone else
     with engine.begin() as conn:
         now = now or db_now(conn)
         got = conn.execute(
             update(run_lock)
-            .where(run_lock.c.name == LOCK_NAME)
+            .where(run_lock.c.name == name)
             .where(or_(run_lock.c.holder.is_(None), run_lock.c.heartbeat_at.is_(None),
                        run_lock.c.heartbeat_at < now - LOCK_STALE))
             .values(holder=holder, run_id=None, heartbeat_at=now)).rowcount
     return holder if got == 1 else None
 
 
-def heartbeat(engine: Engine, holder: str, run_id: int | None = None) -> bool:
+def heartbeat(engine: Engine, holder: str, run_id: int | None = None, *, name: str = LOCK_NAME) -> bool:
     """Renew the lock; False if it is no longer ours (it went stale and someone took it)."""
     with engine.begin() as conn:
         values = {"heartbeat_at": db_now(conn)}
         if run_id is not None:
             values["run_id"] = run_id
-        return conn.execute(update(run_lock).where(and_(run_lock.c.name == LOCK_NAME, run_lock.c.holder == holder))
+        return conn.execute(update(run_lock).where(and_(run_lock.c.name == name, run_lock.c.holder == holder))
                             .values(**values)).rowcount == 1
 
 
-def release(engine: Engine, holder: str) -> None:
+def release(engine: Engine, holder: str, *, name: str = LOCK_NAME) -> None:
     with engine.begin() as conn:
-        conn.execute(update(run_lock).where(and_(run_lock.c.name == LOCK_NAME, run_lock.c.holder == holder))
+        conn.execute(update(run_lock).where(and_(run_lock.c.name == name, run_lock.c.holder == holder))
                      .values(holder=None, heartbeat_at=None))
 
 

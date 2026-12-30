@@ -1,0 +1,54 @@
+{% extends "base.html" %}
+{% from "_macros.html" import order_status, order_error with context %}
+{% block head %}{% if running %}<meta http-equiv="refresh" content="15">{% endif %}{% endblock %}
+{% block title %}{{ t('orders.title') }}{% endblock %}
+{% block content %}
+<h1 class="h3 mb-2">{{ t('orders.title') }}</h1>
+<p class="text-body-secondary small mb-3">{{ t('orders.intro') }}</p>
+{% if error %}<div class="alert alert-danger py-2" role="alert" id="order-error">{{ t(error) }}</div>{% endif %}
+{% if need %}
+<div class="alert alert-warning py-2" role="status" id="order-need">
+  <div class="fw-semibold">{{ t('orders.need') }}</div>
+  <ul class="mb-0">{% for key in need %}<li>{{ t('order.need.' ~ key) }}</li>{% endfor %}</ul>
+</div>
+{% else %}
+<div class="card mb-3">
+  <div class="card-body">
+    <dl class="row small mb-2">
+      <dt class="col-sm-3">{{ t('orders.ca') }}</dt><dd class="col-sm-9 text-break">{{ ca }}</dd>
+      <dt class="col-sm-3">{{ t('orders.names') }}</dt><dd class="col-sm-9 text-break">{{ names | join(', ') }}</dd>
+      <dt class="col-sm-3">{{ t('orders.auto') }}</dt>
+      <dd class="col-sm-9" id="order-auto">
+        {%- if not renew_days %}{{ t('orders.auto.off') }}
+        {%- elif not inv.npm_ok or not ends %}{{ t('orders.auto.unknown') }}
+        {%- elif not ours %}{{ t('orders.auto.other') }}
+        {%- else %}{{ t('orders.auto.from', date=fmt_date(due), days=renew_days, end=fmt_date(ends)) }}{% endif -%}
+      </dd>
+    </dl>
+    <form method="post" action="/orders/new">
+      <input type="hidden" name="csrf_token" value="{{ csrf_for('/orders/new') }}">
+      <button class="btn btn-sm btn-primary" type="submit"{% if running %} disabled{% endif %}>{{ t('orders.start') }}</button>
+      <div class="form-text">{{ t('orders.start_help') }}{% if due and due > now %} {{ t('orders.early') }}{% endif %}</div>
+    </form>
+  </div>
+</div>
+{% endif %}
+<div class="table-responsive">
+<table class="table table-sm align-middle" id="orders">
+  <thead><tr><th>#</th><th>{{ t('orders.started') }}</th><th>{{ t('orders.names') }}</th><th>{{ t('orders.status') }}</th><th>{{ t('orders.valid_until') }}</th></tr></thead>
+  <tbody>
+  {% for o in rows %}
+    <tr>
+      <td><a href="/orders/{{ o.id }}">{{ o.id }}</a></td>
+      <td class="small text-nowrap">{{ fmt_dt(o.started_at) }}<div class="text-body-secondary">{{ t('orders.by_itself') if o.automatic else o.actor }}</div></td>
+      <td class="small text-break">{{ o.names | join(', ') }}</td>
+      <td class="small">{{ order_status(o) }}{% if o.error %}<div class="text-break">{{ order_error(o) }}</div>{% endif %}</td>
+      <td class="small text-nowrap">{{ fmt_date(o.not_after) }}</td>
+    </tr>
+  {% else %}
+    <tr><td colspan="5" class="text-body-secondary">{{ t('orders.none') }}</td></tr>
+  {% endfor %}
+  </tbody>
+</table>
+</div>
+{% endblock %}
