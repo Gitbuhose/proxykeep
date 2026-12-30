@@ -34,6 +34,7 @@ from proxykeep.secret import Secret
 log = logging.getLogger("proxykeep.acme")
 
 NAME_RE = re.compile(r"(account|order)-[a-z0-9]{1,40}")
+STORE_RE = re.compile(r"[0-9a-f]{32}")
 MAX_FILE = 16 * 1024
 ORDER_KEY_BITS = 2048        # RSA: what every SSH receiver and the measured CA take
 
@@ -145,6 +146,27 @@ class KeyStore:
         if len(data) > MAX_FILE:
             raise KeyStoreError(UNREADABLE, name)
         return data
+
+    def store_id(self) -> str:
+        """A random name of this folder, made on first use. Two containers may share the
+        database but not /data: an order goes on only where its key is."""
+        path = self._dir / "store"
+        for _ in range(2):
+            try:
+                text = self._read(path, "store").decode("ascii", "replace").strip()
+            except KeyStoreError as exc:
+                if exc.code != MISSING:
+                    raise
+            else:
+                if not STORE_RE.fullmatch(text):
+                    raise KeyStoreError(UNREADABLE, "store")
+                return text
+            try:
+                self._write(path, (secrets.token_hex(16) + "\n").encode(), "store")
+            except KeyStoreError as exc:
+                if exc.code != EXISTS:                 # somebody else was quicker: read theirs
+                    raise
+        raise KeyStoreError(MISSING, "store")
 
     # --- keys ---------------------------------------------------------------------------
 

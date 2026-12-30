@@ -137,6 +137,18 @@ def _acme_directory(env: Mapping[str, str]) -> str | None:
     return raw
 
 
+def _acme_names(env: Mapping[str, str]) -> tuple[str, ...]:
+    """ACME_NAMES: the names of the certificate, in the order given (the first one becomes its
+    common name)."""
+    names = tuple(n.strip().lower().rstrip(".") for n in (env.get("ACME_NAMES") or "").split(",") if n.strip())
+    for n in names:
+        if not DOMAIN_RE.fullmatch(n.removeprefix("*.")):
+            raise ConfigError(f"ACME_NAMES: {n!r} is not a domain name (a leading *. is allowed)")
+    if len(set(names)) != len(names) or len(names) > 100:
+        raise ConfigError("ACME_NAMES: at most 100 names, each once")
+    return names
+
+
 def _int(env: Mapping[str, str], name: str, default: int, lo: int, hi: int) -> int:
     raw = (env.get(name) or "").strip()
     if not raw:
@@ -194,6 +206,9 @@ class Settings:
     acme_key_secret: str | None = field(default=None, repr=False)   # encrypts the keys under /data/acme
     acme_dns_provider: str = "none"    # who serves the public zone, for the TXT records of an order
     ionos_api_key: str | None = field(default=None, repr=False)     # "prefix.secret"
+    acme_names: tuple[str, ...] = ()   # stage 4c: what the certificate must cover, wildcards allowed
+    acme_renew_days: int = 20          # order by itself this long before the main certificate ends; 0: never
+    acme_dns_wait: int = 120           # seconds between setting the TXT records and telling the CA to look
     tz: str = "UTC"
 
     @property
@@ -366,5 +381,8 @@ def load(env: Mapping[str, str] | None = None) -> Settings:
         acme_key_secret=acme_key_secret,
         acme_dns_provider=acme_dns,
         ionos_api_key=ionos_api_key,
+        acme_names=_acme_names(env),
+        acme_renew_days=_int(env, "ACME_RENEW_DAYS", 20, 0, 365),
+        acme_dns_wait=_int(env, "ACME_DNS_WAIT", 120, 10, 3600),
         tz=tz,
     )

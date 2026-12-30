@@ -49,6 +49,7 @@ class FakeAcme:
     def __init__(self, *, binding=True, processing_polls=2):
         self.binding = binding
         self.processing_polls = processing_polls
+        self.days = 90                           # validity of what it issues
         self.binding_first = False               # asks for the binding before it looks for the key
         self.terms = "https://ca.example.org/terms"
         self.nonces: set[str] = set()
@@ -233,14 +234,13 @@ class FakeAcme:
         order["status"] = "processing"
         return self.answer(200, self.show(order))
 
-    @staticmethod
-    def issue(csr) -> str:
+    def issue(self, csr) -> str:
         _root, inter, key = certgen.ca()
         names = csr.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
         now = datetime.now(UTC)
         leaf = (x509.CertificateBuilder().subject_name(csr.subject).issuer_name(inter.subject)
                 .public_key(csr.public_key()).serial_number(x509.random_serial_number())
-                .not_valid_before(now - timedelta(hours=1)).not_valid_after(now + timedelta(days=90))
+                .not_valid_before(now - timedelta(hours=1)).not_valid_after(now + timedelta(days=self.days))
                 .add_extension(names, critical=False)
                 .sign(key, hashes.SHA256()))
         return leaf.public_bytes(serialization.Encoding.PEM).decode() + "\n" + certgen.chain_pem()

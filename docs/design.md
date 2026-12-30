@@ -963,8 +963,9 @@ general.
 
 ## Stage 4: ACME with EAB (draft 2026-12-09, split 2026-12-29)
 
-_Part a) built: `proxykeep/acme/` (`jws`, `client`, `keystore`, `account`). Inputs: the known
-traps below, measured by hand on a bought wildcard certificate._
+_Built: `proxykeep/acme/` (a: `jws`, `client`, `keystore`, `account`; c: `orders`, `worker`) and
+`proxykeep/providers/txt/` (b). Inputs: the known traps below, measured by hand on a bought
+wildcard certificate._
 
 **Parts** (one pull request each, 2026-12-29):
 
@@ -972,7 +973,7 @@ traps below, measured by hand on a bought wildcard certificate._
 |---|---|---|
 | a | ACME client, account with EAB, encrypted keys, `proxykeep acme-register`, lines in `check` | built |
 | b | DNS building block for the TXT records, IONOS first, `proxykeep acme-dns-test` | built |
-| c | the order as a background job with table, timer and page; the result waits for a click | |
+| c | the order as a background job with table, timer and page; the result waits for a click | built |
 | d | the roll-out without a person: upload, probe host, all hosts, SSH targets | |
 
 A release after c) already saves the manual work with the CA; d) follows once an order has
@@ -982,22 +983,72 @@ gone through on a real installation.
 ordered, fetched and rolled out without a person – the same way as an upload today
 (upload, probe host, all hosts on the main certificate, then the SSH targets of stage 3b).
 
-**Order as a background job.** A table `acme_order` (migration with the stage) holds the
-order URL, its state (`pending`, `ready`, `processing`, `valid`, `invalid`, ours:
-`fetched`, `rolled_out`, `not_longer`, `failed`), times, the last error kind, attempts and
-the expiry of the result. The timer in the app process (see Architecture) looks at it:
-authorise via DNS-01 (TXT record through a DNS provider building block, wait for it,
-delete it), finalise only in state `ready`, and in `processing`/`valid` only poll and fetch
-(never finalise twice). Polling backs off from minutes to a quarter of an hour and goes on
-for hours; a restart picks the order up from the table. No order is started while one is
-open. A `serverInternal` on finalise means "another order is still processing": try again
-later, not a failure.
+**Order as a background job (built 2026-12-30).** One row in `acme_order` per order, one
+thread in the app process that looks at whatever is due (every 15 s, or at once after a
+click). It runs only with `ACME_DIRECTORY` and `ACME_KEY_SECRET` set. States:
 
-**When.** From `ACME_RENEW_DAYS` (default 20, decided 2026-12-09) before the main
-certificate expires. The result is rolled out only if it expires later than the main
-certificate; otherwise it is kept as a hint ("re-issue with the old expiry") and the order
-is tried again some days later. Never more than one order in flight; at most one roll-out
-per result.
+| State | Meaning | Next |
+|---|---|---|
+| `new` | row written, nothing sent | key on disk, then the order at the CA |
+| `dns` | TXT records are added | `ACME_DNS_WAIT` (120 s) later the CA is told to look |
+| `checking` | the CA looks | `ready`, or `failed` |
+| `ready` | domain proven | CSR handed in, once |
+| `issuing` | the CA works (minutes to hours) | ask again after 1, 2, 4 ... 15 min |
+| `fetched` | chain in the row, key on disk | a click: into NPM (`uploading`, `uploaded`), or `discarded` |
+| `failed`, `stopped` | end without a certificate | clean up |
+
+- **The CA's state decides, not ours.** At every look the order is read from the CA first; the
+  own state only says what was written down and what a person sees. So a lost answer or a
+  restart at any point needs no special case (tested by stopping before each single call):
+  the CSR goes out only while the CA says `ready`, after a lost answer the order is `processing`.
+- **Written down before it is done:** the key is on the disk before the order is sent, the
+  records are in the row before the first is added. The one thing that can be lost is the
+  address of an order the CA accepted without the answer arriving; a second order costs nothing
+  (no certificate is issued without the CSR).
+- **One order at a time:** a unique column (`open_slot`, 1 while an order runs) decides in the
+  database, also between two containers. The thread holds a second row in `run_lock` (`acme`)
+  while it works and renews it before every call, so two containers never work on one order.
+  Every write counts the row's `version` up and expects the one it has read, so a click on
+  "stop" in the middle of a step wins; and the button does only what it said when the page was
+  loaded ("stop" never throws away a certificate that has arrived since).
+- **Only where the key is:** two containers may share the database but not `/data`. The folder
+  with the keys has a random name (`/data/acme/store`), the row says which one it belongs to,
+  and only a container with that folder goes on with the order or cleans it up. The page says
+  so; stopping works everywhere. An order nobody has looked at for two hours is a warning on the
+  overview; after seven days any container ends it, so that new orders are possible.
+- **Errors:** what may pass (no connection, 5xx, rate limit, DNS provider, NPM) is tried again
+  after 1, 2, 4 ... 15 min or as long as the CA says; `serverInternal` at the CSR means "another
+  order is still being processed" and waits 15 min. What the CA refuses ends the order with its
+  words, but only until the CSR is handed in. From then on a certificate may be on its way, and
+  the key with it is worth money: a refused question, another CA in the settings or an
+  unreadable answer only waits; the CA's verdict on the order itself ends it. Given up after
+  three days; an order the CA keeps `ready` after seven (it has no request, nothing is lost); and
+  seven days after the last hand-in if the CA itself says "still processing", fourteen if it
+  cannot be asked (and that a hundred times in a row, so one failed look after a long pause ends
+  nothing).
+- A challenge the CA leaves untouched for ten minutes is answered again.
+- **Cleaning up:** the records go once the CA has checked, and again 10 minutes after the end
+  (a write whose answer was lost may arrive late), except values the running order needs as
+  well. If the DNS provider refuses for a week, the page names what is left; a key
+  that cannot be deleted is tried on and on, with a warning on the overview. The key goes when
+  an order failed, was stopped or discarded; after the upload it stays for the SSH targets, at
+  most seven days, and only if there is a target and an SSH key. A result nobody takes keeps its
+  key until a later automatic order replaces it (only a re-issue is ever replaced).
+- **The certificate is checked before it counts:** it must fit the key and carry every ordered
+  name. A chain that ends nowhere does not end the order, the certificate is paid for: the page
+  says so, and it goes into NPM once `EXTRA_CA_FILE` holds the root. If the process ends between
+  NPM's answer and the note about it, the next click finds the certificate in NPM by its
+  fingerprint instead of uploading it twice.
+- The names are fixed in `ACME_NAMES`, not typed on the page: whoever takes over a session can
+  order again, but not for other names.
+
+**When.** By itself from `ACME_RENEW_DAYS` (default 20, decided 2026-12-09; 0 = only by hand)
+before the main certificate expires, looked at once an hour, and only if the main certificate
+carries one of `ACME_NAMES`. Not while an order runs, and not while a successor waits: the
+result of an order, or a certificate in NPM with all names, however it got there. A result that
+lives no longer ("re-issue") can be taken by hand and is replaced by another order three days
+later; after a failure the next one starts a day later. Taking it into NPM and switching the
+hosts is a click each until part d.
 
 **How much longer.** "Later" must mean something: the measured re-issue in the middle of the
 period ended one day after the old certificate, and rolling that out would switch every host
@@ -1052,9 +1103,10 @@ file is never overwritten: written beside its place, synced, then linked to its 
 file system of `/data` must know hard links). Links (also in place of the folder) and
 anything but plain files are refused. The order key is RSA with 2048 bits, which the measured
 CA and every SSH receiver take. Never in the database (MySQL may run on another host), never
-in a log or an answer. The certificate key is deleted once the certificate is in NPM and
-pushed to every SSH target (or the order failed or was given up); NPM keeps its own copy
-anyway. Without `ACME_KEY_SECRET` stage 4 stays off.
+in a log or an answer. The certificate key is deleted once the certificate is in NPM (with
+SSH targets seven days later, so a failed push can be repeated, or at once with a click), and
+when the order failed or was given up; NPM keeps its own copy anyway. Without
+`ACME_KEY_SECRET` stage 4 stays off.
 
 **Credentials.** EAB key id and HMAC only for the registration, as secrets (`*_FILE`); the
 DNS provider's API key as a secret. The EAB values can be removed after the registration. A
@@ -1091,7 +1143,9 @@ a TXT record, delete it again. The first provider is IONOS (`ACME_DNS_PROVIDER=i
 - `proxykeep check` reads the zones (as soon as a provider is set); `proxykeep acme-dns-test <name>` adds two records with random
   values at one name, looks them up, deletes them and looks again.
 - **Tried 2026-12-29** with the stand-in in front of Pebble's DNS server: an order for a wildcard
-  and its base name gets `ready` with the records the building block set. **Not measured yet:**
+  and its base name gets `ready` with the records the building block set; since 2026-12-30 the
+  whole background job runs against it as well, a new process at every step, down to the
+  certificate and a second order on reused authorisations. **Not measured yet:**
   the real API. It is written after the provider's OpenAPI description; `acme-dns-test` on a real
   account is the measurement (does a second value leave the first one alone, does a record show
   at once, how is the content quoted, is a TTL of 60 s taken). The description warns that a
@@ -1122,8 +1176,9 @@ days before the expiry.
    3c. **Easier SSH targets:** a setup block per target and a generic receiver; built.
 4. **ACME with EAB:** certificate via DNS-01 (DNS providers as building blocks, one
    commercial CA first), rolled out automatically on a timer. Long completion times (measured
-   at a commercial CA: 25 min to hours) must work. In four parts, see above; parts a (client,
-   account, keys) and b (TXT records at the DNS provider) built.
+   at a commercial CA: 25 min to hours) must work. In four parts, see above; built: a (client,
+   account, keys), b (TXT records at the DNS provider) and c (order in the background, with a
+   page; the result goes into NPM with a click).
 5. **LXC installation**, official: guide, systemd unit, update path, run once in CI in a
    Debian/Ubuntu container.
 6. *(optional)* more DNS providers, expiry warnings by webhook (Home Assistant, ntfy,
