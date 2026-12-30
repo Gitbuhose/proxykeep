@@ -23,9 +23,9 @@ does what neither interface can:
    if needed.
 2. **Create a proxy host and its DNS rewrite together**, and show where NPM and DNS have
    drifted apart.
-3. **Later: fetch certificates via ACME with external account binding** (bought
-   certificates from commercial CAs such as Sectigo or ZeroSSL) and roll them out
-   automatically.
+3. **Fetch certificates via ACME with external account binding** (bought certificates from
+   commercial CAs such as Sectigo or ZeroSSL): ordered in the background, taken into NPM with
+   a click ([in the making](#order-a-certificate-acme)). Later also rolled out automatically.
 
 [Deutsche Kurzfassung](README.de.md)
 
@@ -171,6 +171,26 @@ a forced command (contract in `docs/design.md`, "Stage 3b").
   `known_hosts` file, no forwarding. It asks the target for the command `false`, so a
   target without a forced command never feeds the key to a shell. The key is held in
   memory for the push only – never in the database, a log or a file.
+
+## Order a certificate (ACME)
+
+New and so far tried only against a test CA. ProxyKeep orders a certificate from a CA that speaks
+ACME with external account binding, proves the domain with TXT records in your public zone
+(DNS provider so far: IONOS) and fetches the result, also if the CA needs hours for it.
+
+1. Set `ACME_DIRECTORY`, the secret `ACME_KEY_SECRET_FILE`, the two EAB values, `ACME_DNS_PROVIDER`
+   with its API key, and `ACME_NAMES` (see [Configuration](#configuration); `.env.example` and
+   `compose.yaml` have the lines).
+2. Register once, which accepts the CA's terms: `proxykeep acme-register --accept-terms`. Try the
+   DNS provider: `proxykeep acme-dns-test example.org`. `proxykeep check` shows both.
+3. **Orders → Order now.** The page shows each step; the order goes on in the background, also
+   after a restart. From 20 days before the main certificate ends one starts by itself.
+4. **Put into NPM**, with a click, and to the ticked SSH targets; then switch the hosts as after an
+   upload.
+
+A bought certificate ordered again in the middle of its period is often only a re-issue with
+the old expiry; the page says so. The new key lies encrypted under `/data/acme` until the
+certificate is in NPM (with SSH targets up to seven days longer) and is then deleted.
 
 ## Why
 
@@ -345,12 +365,15 @@ them all with comments. Passwords can be given as files (`NPM_PASSWORD_FILE`,
 | `TLS_CERT_FILE`, `TLS_KEY_FILE` | – | serve HTTPS: certificate (PEM, may hold the chain) and its key (PEM, no password); both or neither |
 | `SSH_KEY_FILE` | – | Ed25519 private key without passphrase for [SSH targets](#ssh-targets), readable for user 10001; without it pushing over SSH is off |
 | `SSH_SOURCE` | – | address ProxyKeep connects from, as an SSH target sees it (behind Docker's NAT the Docker host's); several addresses or networks comma-separated; only for `from=` in the setup block |
-| `ACME_DIRECTORY` | – | directory URL of an ACME CA (`https://`); ACME is in the making, so far the account (`proxykeep acme-register`) and the DNS provider |
+| `ACME_DIRECTORY` | – | directory URL of an ACME CA (`https://`), see [Order a certificate](#order-a-certificate-acme) |
 | `ACME_KEY_SECRET` | – | encrypts the ACME keys under `/data/acme` (at least 32 characters, not in the same backup as `/data`); without it ACME is off |
 | `ACME_EAB_KID`, `ACME_EAB_HMAC` | – | external account binding from the CA's customer account, only for the registration; both or neither |
 | `ACME_EMAIL` | – | contact address of the ACME account |
 | `ACME_DNS_PROVIDER` | `none` | who serves your public zone, for the TXT records that prove a domain to the CA: `ionos` or `none`. `proxykeep acme-dns-test example.org` adds two such records and deletes them again |
 | `IONOS_API_KEY` | – | API key for `ACME_DNS_PROVIDER=ionos`, as `<public prefix>.<secret>`; it can change every zone of the account |
+| `ACME_NAMES` | – | names of the certificate to order, comma-separated, e.g. `*.example.org,example.org` |
+| `ACME_RENEW_DAYS` | `20` | days before the main certificate ends from which an order starts by itself; `0` = only by hand |
+| `ACME_DNS_WAIT` | `120` | seconds between adding the TXT records and telling the CA to look |
 
 ### Database
 

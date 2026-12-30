@@ -22,8 +22,9 @@ Ein kleiner Container neben **Nginx Proxy Manager** und **AdGuard Home**:
    umstellen, protokollieren, rückgängig machen.
 2. **Proxy Host und DNS-Rewrite in einem Schritt anlegen**, dazu ein Abgleich, wo NPM und
    DNS auseinanderlaufen.
-3. **Später: Zertifikate per ACME mit EAB** (gekaufte Zertifikate kommerzieller Anbieter) holen
-   und automatisch verteilen.
+3. **Zertifikate per ACME mit EAB** (gekaufte Zertifikate kommerzieller Anbieter) im
+   Hintergrund bestellen und mit einem Klick ins NPM übernehmen (im Aufbau, bisher nur an
+   einer Test-CA erprobt); später auch automatisch verteilen.
 
 > **Stand:** v0.3, eine frühe Version (Stufen 1 bis 3c gebaut). ProxyKeep zeigt Übersicht,
 > Proxy Hosts, Zertifikate und DNS-Abgleich, lädt ein eigenes Zertifikat mit

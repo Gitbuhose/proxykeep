@@ -35,13 +35,13 @@
 {% endif %}
 <div class="table-responsive">
 <table class="table table-sm align-middle" id="orders">
-  <thead><tr><th>#</th><th>{{ t('orders.started') }}</th><th>{{ t('orders.names') }}</th><th>{{ t('orders.status') }}</th><th>{{ t('orders.valid_until') }}</th></tr></thead>
+  <thead><tr><th>#</th><th>{{ t('orders.started') }}</th><th class="d-none d-md-table-cell">{{ t('orders.names') }}</th><th>{{ t('orders.status') }}</th><th>{{ t('orders.valid_until') }}</th></tr></thead>
   <tbody>
   {% for o in rows %}
     <tr>
       <td><a href="/orders/{{ o.id }}">{{ o.id }}</a></td>
       <td class="small text-nowrap">{{ fmt_dt(o.started_at) }}<div class="text-body-secondary">{{ t('orders.by_itself') if o.automatic else o.actor }}</div></td>
-      <td class="small text-break">{{ o.names | join(', ') }}</td>
+      <td class="small text-break d-none d-md-table-cell">{{ o.names | join(', ') }}</td>
       <td class="small">{{ order_status(o) }}{% if o.error %}<div class="text-break">{{ order_error(o) }}</div>{% endif %}</td>
       <td class="small text-nowrap">{{ fmt_date(o.not_after) }}</td>
     </tr>

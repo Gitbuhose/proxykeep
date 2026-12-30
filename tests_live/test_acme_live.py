@@ -14,6 +14,7 @@ import ssl
 import subprocess  # Pebble's two programs, fetched and checked by the job
 import sys
 import time
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -24,10 +25,13 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
 
-from proxykeep import certs, config
-from proxykeep.acme import account, keystore
+from proxykeep import certcheck, certs, config
+from proxykeep.acme import account, keystore, orders
 from proxykeep.acme.client import READY, VALID, AcmeClient, AcmeError, dns_name
 from proxykeep.acme.jws import b64, mac_key
+from proxykeep.acme.worker import Worker
+from proxykeep.db.engine import make_engine
+from proxykeep.db.migrate import migrate
 from proxykeep.providers import txt
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests"))
@@ -282,3 +286,53 @@ def test_records_set_by_the_dns_provider(settings, pebble):
         assert order.status == READY, order.problem
         assert [dns.remove(*record) for record in records] == [1, 1]
     assert json.dumps(fake.zones) == before
+
+
+def test_background_job_from_order_to_certificate(settings, pebble):
+    """The whole of part c with the real protocol: a new process at every look, the stand-in of
+    the DNS API in front of Pebble's DNS server; then a second order on reused authorisations."""
+    names = ("*.job.example.org", "job.example.org")
+    fake = FakeIonos("example.org")
+    record = "_acme-challenge.job.example.org"
+
+    def publish(name, values):
+        pebble.clear(name)
+        for value in values:
+            pebble.txt(name, value)
+    fake.changed = publish
+    before = json.dumps(fake.zones)
+    account.register(settings, accept_terms=True)
+    settings = replace(settings, acme_names=names, acme_dns_provider="ionos", ionos_api_key=DNS_KEY,
+                       acme_dns_wait=10)
+    engine = make_engine(f"sqlite:///{settings.data_dir}/job.sqlite")
+    migrate(engine)
+    clock = [datetime.now(UTC).replace(microsecond=0)]
+    left = []
+    for _ in range(2):
+        order_id = orders.start(engine, names=names, directory=pebble.url, actor="admin", at=clock[0])
+        seen = []
+        for _ in range(120):
+            job = Worker(settings, engine, trust=certcheck.TrustStore((), 0, 0), load=lambda: None,
+                         txt_transport=fake.transport(), clock=lambda: clock[0])
+            job._auto_at = clock[0] + timedelta(days=1)                    # nobody asks NPM here
+            job.tick()
+            with engine.connect() as conn:
+                o = orders.get(conn, order_id)
+            seen.append(o.status if o.error is None else f"{o.status}:{o.error}")
+            if not o.running:
+                break
+            clock[0] = max(clock[0], o.next_at)
+            time.sleep(0.3)
+        print(f"measured: job {seen}")
+        assert o.status == orders.FETCHED, (o.error, o.params)
+        info = certs.read(o.certificate)
+        assert set(info.names) == set(names) and o.not_after == info.not_after
+        left.append(o.sha256)
+        while o.next_at is not None:                                       # the second removal of the records
+            clock[0] = max(clock[0], o.next_at)
+            job.tick()
+            with engine.connect() as conn:
+                o = orders.get(conn, order_id)
+        assert o.records == () and fake.values(record) == []
+    engine.dispose()
+    assert len(set(left)) == 2 and json.dumps(fake.zones) == before

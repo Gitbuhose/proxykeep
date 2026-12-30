@@ -123,7 +123,8 @@ def test_settings():
     assert (s.acme_names, s.acme_renew_days, s.acme_dns_wait) == (("*.example.org", "example.org"), 0, 10)
     s = config.load({})
     assert (s.acme_names, s.acme_renew_days, s.acme_dns_wait) == ((), 20, 120)
-    for env in ({"ACME_NAMES": "*.*.example.org"}, {"ACME_NAMES": "example"}, {"ACME_NAMES": "a.example.org,A.example.org"},
+    for env in ({"ACME_NAMES": "*.*.example.org"}, {"ACME_NAMES": "example"},
+                {"ACME_NAMES": "a.example.org,A.example.org"},
                 {"ACME_NAMES": ",".join(f"n{i}.example.org" for i in range(101))}, {"ACME_NAMES": "ex ample.org"},
                 {"ACME_RENEW_DAYS": "-1"}, {"ACME_DNS_WAIT": "9"}, {"ACME_DNS_WAIT": "soon"}):
         with pytest.raises(config.ConfigError):
