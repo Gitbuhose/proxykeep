@@ -57,7 +57,7 @@ from proxykeep import (
     transport,
     upload,
 )
-from proxykeep.acme import keystore
+from proxykeep.acme import keystore, rollout
 from proxykeep.acme import orders as acme_orders
 from proxykeep.acme.account import store as acme_store
 from proxykeep.acme.keystore import KeyStoreError
@@ -201,7 +201,9 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
     tokens = npm_provider.TokenCache()
     worker = Worker(settings, engine, trust=trust, acme_transport=acme_transport, txt_transport=txt_transport,
                     clock=clock, load=lambda: inventory.load(settings, tokens=tokens, npm_transport=npm_transport,
-                                                             with_dns=False))
+                                                             with_dns=False),
+                    tools=rollout.Tools(open_npm=lambda: open_npm(), runner=lambda: runner(),
+                                        push=lambda *args: state.push(*args)))
     state = State(
         settings=settings, engine=engine,
         signer=auth.SessionSigner(auth.derive_key(secret, "session"), settings.session_idle_hours * 3600,
@@ -1166,7 +1168,8 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
         return render(request, "orders.html", {
             "rows": rows, "need": acme_missing(settings), "names": settings.acme_names, "inv": inv, "ends": ends,
             "ours": ours, "due": due, "renew_days": settings.acme_renew_days, "running": running,
-            "ca": ca_name(settings.acme_directory or ""), "error": error}, sess=sess, status=status)
+            "rollout": settings.acme_rollout, "ca": ca_name(settings.acme_directory or ""), "error": error},
+            sess=sess, status=status)
 
     @app.get("/orders", response_class=HTMLResponse)
     def orders_page(request: Request):
@@ -1219,6 +1222,9 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
             except KeyStoreError as exc:
                 error = error or f"order.key.{exc.code}"
         targets, key = ssh_form_state()
+        with engine.connect() as conn:
+            roll = rollout.get(conn, order.id)
+            rolled = runs.get(conn, roll.run_id) if roll is not None and roll.run_id is not None else None
         if order.certificate:
             info = certs.read(order.certificate)
         if order.status == acme_orders.FETCHED:
@@ -1236,13 +1242,18 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
             with engine.connect() as conn:
                 action = certactions.get(conn, order.cert_action_id)
                 pushed = sshdeliver.for_upload(conn, order.cert_action_id)
+        if roll is not None and roll.push_id is not None and pushed is None:    # it was in NPM already
+            with engine.connect() as conn:
+                pushed = sshdeliver.get(conn, roll.push_id)
         return render(request, "order.html", {
             "o": order, "info": info, "longer": longer, "main_ends": main_ends, "checked": checked, "error": error,
             "elsewhere": elsewhere, "clicked": clicked, "action": action, "pushed": pushed,
             "targets": targets, "ssh_key": key, "ca": ca_name(order.directory),
             "name": name if name is not None else (upload.default_name(info) if info else ""),
             "wait": settings.acme_dns_wait, "can": order_can(order), "key_left": order.key_left(state.worker.now()),
-            "replaced": settings.acme_renew_days > 0,
+            "replaced": settings.acme_renew_days > 0, "roll": roll, "rolled": rolled,
+            "rolls": settings.acme_rollout and roll is None and longer and set(order.names) >= set(settings.acme_names),
+            "renew_days": settings.acme_renew_days,
             "ticked": ticked if ticked is not None else {r.id for r in targets if r.push_default}},
             sess=sess, status=status)
 
@@ -1294,6 +1305,32 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
         state.worker.wake()
         return redirect(f"/orders/{order.id}")
 
+    @app.post("/orders/{order_id}/rollout", response_class=HTMLResponse)
+    def order_rollout(request: Request, order_id: str, csrf_token: str = Form(""), step: str = Form("")):
+        """End the roll-out, or do not wait for the time of its next try."""
+        sess = current(request)
+        if sess is None:
+            return redirect("/login")
+        if not form_ok(request, sess, f"/orders/{order_id}/rollout", csrf_token):
+            return forbidden(request)
+        order = find_order(order_id)
+        if order is None:
+            return not_found(request)
+        with engine.connect() as conn:
+            roll = rollout.get(conn, order.id)
+        if roll is not None and roll.running and step in ("stop", "retry"):
+            at = state.worker.now()
+            try:
+                if step == "stop":
+                    rollout.end(engine, roll, at, rollout.STOPPED, "by_hand")
+                else:
+                    rollout.save(engine, roll, at, next_at=at)
+                log.info("roll-out of order %d: %s by %s", order.id, step, sess[1].name)
+            except acme_orders.Gone:                         # it ended meanwhile
+                pass
+            state.worker.wake()
+        return redirect(f"/orders/{order.id}")
+
     @app.post("/orders/{order_id}/upload", response_class=HTMLResponse)
     async def order_upload(request: Request, order_id: str):
         sess = current(request)
@@ -1308,19 +1345,6 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
                                 data.get("csrf_token", "")):
             return forbidden(request)
         return await run_in_threadpool(order_upload_work, request, sess, order_id, data)
-
-    def settle_order(order: acme_orders.Order, **values) -> None:
-        """Out of `uploading`. An upload that took longer than any can (a computer that slept)
-        finds the row back in `fetched`; its result counts all the same."""
-        for o in (order, find_order(str(order.id))):
-            try:
-                at = state.worker.now()
-                acme_orders.save(engine, o, at, **{"next_at": at, **values})
-                return
-            except acme_orders.Gone:
-                if o is not order or values["status"] == acme_orders.FETCHED:
-                    log.warning("ACME order %d: its state changed during the upload", order.id)
-                    return
 
     def order_upload_work(request: Request, sess, order_id: str, data: dict[str, str]) -> Response:
         """The certificate of an order into NPM and to the ticked SSH targets; once it is in
@@ -1354,39 +1378,21 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
         targets, client, payload = ssh_plan(checked, ticked)
         if not checked.ok:
             return order_view(request, sess, order, checked=checked, name=name, ticked=ticked, status=400)
-        at = state.worker.now()
         try:                                             # the second click of a double click ends here
-            order = acme_orders.save(engine, order, at, status=acme_orders.UPLOADING,
-                                     next_at=at + certactions.STALE)
+            order, result = rollout.into_npm(engine, order, checked, inv, open_npm=open_npm,
+                                             actor=sess[1].name, now=state.worker.now,
+                                             keep_key=ssh_form_state()[1] is not None)   # to push once more
         except acme_orders.Gone:
             return redirect(f"/orders/{order.id}")
-        there = next((i for i, c in inv.certs.items() if c.info is not None and c.info.sha256 == order.sha256), None)
-        if there is not None:                            # a process that ended had put it there already
-            log.info("ACME order %d: its certificate is in NPM already (%d)", order.id, there)
-            return order_uploaded(order, inv, there, None, launch=(checked, targets, client, payload, sess[1].name))
-        result = None
-        try:
-            result = upload.run(engine, open_npm, checked, sess[1].name, known=set(inv.certs))
-        finally:
-            if result is None or not result.ok:
-                settle_order(order, status=acme_orders.FETCHED)
-        if not result.ok:
-            order = find_order(order_id)
+        if result is not None and not result.ok:
             with engine.connect() as conn:
                 action = certactions.get(conn, result.action_id)
             return order_view(request, sess, order, error=action.message if action else "upload.msg.refused",
                               name=name, ticked=ticked, status=502)
-        return order_uploaded(order, inv, result.npm_id, result.action_id,
-                              launch=(checked, targets, client, payload, sess[1].name))
-
-    def order_uploaded(order: acme_orders.Order, inv: inventory.Inventory, npm_id: int, action_id: int | None, *,
-                       launch) -> Response:
-        """The certificate is in NPM: on to the SSH targets and to the switch."""
-        can_push = ssh_form_state()[1] is not None       # then the key stays, to push once more
-        settle_order(order, status=acme_orders.UPLOADED, npm_cert_id=npm_id, cert_action_id=action_id,
-                     key_until=state.worker.now() + (acme_orders.KEEP_KEY if can_push else timedelta()))
-        if launch[1]:
-            launch_push(*launch, cert_action_id=action_id)
+        action_id = result.action_id if result is not None else None
+        npm_id = result.npm_id if result is not None else order.npm_cert_id
+        if targets:                                      # on to the SSH targets and to the switch
+            launch_push(checked, targets, client, payload, sess[1].name, cert_action_id=action_id)
         state.worker.wake()
         if inv.main_cert_id is not None:
             return redirect(f"/switch?from={inv.main_cert_id}&to={npm_id}"
@@ -1399,7 +1405,8 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
         with engine.connect() as conn:
             rows = acme_orders.recent(conn, 20)
             at = acme_orders.now(conn)
-        found = []
+            roll = rollout.latest(conn)
+        found = rollout_findings(roll, at) if roll is not None else []
         for i, o in enumerate(rows):
             link, params = f"/orders/{o.id}", {"id": o.id}
             fresh = o.running or at - (o.finished_at or o.started_at) < timedelta(days=30)
@@ -1409,7 +1416,7 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
             elif o.running:
                 found.append(inventory.Finding("warn" if o.error else "info",
                                                "order_trouble" if o.error else "order_running", params, link))
-            elif o.status == acme_orders.FETCHED:
+            elif o.status == acme_orders.FETCHED and not (roll is not None and roll.running and roll.order_id == o.id):
                 found.append(inventory.Finding("info", "order_fetched", {**params, "until": o.not_after}, link))
             elif o.status == acme_orders.FAILED and i == 0:
                 found.append(inventory.Finding("warn", "order_failed", params, link))
@@ -1418,6 +1425,21 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
             if o.key_left(at):
                 found.append(inventory.Finding("warn", "order_key", params, link))
         return found
+
+    def rollout_findings(roll: rollout.Rollout, at: datetime) -> list[inventory.Finding]:
+        """The last roll-out: nobody was there, so the overview tells how it went."""
+        params, link = {"id": roll.order_id}, f"/orders/{roll.order_id}"
+        if roll.running:
+            late = roll.next_at is not None and at - roll.next_at > timedelta(hours=2)
+            key = "rollout_stuck" if late else "rollout_trouble" if roll.error else "rollout_running"
+            return [inventory.Finding("info" if key == "rollout_running" else "warn", key, params, link)]
+        if at - roll.finished_at > timedelta(days=30):
+            return []
+        if roll.status == rollout.FAILED:
+            return [inventory.Finding("danger", "rollout_failed", params, link)]
+        if roll.status == rollout.DONE:
+            return [inventory.Finding("info", "rollout_done", {**params, "date": roll.finished_at}, link)]
+        return []
 
     # --- certificate switch (stage 2) ------------------------------------------------------
 

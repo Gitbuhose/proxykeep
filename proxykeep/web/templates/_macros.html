@@ -165,3 +165,11 @@
 {%- if p.type and (p.type != '?' or p.detail) %} {{ p.type }}{% if p.detail %}: {{ p.detail }}{% endif %}{% endif %}
 {%- if o.running %} – {{ t('order.retry') }}{% endif %}
 {%- endmacro %}
+
+{# Why a roll-out waits or ended (proxykeep.acme.rollout). The words of NPM's part come from the log row. #}
+{% macro rollout_error(r) -%}
+{% set p = r.params %}{{ t('rollout.err.' ~ r.error, **p) }}
+{%- if r.error == 'key' %} {{ t('order.key.' ~ p.code) }}
+{%- elif r.error == 'upload' %} {{ action_msg(p) }}
+{%- elif r.error == 'check' %}{{ problems(p.problems) }}{% endif %}
+{%- endmacro %}

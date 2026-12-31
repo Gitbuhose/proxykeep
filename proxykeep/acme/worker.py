@@ -34,10 +34,10 @@ import httpx
 from sqlalchemy import Engine
 
 from proxykeep import certcheck, certs, runs, upload
-from proxykeep.acme import account, client, keystore, orders
+from proxykeep.acme import account, client, keystore, orders, rollout
 from proxykeep.acme.client import AcmeClient, AcmeError
 from proxykeep.acme.keystore import KeyStoreError
-from proxykeep.acme.orders import Gone, Order
+from proxykeep.acme.orders import Gone, LockLost, Order
 from proxykeep.config import Settings
 from proxykeep.inventory import Inventory
 from proxykeep.providers import RATE_LIMITED, txt
@@ -55,6 +55,7 @@ PAUSED = timedelta(hours=2)                 # longer than any wait between two l
 SILENT_TRIES = 100                          # ... in so many looks in a row (a day): not after a long sleep
 ABANDONED = timedelta(days=7)               # so long overdue: the container with the key is gone
 ANSWER_AGAIN = timedelta(minutes=10)        # a challenge still untouched: tell the CA once more
+BY_HAND = timedelta(days=1)                 # a person who put the certificate into NPM may still switch
 HANDED_IN = (orders.READY, orders.ISSUING)
 RETRY_MAX = timedelta(minutes=15)
 BUSY = timedelta(minutes=15)
@@ -63,10 +64,6 @@ SECOND_REMOVAL = timedelta(minutes=10)      # a late "add" may land after the fi
 CLEAN_MAX = timedelta(hours=6)
 CLEAN_AGE = timedelta(days=7)               # then nobody tries any more; the page says so
 STEPS = 12                                  # steps of one order in a row
-
-
-class LockLost(RuntimeError):
-    pass
 
 
 class Failed(Exception):
@@ -141,9 +138,12 @@ def standstill(engine: Engine) -> Iterator[None]:
 class Worker:
     def __init__(self, settings: Settings, engine: Engine, *, trust: certcheck.TrustStore,
                  load: Callable[[], Inventory], acme_transport: httpx.BaseTransport | None = None,
-                 txt_transport: httpx.BaseTransport | None = None, clock: Callable[[], datetime] | None = None):
+                 txt_transport: httpx.BaseTransport | None = None, clock: Callable[[], datetime] | None = None,
+                 tools: rollout.Tools | None = None):
         self._settings, self._engine, self._trust, self._load = settings, engine, trust, load
         self._acme_transport, self._txt_transport, self._clock = acme_transport, txt_transport, clock
+        self._roller = rollout.Roller(settings, engine, tools, trust=trust, load=load, now=self.now, beat=self._beat,
+                                      alive=self._alive) if tools is not None else None
         self._wake, self._stop = threading.Event(), threading.Event()
         self._thread: threading.Thread | None = None
         self._auto_at: datetime | None = None
@@ -189,9 +189,10 @@ class Worker:
         at = self.now()
         with self._engine.connect() as conn:
             due = orders.due(conn, at)
+            rolls = rollout.due(conn, at, self._store()) if self._roller is not None else []
         ids = [order_id for order_id, store in due if store == self._store()]
         auto = self._auto_at is None or at >= self._auto_at
-        if not ids and not auto:
+        if not ids and not rolls and not auto:
             return
         self._holder = runs.acquire(self._engine, name=LOCK)
         if self._holder is None:                    # another container works
@@ -199,12 +200,17 @@ class Worker:
         try:
             for order_id in ids:
                 self._handle(order_id)
-            if auto:
+            if auto or self._auto_at is None:       # None: a certificate arrived just now
                 self._auto_at = at + AUTO_EVERY
                 self._abandoned(at)
                 started = self._automatic(at)
                 if started is not None:
                     self._handle(started)
+                if self._roller is not None:
+                    with self._engine.connect() as conn:
+                        rolls = rollout.due(conn, self.now(), self._store())
+            for order_id in rolls:
+                self._roller.work(order_id)
         except LockLost:
             if not self._stop.is_set():
                 log.warning("the lock for ACME orders was lost (a call took too long)")
@@ -221,6 +227,13 @@ class Worker:
         after which the lock counts as abandoned."""
         if self._stop.is_set() or not runs.heartbeat(self._engine, self._holder or "", name=LOCK):
             raise LockLost
+
+    def _alive(self) -> None:
+        """Renew the lock inside work that must not be cut off; `_beat` notices afterwards."""
+        try:
+            runs.heartbeat(self._engine, self._holder or "", name=LOCK)
+        except Exception as exc:  # noqa: BLE001 - the switch or push that is under way comes first
+            log.warning("could not renew the lock for ACME orders (%s)", type(exc).__name__)
 
     def _handle(self, order_id: int) -> None:
         for _ in range(STEPS):
@@ -485,6 +498,8 @@ class Worker:
             raise Final("bad_certificate", problem="names")
         orders.end(self._engine, o, self.now(), orders.FETCHED, certificate=chain, sha256=checked.info.sha256,
                    not_after=checked.info.not_after, error=None, params={})
+        if self._settings.acme_rollout:
+            self._auto_at = None                      # is it a successor? then on with it now
         log.info("ACME order %d: certificate fetched, valid until %s", o.id, certs.info(checked.leaf).not_after)
 
     # --- after the order ------------------------------------------------------------------
@@ -556,7 +571,8 @@ class Worker:
                 pass
 
     def _automatic(self, at: datetime) -> int | None:
-        """An order when the main certificate ends soon and no successor is there or on its way."""
+        """When the main certificate ends soon: the roll-out of a successor that waits (stage 4d),
+        or an order if none is there or on its way."""
         s = self._settings
         if not s.acme_renew_days or missing(s):
             return None
@@ -571,6 +587,8 @@ class Worker:
         if main is None or main.info is None or not set(main.info.names) & set(s.acme_names):
             return None                               # NPM is away, or its main certificate is another one
         if main.not_after - at > timedelta(days=s.acme_renew_days):
+            return None
+        if self._roll_out(inv, at):
             return None
         waiting = [o for o in waiting if set(o.names) >= set(s.acme_names)]
         there = [o.not_after for o in waiting]
@@ -592,3 +610,25 @@ class Worker:
                 except Gone:
                     pass
         return order_id
+
+    def _roll_out(self, inv: Inventory, at: datetime) -> bool:
+        """Start the roll-out of the newest successor, if it had none: whoever stopped that one does
+        not get an older one instead. One that waits in NPM since a person put it there gets a day
+        for the click that switches the hosts, and none if somebody switched (or undid) something
+        with it."""
+        if self._roller is None or not self._settings.acme_rollout:
+            return False
+        main, names = inv.main_cert, set(self._settings.acme_names)
+        with self._engine.connect() as conn:
+            o = next((o for o in orders.with_certificate(conn)
+                      if o.store == self._store() and set(o.names) >= names
+                      and orders.is_successor(o.not_after, main.not_after, at)), None)
+            if o is None or rollout.get(conn, o.id) is not None or not (o.status == orders.FETCHED or (
+                    o.status == orders.UPLOADED and o.npm_cert_id in inv.certs
+                    and at - o.finished_at >= BY_HAND and not rollout.touched(conn, o.npm_cert_id))):
+                return False
+        if not rollout.start(self._engine, o.id, main.npm.id, at):
+            return False
+        log.info("roll-out of order %d started: the main certificate ends on %s", o.id,
+                 main.not_after.strftime("%Y-%m-%d"))
+        return True

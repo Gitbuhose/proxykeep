@@ -1300,7 +1300,7 @@ def with_target(make, tmp_path):
     def push(target, client_key, payload):
         sent.append(payload.reveal())
         sha = certs.info(certs.load_all(payload.reveal())[0]).sha256.replace(":", "").lower()
-        return sshpush.Outcome(sshpush.GREEN, "ok", f"ok {sha}", 0, sha)
+        return sshpush.Outcome(sshpush.GREEN, "ok", f"ok {sha}", 0, sha256=sha)
     site = make({"SSH_KEY_FILE": str(key)}, push=push)
     host_key = asyncssh.generate_private_key("ssh-ed25519").export_public_key().decode().split()
     site.target = sshtargets.add(site.engine, sshtargets.Checked(

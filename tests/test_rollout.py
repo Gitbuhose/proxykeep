@@ -1,0 +1,632 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""The roll-out without a person (stage 4d), against SQLite and MySQL: from the expiry of the main
+certificate to the proxy hosts and SSH targets, every way it can stop and go on, who has the last
+word, and what the pages say."""
+
+import sqlite3
+from contextlib import closing
+from dataclasses import replace
+from datetime import timedelta
+
+import httpx
+import pytest
+from test_orders import automatic, main_ends_in, make  # noqa: F401 - make is a fixture
+
+from proxykeep import certs, config, runs, sshdeliver, sshpush, sshtargets
+from proxykeep.acme import rollout, worker
+from proxykeep.certcheck import TrustStore
+from proxykeep.db.tables import run_lock
+from proxykeep.inventory import Inventory
+
+AUTO = {"ACME_ROLLOUT": "auto"}
+GOOD = {1, 2, 3, 4, 5, 11}               # hosts on the main certificate (26) that can be switched
+LEFT = {7, 8}                            # nginx error; a name the certificate does not cover
+
+
+def on(site, cert: int) -> set[int]:
+    return {h["id"] for h in site.npm.hosts if h["certificate_id"] == cert}
+
+
+def roll(site, order_id: int) -> rollout.Rollout | None:
+    with site.engine.connect() as conn:
+        return rollout.get(conn, order_id)
+
+
+def all_runs(site) -> list[runs.Run]:
+    with site.engine.connect() as conn:
+        return runs.recent(conn)[::-1]
+
+
+def again(site, order_id: int, times: int = 1) -> rollout.Rollout:
+    """Let the time pass until the next try, and look."""
+    for _ in range(times):
+        r = roll(site, order_id)
+        site.at = max(site.at, r.next_at)
+        site.worker.tick()
+    return roll(site, order_id)
+
+
+def go(site, days: float = 15) -> int:
+    """An automatic order until its certificate has arrived; the look that fetches it rolls it out."""
+    main_ends_in(site, days)
+    return site.drive(automatic(site).id, "fetched", "uploading", "uploaded").id
+
+
+@pytest.fixture
+def site(make):  # noqa: F811
+    return make(AUTO)
+
+
+class Targets:
+    """SSH targets that answer as `answer` says (name -> Outcome or None for a good one)."""
+
+    def __init__(self, make, tmp_path, *names, **kw):  # noqa: F811
+        from test_push_web import asyncssh
+        self.asyncssh, self.sent, self.answer = asyncssh, [], {}
+        self.key = tmp_path / "ssh_key"
+        self.key.write_bytes(asyncssh.generate_private_key("ssh-ed25519").export_private_key())
+        self.key.chmod(0o600)
+        self.site = make({**AUTO, "SSH_KEY_FILE": str(self.key)}, push=self.push, **kw)
+        for name in names:
+            self.add(name)
+
+    def add(self, name, ticked=True):
+        line = self.asyncssh.generate_private_key("ssh-ed25519").export_public_key().decode().split()
+        return sshtargets.add(self.site.engine, sshtargets.Checked(
+            name=name, host="192.0.2.20", port=22, username="deploy"), " ".join(line[:2]), ticked)
+
+    def push(self, target, client_key, payload):
+        assert "PRIVATE KEY" in payload.reveal()
+        self.sent.append(target.name)
+        if self.answer.get(target.name):
+            return self.answer[target.name]
+        sha = certs.info(certs.load_all(payload.reveal())[0]).sha256.replace(":", "").lower()
+        return sshpush.Outcome(sshpush.GREEN, "ok", f"ok {sha}", 0, sha256=sha)
+
+
+@pytest.fixture
+def targets(make, tmp_path):  # noqa: F811
+    return lambda *names, **kw: Targets(make, tmp_path, *names, **kw)
+
+
+# --- the way through ----------------------------------------------------------------------------
+
+def test_setting():
+    assert config.load({}).acme_rollout is False
+    assert config.load({"ACME_ROLLOUT": "Auto"}).acme_rollout is True
+    assert config.load({"ACME_ROLLOUT": "click", "ACME_RENEW_DAYS": "0"}).acme_rollout is False
+    for env in ({"ACME_ROLLOUT": "yes"}, {"ACME_ROLLOUT": "auto", "ACME_RENEW_DAYS": "0"}):
+        with pytest.raises(config.ConfigError):
+            config.load(env)
+
+
+def test_from_the_expiry_to_the_hosts(site, caplog):
+    caplog.set_level("INFO")
+    i = go(site)
+    o, r = site.get(i), roll(site, i)
+    assert o.status == "uploaded" and r.status == "done" and r.next_at is None and r.params == {"left": 2}
+    assert on(site, o.npm_cert_id) == GOOD and on(site, 26) == LEFT
+    (run,) = all_runs(site)
+    assert (run.id, run.actor, run.status, run.hosts_done) == (r.run_id, "", "ok", 6)
+    assert [c[2] for c in site.kw["probe"].calls] == ["app.example.org"]        # one host, probed
+    assert site.settle(i).key_gone and site.keys() == []                        # no SSH target: at once
+    assert "PRIVATE KEY" not in caplog.text
+    # that was it: the new certificate is the main one now
+    site.at += timedelta(hours=2)
+    assert automatic(site).id == i and len(all_runs(site)) == 1
+
+
+def test_not_without_the_setting(make):  # noqa: F811
+    site = make()
+    i = go(site)
+    site.at += timedelta(days=3)
+    automatic(site)
+    assert site.get(i).status == "fetched" and roll(site, i) is None and all_runs(site) == []
+
+
+def test_reissue_is_not_rolled_out(site):
+    """The CA gave the old expiry again: switching every host for one day would be no gain."""
+    site.ca.days = 16
+    i = go(site)
+    assert site.get(i).status == "fetched" and roll(site, i) is None and all_runs(site) == []
+
+
+def test_ordered_by_hand_waits_for_the_time(site):
+    """Early orders wait for a click until the main certificate ends soon; then nobody has to."""
+    main_ends_in(site, 40)
+    site.ca.days = 100
+    i = site.start()
+    site.drive(i, "fetched")
+    automatic(site)
+    assert site.get(i).status == "fetched" and roll(site, i) is None
+    assert 'id="order-rolls"' in site.c.get(f"/orders/{i}").text
+    site.at += timedelta(days=21)
+    automatic(site)
+    assert roll(site, i).status == "done" and on(site, 26) == LEFT
+
+
+def test_certificate_for_other_names_is_not_rolled_out(site):
+    """ACME_NAMES got one more name since the order: the old result would leave it out."""
+    main_ends_in(site, 40)
+    site.ca.days = 100
+    i = site.start()
+    site.drive(i, "fetched")
+    site.settings = replace(site.settings, acme_names=(*site.settings.acme_names, "example.net"))
+    site.restart()
+    main_ends_in(site, 15)
+    automatic(site)
+    assert roll(site, i) is None and site.get(i).status == "fetched"
+
+
+def test_put_into_npm_by_hand_and_forgotten(site):
+    """A person may still be at it for a day; after that the switch comes by itself."""
+    main_ends_in(site, 40)
+    site.ca.days = 100
+    i = site.start()
+    site.drive(i, "fetched")
+    site.post(f"/orders/{i}/upload", page=f"/orders/{i}", name="mine")
+    new = site.get(i).npm_cert_id
+    main_ends_in(site, 15)
+    site.at += timedelta(hours=23)
+    automatic(site)
+    assert roll(site, i) is None and on(site, new) == set()
+    site.at += timedelta(hours=2)
+    automatic(site)
+    assert roll(site, i).status == "done" and on(site, new) == GOOD
+    assert len(site.npm.uploads) == 1
+
+
+def test_put_into_npm_by_hand_and_undone(site):
+    """Somebody has switched with it and gone back: they know why."""
+    main_ends_in(site, 40)
+    site.ca.days = 100
+    i = site.start()
+    site.drive(i, "fetched")
+    site.post(f"/orders/{i}/upload", page=f"/orders/{i}", name="mine")
+    new = site.get(i).npm_cert_id
+    site.post("/switch", page=f"/switch?from=26&to={new}", cert_from="26", cert_to=str(new), host=["1", "2"])
+    (run,) = all_runs(site)
+    site.post(f"/runs/{run.id}/undo", page=f"/runs/{run.id}")
+    main_ends_in(site, 15)
+    site.at += timedelta(days=2)
+    automatic(site)
+    assert roll(site, i) is None and on(site, new) == set()
+
+
+# --- SSH targets --------------------------------------------------------------------------------
+
+def test_targets_after_the_hosts(targets):
+    t = targets("box", "nas")
+    t.add("by-hand", ticked=False)
+    seen = []
+    t.answer = {}
+    plain = t.push
+
+    def push(target, *args):
+        seen.append(len(on(t.site, 26)))
+        return plain(target, *args)
+    t.site.c.app.state.pk.push = push
+    i = go(t.site)
+    r, o = roll(t.site, i), t.site.get(i)
+    assert r.status == "done" and t.sent == ["box", "nas"] and seen == [2, 2]           # after the switch
+    with t.site.engine.connect() as conn:
+        push = sshdeliver.get(conn, r.push_id)
+    assert (push.actor, push.cert_action_id, push.tally("green")) == ("", o.cert_action_id, 2)
+    assert o.key_until - t.site.at > timedelta(days=6) and t.site.keys()                # to push once more
+    assert t.site.settle(i).key_gone and t.site.keys() == []
+
+
+def test_target_that_was_off_gets_it_later(targets):
+    t = targets("box", "nas")
+    t.answer["nas"] = sshpush.Outcome(sshpush.YELLOW, "unreachable")
+    i = go(t.site)
+    r = roll(t.site, i)
+    assert (r.status, r.error, r.params) == ("running", "targets", {"n": 1}) and on(t.site, 26) == LEFT
+    t.answer.clear()
+    r = again(t.site, i)
+    assert r.status == "done" and t.sent == ["box", "nas", "nas"] and len(all_runs(t.site)) == 1
+
+
+def test_target_that_never_answers_ends_with_the_key(targets):
+    t = targets("nas")
+    t.answer["nas"] = sshpush.Outcome(sshpush.RED, "refused", "no", 1)
+    i = go(t.site)
+    for _ in range(30):
+        if not again(t.site, i).running:
+            break
+    r = roll(t.site, i)
+    assert (r.status, r.error) == ("failed", "key_gone") and len(t.sent) < 15
+    t.site.settle(i)
+    assert t.site.keys() == []
+
+
+def test_unusable_ssh_key(targets):
+    t = targets("box")
+    t.key.write_bytes(b"nonsense")
+    i = go(t.site)
+    r = roll(t.site, i)
+    assert (r.status, r.error) == ("running", "ssh_key") and on(t.site, 26) == LEFT
+    assert t.site.get(i).key_until > t.site.at + timedelta(days=6)                      # it can still go there
+    t.key.write_bytes(t.asyncssh.generate_private_key("ssh-ed25519").export_private_key())
+    assert again(t.site, i).status == "done" and t.sent == ["box"]
+
+
+def test_no_target_before_a_host_serves_it(targets):
+    t = targets("box")
+    t.site.kw["probe"].error = "timeout"
+    i = go(t.site)
+    assert roll(t.site, i).error == "run" and t.sent == []
+    t.site.kw["probe"].error = None
+    assert again(t.site, i).status == "done" and t.sent == ["box"]
+
+
+# --- what can go wrong --------------------------------------------------------------------------
+
+def test_probe_fails_every_time(site):
+    """The new certificate does not arrive at nginx: one host is tried, and put back."""
+    site.kw["probe"].error = "timeout"
+    i = go(site)
+    r = roll(site, i)
+    assert (r.status, r.error, r.tries) == ("running", "run", 1) and on(site, 26) == GOOD | LEFT
+    waits = []
+    for _ in range(4):
+        before = site.at
+        r = again(site, i)
+        waits.append(r.next_at - before)
+        assert on(site, 26) == GOOD | LEFT and len(on(site, site.get(i).npm_cert_id)) == 0
+    assert waits[-1] >= timedelta(days=1) and len(all_runs(site)) == 5
+    assert 'id="rollout-problem"' in site.c.get(f"/orders/{i}").text
+    site.kw["probe"].error = None
+    assert again(site, i).status == "done" and on(site, 26) == LEFT
+
+
+def test_one_broken_host_does_not_hold_up_the_others(site):
+    main_ends_in(site, 15)
+    site.npm.on_put = lambda hid, body: site.npm.nginx_fail.update(
+        {(2, body["certificate_id"]): "answer"} if body["certificate_id"] != 26 else {})
+    i = site.drive(automatic(site).id, "uploaded").id
+    new = site.get(i).npm_cert_id
+    first = on(site, new)
+    assert roll(site, i).error == "run" and 2 not in first and len(first) < 5
+    r = again(site, i)
+    assert on(site, new) == GOOD - {2} and r.error == "run" and r.tries == 1             # progress: soon again
+    r = again(site, i, 2)
+    assert on(site, new) == GOOD - {2} and r.tries == 3
+    site.npm.on_put = None
+    site.npm.nginx_fail.clear()
+    assert again(site, i).status == "done" and on(site, new) == GOOD
+
+
+def test_given_up_after_a_month(site):
+    site.kw["probe"].error = "timeout"
+    i = go(site)
+    r = roll(site, i)
+    site.at += timedelta(days=31)                             # the computer slept: not at the first look
+    for _ in range(10):
+        r = again(site, i)
+        if not r.running:
+            break
+    assert (r.status, r.error) == ("failed", "run") and len(all_runs(site)) == 4
+    assert "The roll-out of order" in site.c.get("/", headers={"accept-language": "en"}).text
+
+
+def test_npm_is_away(site):
+    """After the upload, before the switch: a minute later it goes on."""
+    main_ends_in(site, 15)
+    i = automatic(site).id
+    real, roller = site.worker._roller._load, site.worker._roller
+    away = Inventory(npm_configured=True, dns_configured=False)
+    roller._load = lambda: away if site.get(i).status == "uploaded" else real()
+    site.drive(i, "uploaded")
+    r = roll(site, i)
+    assert (r.status, r.error, all_runs(site)) == ("running", "npm", [])
+    assert r.next_at - site.at <= timedelta(minutes=1)
+    with site.engine.connect() as conn:
+        assert runs.lock_busy(conn) is None
+    roller._load = real
+    assert again(site, i).status == "done" and len(site.npm.uploads) == 1
+
+
+def test_npm_refuses_the_upload(site):
+    site.npm.upload_fail = 500
+    i = go(site)
+    r = roll(site, i)
+    assert (r.status, r.error, site.get(i).status) == ("running", "upload", "fetched") and all_runs(site) == []
+    assert len(site.npm.deleted) == 1                                                    # nothing half done stays
+    page = site.c.get(f"/orders/{i}", headers={"accept-language": "en"}).text
+    assert "NPM did not take the certificate" in page and 'id="order-upload"' not in page
+    overview = site.c.get("/", headers={"accept-language": "en"}).text
+    assert "has a problem" in overview and "waits to be put into NPM" not in overview
+    site.npm.upload_fail = None
+    assert again(site, i).status == "done" and site.settle(i).key_gone and site.keys() == []
+
+
+def test_chain_nobody_trusts(make):  # noqa: F811
+    site = make(AUTO, trust=TrustStore((), 0, 0))
+    i = go(site)
+    r = roll(site, i)
+    assert (r.status, r.error, site.get(i).status) == ("running", "check", "fetched") and site.npm.uploads == []
+    assert r.params["problems"][0]["key"].startswith("chain_")
+    assert "chain" in site.c.get(f"/orders/{i}", headers={"accept-language": "en"}).text
+
+
+def test_another_switch_is_running(site):
+    main_ends_in(site, 15)
+    i = automatic(site).id
+    holder = runs.acquire(site.engine)
+    site.drive(i, "uploaded")
+    r = roll(site, i)
+    assert (r.error, all_runs(site)) == ("busy", []) and on(site, 26) == GOOD | LEFT
+    runs.release(site.engine, holder)
+    assert again(site, i).status == "done"
+
+
+def test_certificate_deleted_in_npm(site):
+    site.kw["probe"].error = "timeout"
+    i = go(site)
+    new = site.get(i).npm_cert_id
+    site.npm.certs = [c for c in site.npm.certs if c["id"] != new]
+    r = again(site, i)
+    assert (r.status, r.error) == ("failed", "gone") and len(all_runs(site)) == 1
+
+
+def test_unexpected_error_is_tried_again(site, monkeypatch):
+    real = rollout.switch.build
+    monkeypatch.setattr(rollout.switch, "build", lambda *a, **kw: 1 / 0)
+    i = go(site)
+    assert roll(site, i).error == "internal"
+    with site.engine.connect() as conn:
+        assert runs.lock_busy(conn) is None                                             # the lock is free again
+    monkeypatch.setattr(rollout.switch, "build", real)
+    assert again(site, i).status == "done"
+
+
+class Died(BaseException):
+    pass
+
+
+@pytest.mark.parametrize("n", range(1, 23))
+def test_process_ends_before_any_call_to_npm(site, n):
+    """Kill the process before its n-th call to NPM after the certificate has arrived. The next one
+    finishes: every host once on the new certificate, one certificate in NPM. With SQLite the file is
+    put back as it was at that moment: a killed process releases no lock and tidies nothing up."""
+    main_ends_in(site, 15)
+    i = automatic(site).id
+    while site.get(i).status != "issuing":
+        site.tick(i)
+    left, saved = [n], []
+    real = site.npm.transport().handle_request
+
+    def handle(request):
+        left[0] -= 1
+        if left[0] <= 0:
+            if site.engine.dialect.name == "sqlite" and not saved:
+                saved.append(sqlite3.connect(":memory:"))
+                with closing(sqlite3.connect(site.engine.url.database)) as db:
+                    db.backup(saved[0])
+            raise Died
+        return real(request)
+    site.kw["npm_transport"] = httpx.MockTransport(handle)
+    left[0] = 10**9
+    site.restart()
+    site.worker._auto_at = site.at + timedelta(days=9999)
+    left[0] = n
+    try:
+        for _ in range(10):
+            if site.get(i).status not in ("issuing", "ready"):
+                break
+            site.tick(i)
+    except Died:
+        pass
+    assert left[0] <= 0, "fewer calls than that"
+    left[0] = 10**9
+    if saved:
+        with closing(sqlite3.connect(site.engine.url.database)) as db:
+            saved[0].backup(db)
+    with site.engine.begin() as conn:                         # its locks go stale after three minutes
+        conn.execute(run_lock.update().values(holder=None))
+    site.restart()
+    automatic(site)
+    for _ in range(12):
+        if (r := roll(site, i)) is not None and not r.running:
+            break
+        site.at += timedelta(minutes=10)
+        site.worker._auto_at = None
+        site.worker.tick()
+    o = site.get(i)
+    assert r.status == "done" and on(site, o.npm_cert_id) == GOOD and on(site, 26) == LEFT
+    new = [c for c in site.npm.certs if c["id"] >= 100 and c["meta"].get("certificate")]
+    assert [c["id"] for c in new] == [o.npm_cert_id]
+
+
+def test_lock_of_the_job_is_renewed_during_the_switch(site, monkeypatch):
+    names = []
+    real = runs.heartbeat
+    monkeypatch.setattr(runs, "heartbeat", lambda engine, holder, run_id=None, *, name=runs.LOCK_NAME: (
+        names.append(name), real(engine, holder, run_id, name=name))[1])
+    go(site)
+    at = [k for k, name in enumerate(names) if name == runs.LOCK_NAME]
+    assert len(at) > 6 and all(names[k - 1] == worker.LOCK for k in at[1:])
+
+
+# --- people have the last word ------------------------------------------------------------------
+
+def test_undo_is_not_overruled(targets):
+    t = targets("nas")
+    t.answer["nas"] = sshpush.Outcome(sshpush.YELLOW, "unreachable")
+    site = t.site
+    i = go(site)
+    (run,) = all_runs(site)
+    assert roll(site, i).running
+    site.post(f"/runs/{run.id}/undo", page=f"/runs/{run.id}")
+    assert on(site, 26) == GOOD | LEFT
+    r = again(site, i)
+    assert (r.status, r.error) == ("stopped", "undone") and on(site, 26) == GOOD | LEFT and len(t.sent) == 1
+    site.at += timedelta(days=2)
+    automatic(site)
+    assert len(all_runs(site)) == 2 and on(site, 26) == GOOD | LEFT
+
+
+def test_undo_after_the_end(site):
+    i = go(site)
+    (run,) = all_runs(site)
+    site.post(f"/runs/{run.id}/undo", page=f"/runs/{run.id}")
+    for _ in range(3):
+        site.at += timedelta(days=1)
+        automatic(site)
+    assert roll(site, i).status == "done" and on(site, 26) == GOOD | LEFT and len(all_runs(site)) == 2
+
+
+def test_stop_and_try_now(site):
+    site.kw["probe"].error = "timeout"
+    i = go(site)
+    page = f"/orders/{i}"
+    before = roll(site, i)
+    assert before.next_at > site.at
+    site.post(f"/orders/{i}/rollout", page=page, step="retry")
+    assert roll(site, i).next_at == site.at
+    site.worker.tick()
+    assert len(all_runs(site)) == 2
+    site.post(f"/orders/{i}/rollout", page=page, step="stop")
+    r = roll(site, i)
+    assert (r.status, r.error, r.next_at) == ("stopped", "by_hand", None)
+    site.kw["probe"].error = None
+    site.at += timedelta(days=2)
+    automatic(site)
+    assert len(all_runs(site)) == 2 and on(site, 26) == GOOD | LEFT
+    assert 'id="rollout-form"' not in site.c.get(page).text
+
+
+def test_stopped_before_the_upload_can_go_on_by_hand(site):
+    site.npm.upload_fail = 500
+    i = go(site)
+    site.post(f"/orders/{i}/rollout", page=f"/orders/{i}", step="stop")
+    site.npm.upload_fail = None
+    site.at += timedelta(days=2)
+    automatic(site)
+    assert site.get(i).status == "fetched"
+    site.post(f"/orders/{i}/upload", page=f"/orders/{i}", name="mine")
+    assert site.get(i).status == "uploaded"
+
+
+def test_stop_during_the_switch(site):
+    """The click comes while the hosts are switched: the run is finished, then nothing more."""
+    main_ends_in(site, 15)
+    i = automatic(site).id
+
+    def on_put(hid, body):
+        r = roll(site, i)
+        if r.running:
+            rollout.end(site.engine, r, site.at, rollout.STOPPED, "by_hand")
+    site.npm.on_put = on_put
+    site.drive(i, "uploaded")
+    assert roll(site, i).status == "stopped" and on(site, 26) == LEFT and all_runs(site)[0].status == "ok"
+
+
+def test_stop_just_before_the_switch(site, monkeypatch):
+    """The run is in the log already: it is carried out, not left there without an end."""
+    real = runs.start
+
+    def start(engine, **kw):
+        run_id = real(engine, **kw)
+        rollout.end(engine, roll(site, i), site.at, rollout.STOPPED, "by_hand")
+        return run_id
+    main_ends_in(site, 15)
+    i = automatic(site).id
+    monkeypatch.setattr(runs, "start", start)
+    site.drive(i, "uploaded")
+    assert roll(site, i).status == "stopped" and [r.status for r in all_runs(site)] == ["ok"]
+
+
+def test_stopped_one_is_not_followed_by_an_older_one(site):
+    main_ends_in(site, 40)
+    site.ca.days = 100
+    old = site.start()
+    site.drive(old, "fetched")
+    new = site.start()
+    site.drive(new, "fetched")
+    site.npm.upload_fail = 500
+    main_ends_in(site, 15)
+    automatic(site)
+    site.post(f"/orders/{new}/rollout", page=f"/orders/{new}", step="stop")
+    site.npm.upload_fail = None
+    site.at += timedelta(days=1)
+    automatic(site)
+    assert roll(site, old) is None and site.get(old).status == "fetched" and all_runs(site) == []
+
+
+def test_discarded_while_it_waits(site):
+    site.npm.upload_fail = 500
+    i = go(site)
+    site.end(i)
+    assert site.get(i).status == "discarded"
+    r = again(site, i)
+    assert (r.status, r.error) == ("stopped", "discarded")
+
+
+def test_setting_taken_back(site):
+    site.kw["probe"].error = "timeout"
+    i = go(site)
+    site.settings = replace(site.settings, acme_rollout=False)
+    site.restart()
+    r = again(site, i)
+    assert (r.status, r.error) == ("stopped", "off") and len(all_runs(site)) == 1
+
+
+def test_rest_done_by_hand(site):
+    """Somebody has switched what was left: nothing to do, and no run without hosts."""
+    site.kw["probe"].error = "timeout"
+    i = go(site)
+    new = site.get(i).npm_cert_id
+    for h in site.npm.hosts:
+        if h["id"] in GOOD:
+            h["certificate_id"] = new
+    r = again(site, i)
+    assert r.status == "done" and len(all_runs(site)) == 1
+
+
+# --- two containers, pages ----------------------------------------------------------------------
+
+def test_only_the_container_with_the_key(site):
+    site.kw["probe"].error = "timeout"
+    go(site)
+    site.worker._store_id = "other"
+    site.at += timedelta(days=2)
+    site.worker.tick()
+    assert len(all_runs(site)) == 1
+    assert "container" in site.c.get("/", headers={"accept-language": "en"}).text        # nobody takes care of it
+
+
+def test_pages(site):
+    english = {"accept-language": "en"}
+    site.kw["probe"].error = "timeout"
+    i = go(site)
+    page = site.c.get(f"/orders/{i}", headers=english).text
+    assert 'id="rollout-problem"' in page and "Next try" in page and "Try again now" in page
+    assert "has a problem" in site.c.get("/", headers=english).text
+    assert "by itself" in site.c.get("/runs", headers=english).text
+    site.kw["probe"].error = None
+    r = again(site, i)
+    page = site.c.get(f"/orders/{i}", headers=english).text
+    assert "2 proxy host(s) stay" in page and f'href="/runs/{r.run_id}"' in page
+    assert "was rolled out by itself on" in site.c.get("/", headers=english).text
+    assert "by itself" in site.c.get(f"/runs/{r.run_id}", headers=english).text
+    site.at += timedelta(days=1)
+    assert "as soon as a new certificate" in site.c.get("/orders", headers=english).text
+
+
+def test_buttons_need_sign_in_and_token(site):
+    site.kw["probe"].error = "timeout"
+    i = go(site)
+    assert site.c.post(f"/orders/{i}/rollout", data={"csrf_token": "x", "step": "stop"}).status_code == 403
+    assert roll(site, i).running
+    site.c.cookies.clear()
+    assert site.c.post(f"/orders/{i}/rollout", data={"step": "stop"}).headers["location"] == "/login"
+    assert roll(site, i).running
+
+
+def test_one_rollout_per_order_and_one_at_a_time(site):
+    at = site.at
+    assert rollout.start(site.engine, 1, 26, at) and not rollout.start(site.engine, 1, 26, at)
+    assert rollout.start(site.engine, 2, 26, at)
+    assert roll(site, 1).status == "stopped" and roll(site, 1).error == "replaced" and roll(site, 2).running

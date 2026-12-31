@@ -13,7 +13,7 @@
   <dt class="col-sm-3">{{ t('runs.hosts') }}</dt>
   <dd class="col-sm-9">{{ t('run.done', done=run.hosts_done, planned=run.hosts_planned) }}</dd>
   <dt class="col-sm-3">{{ t('runs.started') }}</dt>
-  <dd class="col-sm-9">{{ fmt_dt(run.started_at) }} · {{ run.actor }}{% if run.finished_at %} · {{ t('run.finished', at=fmt_dt(run.finished_at)) }}{% endif %}</dd>
+  <dd class="col-sm-9">{{ fmt_dt(run.started_at) }} · {{ run.actor or t('orders.by_itself') }}{% if run.finished_at %} · {{ t('run.finished', at=fmt_dt(run.finished_at)) }}{% endif %}</dd>
   {% if run.undo_of %}
   <dt class="col-sm-3">{{ t('run.kind.undo') }}</dt>
   <dd class="col-sm-9"><a href="/runs/{{ run.undo_of }}">{{ t('run.of', id=run.undo_of) }}</a></dd>

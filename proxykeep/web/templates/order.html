@@ -1,6 +1,6 @@
 {% extends "base.html" %}
-{% from "_macros.html" import order_status, order_error, problems, hints, action_msg, push_summary, target_boxes with context %}
-{% block head %}{% if o.running or o.status == 'uploading' %}<meta http-equiv="refresh" content="10;url=/orders/{{ o.id }}">{% endif %}{% endblock %}
+{% from "_macros.html" import order_status, order_error, rollout_error, problems, hints, action_msg, push_summary, target_boxes with context %}
+{% block head %}{% if o.running or o.status == 'uploading' or (rolled and rolled.status == 'running') or (roll and roll.running and not roll.error) %}<meta http-equiv="refresh" content="10;url=/orders/{{ o.id }}">{% endif %}{% endblock %}
 {% block title %}{{ t('order.title', id=o.id) }}{% endblock %}
 {% block content %}
 <h1 class="h3 mb-2">{{ t('order.title', id=o.id) }}</h1>
@@ -29,6 +29,29 @@
   <ul class="mb-0 font-monospace small">{% for name, value in o.records %}<li class="text-break">{{ name }} TXT {{ value }}</li>{% endfor %}</ul>
 </div>
 {% endif %}
+{% if roll %}
+<div class="card mb-3" id="order-rollout">
+  <div class="card-body">
+    <h2 class="h6 mb-2">{{ t('rollout.title') }} <span class="badge pk-lvl-{{ {'done': 'ok', 'failed': 'danger', 'stopped': 'muted'}.get(roll.status, 'warn' if roll.error else 'info') }}" id="rollout-status">{{ t('rollout.status.' ~ roll.status) }}</span></h2>
+    <p class="small mb-2">{{ t('rollout.about.' ~ roll.status) }}{% if roll.status == 'done' and roll.params.left %} {{ t('rollout.left', n=roll.params.left) }}{% endif %}</p>
+    {% if roll.error %}<div class="small mb-2 text-break" id="rollout-problem">{{ rollout_error(roll) }}</div>{% endif %}
+    <p class="small mb-0">{{ t('orders.started') }}: {{ fmt_dt(roll.started_at) }}
+      {%- if roll.finished_at %} · {{ t('order.finished') }}: {{ fmt_dt(roll.finished_at) }}{% endif %}
+      {%- if roll.running and roll.error %} · {{ t('rollout.next') }}: {{ fmt_dt(roll.next_at) }}{% endif %}
+      {%- if rolled %} · <a href="/runs/{{ rolled.id }}">{{ t('rollout.run', id=rolled.id, done=rolled.hosts_done, planned=rolled.hosts_planned) }}</a>{% endif %}</p>
+    {% if roll.running %}
+    <form method="post" action="/orders/{{ o.id }}/rollout" class="mt-2" id="rollout-form">
+      <input type="hidden" name="csrf_token" value="{{ csrf_for('/orders/' ~ o.id ~ '/rollout') }}">
+      {% if roll.error %}<button class="btn btn-sm btn-primary" type="submit" name="step" value="retry">{{ t('rollout.retry') }}</button>{% endif %}
+      <button class="btn btn-sm btn-outline-danger" type="submit" name="step" value="stop">{{ t('rollout.stop') }}</button>
+      <div class="form-text">{{ t('rollout.stop_help') }}</div>
+    </form>
+    {% endif %}
+  </div>
+</div>
+{% elif rolls and o.status == 'fetched' %}
+<div class="alert alert-info py-2" role="status" id="order-rolls">{{ t('rollout.soon', days=renew_days) }}</div>
+{% endif %}
 {% if key_left %}<div class="alert alert-warning py-2" role="alert" id="order-key-left">{{ t('finding.order_key', id=o.id) }}</div>{% endif %}
 {% if action and action.status == 'ok' %}
 <div class="alert alert-success py-2" role="status">{{ action_msg(action) }} <a href="/certificates">{{ t('nav.certificates') }}</a></div>
@@ -49,7 +72,7 @@
   {{ hints(checked.hints) }}
 </div>
 {% endif %}
-{% if o.has_key and not elsewhere and (o.status == 'fetched' or targets) %}
+{% if o.has_key and not elsewhere and (o.status == 'fetched' or targets) and not (roll and roll.running) %}
 <form method="post" action="/orders/{{ o.id }}/upload" class="card mb-3" id="order-upload">
   <input type="hidden" name="csrf_token" value="{{ csrf_for('/orders/' ~ o.id ~ '/upload') }}">
   <div class="card-body">

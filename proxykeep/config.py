@@ -208,6 +208,7 @@ class Settings:
     ionos_api_key: str | None = field(default=None, repr=False)     # "prefix.secret"
     acme_names: tuple[str, ...] = ()   # stage 4c: what the certificate must cover, wildcards allowed
     acme_renew_days: int = 20          # order by itself this long before the main certificate ends; 0: never
+    acme_rollout: bool = False         # stage 4d: put the new certificate into NPM and switch by itself
     acme_dns_wait: int = 120           # seconds between setting the TXT records and telling the CA to look
     tz: str = "UTC"
 
@@ -334,6 +335,10 @@ def load(env: Mapping[str, str] | None = None) -> Settings:
         if mac_key(eab_hmac) is None:
             raise ConfigError("ACME_EAB_HMAC is not a base64url key as the CA shows it")
 
+    acme_rollout = _choice(env, "ACME_ROLLOUT", ("click", "auto"), "click") == "auto"
+    renew_days = _int(env, "ACME_RENEW_DAYS", 20, 0, 365)
+    if acme_rollout and not renew_days:
+        raise ConfigError("ACME_ROLLOUT=auto needs ACME_RENEW_DAYS above 0")
     acme_dns = _choice(env, "ACME_DNS_PROVIDER", ACME_DNS_PROVIDERS, "none")
     ionos_api_key = _secret(env, "IONOS_API_KEY")
     if acme_dns == "ionos":
@@ -382,7 +387,8 @@ def load(env: Mapping[str, str] | None = None) -> Settings:
         acme_dns_provider=acme_dns,
         ionos_api_key=ionos_api_key,
         acme_names=_acme_names(env),
-        acme_renew_days=_int(env, "ACME_RENEW_DAYS", 20, 0, 365),
+        acme_renew_days=renew_days,
+        acme_rollout=acme_rollout,
         acme_dns_wait=_int(env, "ACME_DNS_WAIT", 120, 10, 3600),
         tz=tz,
     )

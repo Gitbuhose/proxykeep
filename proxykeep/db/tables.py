@@ -192,3 +192,20 @@ acme_order = Table(
     Column("store", String(32), nullable=False),             # KeyStore.store_id() of the folder with the key
     Column("version", Integer, nullable=False),              # counts the changes, see orders.save
 )
+
+acme_rollout = Table(
+    "acme_rollout", metadata,
+    Column("order_id", Integer, primary_key=True, autoincrement=False),
+    Column("status", String(12), nullable=False),            # see proxykeep.acme.rollout
+    Column("cert_from", Integer, nullable=False),            # NPM certificate ids
+    Column("cert_to", Integer, nullable=True),
+    Column("run_id", Integer, nullable=True),                # the last switch run
+    Column("push_id", Integer, nullable=True),               # the last push to SSH targets
+    Column("tries", Integer, nullable=False),
+    Column("next_at", DateTime, nullable=True),
+    Column("error", String(64), nullable=True),              # translation key rollout.err.<error>
+    Column("params", Text, nullable=True),                   # JSON for the key
+    Column("started_at", DateTime, nullable=False),
+    Column("updated_at", DateTime, nullable=False),
+    Column("finished_at", DateTime, nullable=True),
+)

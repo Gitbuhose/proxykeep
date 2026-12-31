@@ -963,7 +963,7 @@ general.
 
 ## Stage 4: ACME with EAB (draft 2026-12-09, split 2026-12-29)
 
-_Built: `proxykeep/acme/` (a: `jws`, `client`, `keystore`, `account`; c: `orders`, `worker`) and
+_Built: `proxykeep/acme/` (a: `jws`, `client`, `keystore`, `account`; c: `orders`, `worker`; d: `rollout`) and
 `proxykeep/providers/txt/` (b). Inputs: the known traps below, measured by hand on a bought
 wildcard certificate._
 
@@ -974,10 +974,15 @@ wildcard certificate._
 | a | ACME client, account with EAB, encrypted keys, `proxykeep acme-register`, `proxykeep acme-import-account`, lines in `check` | built |
 | b | DNS building block for the TXT records, IONOS first, `proxykeep acme-dns-test` | built |
 | c | the order as a background job with table, timer and page; the result waits for a click | built |
-| d | the roll-out without a person: upload, probe host, all hosts, SSH targets | |
+| d | the roll-out without a person: upload, probe host, all hosts, SSH targets | built |
+| e | a page for the set-up: register the ACME account or take one over, try the DNS provider | |
 
-A release after c) already saves the manual work with the CA; d) follows once an order has
-gone through on a real installation.
+Part d waited for one order on a real installation; it went through on 2026-12-31 (within a
+quarter of an hour, a re-issue one day longer than the old certificate, through an account taken
+over from another client).
+Part e is decided (2026-12-31) and comes before the final 0.4.0: the EAB values are typed once
+and not stored; the CA's address, the names, the DNS provider's key and `ACME_KEY_SECRET` stay
+in the environment.
 
 **Goal:** a certificate from a commercial CA's ACME server with external account binding is
 ordered, fetched and rolled out without a person – the same way as an upload today
@@ -1048,12 +1053,44 @@ carries one of `ACME_NAMES`. Not while an order runs, and not while a successor 
 result of an order, or a certificate in NPM with all names, however it got there. A result that
 lives no longer ("re-issue") can be taken by hand and is replaced by another order three days
 later; after a failure the next one starts a day later. Taking it into NPM and switching the
-hosts is a click each until part d.
+hosts is a click each, or part d.
 
 **How much longer.** "Later" must mean something: the measured re-issue in the middle of the
 period ended one day after the old certificate, and rolling that out would switch every host
 for one day. So the result counts as a successor when it lives at least a week longer than the
 main certificate; in the last three days any gain counts.
+
+**The roll-out without a person (part d, built 2026-12-31).** Off by default
+(`ACME_ROLLOUT=click`): an update must not start to change proxy hosts on its own.
+
+- **When:** a fetched certificate that counts as a successor (see above) and has all
+  `ACME_NAMES`, once the main certificate ends within `ACME_RENEW_DAYS`. Who ordered it does not
+  matter: one ordered by hand and early waits for a click until then. One that a person put into
+  NPM but switched no host to gets a day, then its hosts are switched as well; if a switch run
+  with it exists (also an undone one), a person is at it and nothing happens.
+- **What:** the same parts as the clicks – `upload.check` and `upload.run`, `switch.build` and
+  `switch.Runner` (probe host first, stop at the first error, the host put back, a run with undo
+  in the log), `sshdeliver.run` for the targets ticked by default. Hosts the certificate does not
+  cover and hosts with an nginx error stay where they are; the page says how many.
+- **Table `acme_rollout`, one row per order**, so an order is rolled out once at most. What to do
+  next follows from the live state, not from the row: hosts still on the old certificate, targets
+  whose last confirmed SHA-256 is another one. Tested by ending the process before each of
+  its calls to NPM.
+- **Locks:** the background job's lock is held throughout and renewed with every step of the
+  switch and before every target; the hosts are switched under the switch lock like any run.
+- **After an error** it goes on by itself after 5 minutes, 1 hour, 6 hours, then daily (if only
+  something was busy or away, after 1 to 60 minutes). The host a run stopped at comes last in the
+  next one: with "stop at the first error" alone, one broken host early in the alphabet would keep
+  all others on the old certificate until it expires. After 30 days it gives up.
+- **SSH targets** follow as soon as one host was switched and probed; a host that fails does not
+  hold them up. A target that did not confirm is tried again for as long as the key is kept (7
+  days after the upload).
+- **A person has the last word:** undoing the run, "Stop the roll-out", throwing the certificate
+  away or setting `ACME_ROLLOUT` back ends it for good. A run that is under way is finished.
+- **What a person sees:** ProxyKeep sends no messages; the overview says for 30 days how the last
+  one went, runs and pushes stand in the log as "by itself".
+- Measured 2026-12-31 against a real NPM 2.17.1: 3 hosts in 2.4 s, 2 s of it the wait before the
+  probe (`tests_live/test_rollout_live.py`).
 
 **Own client instead of the `acme` library (decided 2026-12-29).** The draft had certbot's
 library. It brings five more packages into the image: `requests` (follows redirects and proxy
@@ -1134,7 +1171,8 @@ DNS provider's API key as a secret. The EAB values can be removed after the regi
 ProxyKeep needs an EAB credential of its own, or the account of the client that used it.
 
 **Other tools.** ProxyKeep's switch lock does not reach other tools that change NPM's
-hosts. An automatic roll-out must not run while somebody switches certificates elsewhere;
+hosts. An automatic roll-out must not run while somebody switches certificates elsewhere, so it is
+off until `ACME_ROLLOUT=auto` is set;
 the documentation says so, and the switch reads the live state again before every host
 (as today).
 

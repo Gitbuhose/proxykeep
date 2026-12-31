@@ -1,0 +1,430 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""The roll-out of an ordered certificate without a person (stage 4d, ACME_ROLLOUT=auto): into
+NPM, all proxy hosts of the main certificate, then the SSH targets. Table `acme_rollout`, one
+row per order; the background job (proxykeep.acme.worker) calls `Roller.work` when a row is due.
+
+It does what the clicks do, with the same parts and the same safeguards: the checks of an
+upload, the switch with the probe host first and the stop at the first error (logged as a run,
+undo included), the push to the targets that are ticked by default. What to do next follows
+from the live state each time – which hosts are still on the old certificate, which targets
+have not confirmed the new one –, so the process may end anywhere and nothing is done twice.
+
+- A switch that stopped goes on later with the hosts that are left; the host it stopped at
+  comes last then, so that one broken host does not hold up the others until the old
+  certificate ends.
+- The SSH targets come after the first host serves the new certificate.
+- Somebody who undoes the switch, stops the roll-out or throws the certificate away has the
+  last word: it never starts again for this order.
+"""
+
+from __future__ import annotations
+
+import logging
+from collections.abc import Callable
+from dataclasses import dataclass, field, replace
+from datetime import datetime, timedelta
+
+from sqlalchemy import Connection, Engine, and_, insert, or_, select, update
+from sqlalchemy.exc import IntegrityError
+
+from proxykeep import certactions, runs, sshdeliver, sshpush, sshtargets, switch, upload
+from proxykeep.acme import account, keystore, orders
+from proxykeep.acme.keystore import KeyStoreError
+from proxykeep.acme.orders import Gone, LockLost, Order
+from proxykeep.certcheck import Problem, TrustStore
+from proxykeep.config import Settings
+from proxykeep.db.tables import acme_order, acme_rollout, run, run_host
+from proxykeep.inventory import Inventory
+from proxykeep.providers.npm import NpmClient
+
+log = logging.getLogger("proxykeep.acme")
+
+RUNNING, DONE, FAILED, STOPPED = "running", "done", "failed", "stopped"
+# pauses between tries in a row: something is busy or away / something is wrong
+SOON = tuple(timedelta(minutes=m) for m in (1, 5, 15, 60))
+SLOW = (timedelta(minutes=5), timedelta(hours=1), timedelta(hours=6), timedelta(days=1))
+GIVE_UP = timedelta(days=30)              # longer than the time before the end the job starts at ...
+GIVE_UP_TRIES = 3                         # ... but not at the first look after a long sleep
+
+
+@dataclass(frozen=True)
+class Rollout:
+    order_id: int
+    status: str
+    cert_from: int
+    cert_to: int | None
+    run_id: int | None
+    push_id: int | None
+    tries: int
+    next_at: datetime | None
+    error: str | None
+    params: dict
+    started_at: datetime
+    updated_at: datetime
+    finished_at: datetime | None
+
+    @property
+    def running(self) -> bool:
+        return self.status == RUNNING
+
+
+def _rollout(row) -> Rollout:
+    m = dict(row._mapping)
+    for name in ("next_at", "started_at", "updated_at", "finished_at"):
+        m[name] = orders._utc(m[name])
+    return Rollout(**{**m, "params": runs._params(m["params"])})
+
+
+# --- the rows ------------------------------------------------------------------------------------
+
+def start(engine: Engine, order_id: int, cert_from: int, at: datetime) -> bool:
+    """False if this order had a roll-out already."""
+    at = orders._naive(at)
+    try:
+        with engine.begin() as conn:
+            conn.execute(update(acme_rollout).where(acme_rollout.c.status == RUNNING).values(
+                status=STOPPED, error="replaced", params=None, next_at=None, updated_at=at, finished_at=at))
+            conn.execute(insert(acme_rollout).values(order_id=order_id, status=RUNNING, cert_from=cert_from, tries=0,
+                                                     next_at=at, started_at=at, updated_at=at))
+        return True
+    except IntegrityError:
+        return False
+
+
+def save(engine: Engine, r: Rollout, at: datetime, **values) -> Rollout:
+    """Only the background job writes to a running row, and a click that ends it: raises Gone
+    if that happened."""
+    row = {k: orders._naive(v) if isinstance(v, datetime) else v for k, v in values.items()}
+    if "params" in row:
+        row["params"] = runs._dump(row["params"])
+    with engine.begin() as conn:
+        done = conn.execute(update(acme_rollout).where(and_(
+            acme_rollout.c.order_id == r.order_id, acme_rollout.c.status == RUNNING))
+            .values(**row, updated_at=orders._naive(at))).rowcount
+    if done != 1:
+        raise Gone(f"the roll-out of order {r.order_id} has ended")
+    return replace(r, updated_at=at, **values)
+
+
+def end(engine: Engine, r: Rollout, at: datetime, status: str, error: str | None = None,
+        params: dict | None = None) -> Rollout:
+    return save(engine, r, at, status=status, error=error, params=params or {}, next_at=None, finished_at=at)
+
+
+def get(conn: Connection, order_id: int) -> Rollout | None:
+    row = conn.execute(select(acme_rollout).where(acme_rollout.c.order_id == order_id)).first()
+    return _rollout(row) if row else None
+
+
+def latest(conn: Connection) -> Rollout | None:
+    row = conn.execute(select(acme_rollout).order_by(acme_rollout.c.order_id.desc()).limit(1)).first()
+    return _rollout(row) if row else None
+
+
+def touched(conn: Connection, npm_cert_id: int) -> bool:
+    """Somebody has switched hosts to this certificate, or back from it."""
+    return conn.execute(select(run.c.id).where(or_(run.c.cert_to == npm_cert_id, run.c.cert_from == npm_cert_id))
+                        .limit(1)).first() is not None
+
+
+def due(conn: Connection, at: datetime, store: str) -> list[int]:
+    """Orders whose roll-out goes on now; only where the folder with the key is."""
+    return list(conn.execute(
+        select(acme_rollout.c.order_id).join(acme_order, acme_order.c.id == acme_rollout.c.order_id)
+        .where(acme_rollout.c.next_at <= orders._naive(at), acme_order.c.store == store)
+        .order_by(acme_rollout.c.order_id)).scalars())
+
+
+# --- into NPM: the same for the click and the roll-out ------------------------------------------
+
+def _settle(engine: Engine, order: Order, now: Callable[[], datetime], **values) -> Order:
+    """Out of `uploading`. An upload that took longer than any can (a computer that slept)
+    finds the row back in `fetched`; its result counts all the same."""
+    for again in (False, True):
+        try:
+            at = now()
+            return orders.save(engine, order, at, **{"next_at": at, **values})
+        except Gone:
+            with engine.connect() as conn:
+                order = orders.get(conn, order.id)
+            if again or values["status"] == orders.FETCHED:
+                log.warning("ACME order %d: its state changed during the upload", order.id)
+                return order
+    raise AssertionError                                   # not reached
+
+
+def into_npm(engine: Engine, order: Order, checked: upload.Checked, inv: Inventory, *,
+             open_npm: Callable[[], NpmClient], actor: str, now: Callable[[], datetime],
+             keep_key: bool) -> tuple[Order, upload.Result | None]:
+    """The certificate of a fetched order into NPM. Raises Gone if somebody else is at it.
+    No result: it was there already (a process that ended had put it there)."""
+    at = now()
+    order = orders.save(engine, order, at, status=orders.UPLOADING, next_at=at + certactions.STALE)
+    there = next((i for i, c in inv.certs.items() if c.info is not None and c.info.sha256 == order.sha256), None)
+    result = None
+    if there is not None:
+        log.info("ACME order %d: its certificate is in NPM already (%d)", order.id, there)
+    else:
+        try:
+            result = upload.run(engine, open_npm, checked, actor, known=set(inv.certs))
+        finally:
+            if result is None or not result.ok:
+                order = _settle(engine, order, now, status=orders.FETCHED)
+        if not result.ok:
+            return order, result
+    order = _settle(engine, order, now, status=orders.UPLOADED, npm_cert_id=result.npm_id if result else there,
+                    cert_action_id=result.action_id if result else None,
+                    key_until=now() + (orders.KEEP_KEY if keep_key else timedelta()))
+    return order, result
+
+
+# --- the work ------------------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class Tools:
+    """What the web application uses for the clicks."""
+    open_npm: Callable[[], NpmClient]
+    runner: Callable[[], switch.Runner]
+    push: Callable
+
+
+@dataclass(frozen=True)
+class Trouble:
+    """Why the roll-out is not through: `rollout.err.<key>`."""
+    key: str
+    params: dict = field(default_factory=dict)
+    soon: bool = False                # nothing is wrong, only busy or away
+    progress: bool = False            # something was done all the same: the pauses begin anew
+    final: str | None = None          # the status it ends with
+
+
+class Stop(Exception):
+    def __init__(self, trouble: Trouble):
+        self.trouble = trouble
+        super().__init__(trouble.key)
+
+
+def _problems(problems: list[Problem]) -> Trouble:
+    return Trouble("check", {"problems": [
+        {"key": p.key, "params": {k: v.isoformat() if isinstance(v, datetime) else v for k, v in p.params.items()}}
+        for p in problems]})
+
+
+def _plain(sha256: str | None) -> str:
+    return (sha256 or "").replace(":", "").lower()
+
+
+class Roller:
+    """`beat` renews the lock of the background job before a call that leaves the process and
+    raises LockLost, `alive` renews it and never raises (inside a switch or a push, which must
+    not be cut off between two calls)."""
+
+    def __init__(self, settings: Settings, engine: Engine, tools: Tools, *, trust: TrustStore,
+                 load: Callable[[], Inventory], now: Callable[[], datetime], beat: Callable[[], None],
+                 alive: Callable[[], None]):
+        self._settings, self._engine, self._tools, self._trust = settings, engine, tools, trust
+        self._load, self._now, self._beat, self._alive = load, now, beat, alive
+
+    def work(self, order_id: int) -> None:
+        """Everything that can be done now, then `done` or the time of the next try."""
+        with self._engine.connect() as conn:
+            r = get(conn, order_id)
+        if r is None or not r.running:
+            return
+        try:
+            try:
+                trouble = self._go(r)
+            except Stop as exc:
+                trouble = exc.trouble
+            except (Gone, LockLost):
+                raise
+            except Exception:  # noqa: BLE001 - never the key in a message: tracebacks hold no values
+                log.exception("roll-out of order %d: unexpected error", order_id)
+                trouble = Trouble("internal")
+            self._note(order_id, trouble)
+        except Gone:                                       # a click ended it
+            log.info("the roll-out of order %d was ended by somebody", order_id)
+
+    def _note(self, order_id: int, t: Trouble) -> None:
+        with self._engine.connect() as conn:
+            r = get(conn, order_id)                        # with the run and the push of this look
+        at = self._now()
+        if t.final is not None:
+            end(self._engine, r, at, t.final, None if t.final == DONE else t.key, t.params)
+            log.log(logging.INFO if t.final == DONE else logging.WARNING, "roll-out of order %d: %s %s %s", order_id,
+                    t.final, "" if t.final == DONE else t.key, t.params or "")
+            return
+        tries = 0 if t.progress else r.tries
+        if at - r.started_at > GIVE_UP and tries >= GIVE_UP_TRIES:
+            end(self._engine, r, at, FAILED, t.key, t.params)
+            log.warning("roll-out of order %d given up: %s %s", order_id, t.key, t.params)
+            return
+        pauses = SOON if t.soon else SLOW
+        wait = pauses[min(tries, len(pauses) - 1)]
+        save(self._engine, r, at, error=t.key, params=t.params, tries=tries + 1, next_at=at + wait)
+        log.warning("roll-out of order %d: %s %s; next try in %d s", order_id, t.key, t.params, wait.total_seconds())
+
+    def _go(self, r: Rollout) -> Trouble:
+        if not self._settings.acme_rollout:
+            return Trouble("off", final=STOPPED)
+        with self._engine.connect() as conn:
+            o = orders.get(conn, r.order_id)
+        if o.status == orders.FETCHED:
+            o = self._upload(o)
+        if o.status == orders.UPLOADING:
+            return Trouble("uploading", soon=True)
+        if o.status != orders.UPLOADED or o.npm_cert_id is None:
+            return Trouble("discarded", final=STOPPED)
+        if r.cert_to != o.npm_cert_id:
+            r = save(self._engine, r, self._now(), cert_to=o.npm_cert_id, tries=0, error=None, params={})
+        trouble, left = self._hosts(r)
+        behind = self._targets(r, o) if trouble is None or self._serves(r) else None
+        if trouble is not None:                            # the hosts matter more; both are tried again
+            return trouble
+        return behind or Trouble("done", {"left": left} if left else {}, final=DONE)
+
+    def _live(self) -> Inventory:
+        self._beat()
+        inv = self._load()
+        if not inv.npm_ok:
+            raise Stop(Trouble("npm", soon=True))
+        return inv
+
+    def _checked(self, o: Order, inv: Inventory | None = None) -> upload.Checked:
+        try:
+            key = keystore.key_pem(account.store(self._settings).order(str(o.id)))
+        except KeyStoreError as exc:
+            raise Stop(Trouble("key", {"code": exc.code},
+                               final=FAILED if exc.code == keystore.MISSING else None)) from None
+        checked = upload.check("", o.certificate, "", key, self._trust, inv)
+        if not checked.ok:
+            raise Stop(_problems(checked.problems))
+        return checked
+
+    # --- the certificate ------------------------------------------------------------------
+
+    def _upload(self, o: Order) -> Order:
+        inv = self._live()
+        checked = self._checked(o, inv)
+        with self._engine.connect() as conn:
+            keep = any(t.push_default for t in sshtargets.all_rows(conn))
+        self._beat()
+        o, result = into_npm(self._engine, o, checked, inv, open_npm=self._tools.open_npm, actor="", now=self._now,
+                             keep_key=keep)
+        if result is not None and not result.ok:
+            raise Stop(Trouble("upload", {"message": result.message, "params": result.params}))
+        return o
+
+    # --- the proxy hosts ------------------------------------------------------------------
+
+    def _undone(self, r: Rollout) -> bool:
+        with self._engine.connect() as conn:
+            return conn.execute(select(run.c.id).where(run.c.kind == runs.UNDO, run.c.cert_from == r.cert_to)
+                                .limit(1)).first() is not None
+
+    def _serves(self, r: Rollout) -> bool:
+        """A host was switched to the new certificate; the first one was probed."""
+        with self._engine.connect() as conn:
+            return conn.execute(select(run_host.c.id).where(
+                run_host.c.cert_to == r.cert_to, run_host.c.status == runs.OK).limit(1)).first() is not None
+
+    def _hosts(self, r: Rollout) -> tuple[Trouble | None, int]:
+        """Switch every host that is still on the old certificate; also how many cannot be."""
+        self._beat()
+        holder = runs.acquire(self._engine)
+        if holder is None:
+            return Trouble("busy", soon=True), 0
+        try:
+            if self._undone(r):                            # asked under the lock: no undo can start now
+                raise Stop(Trouble("undone", final=STOPPED))
+            inv = self._live()
+            if r.cert_to not in inv.certs:
+                raise Stop(Trouble("gone", {"id": r.cert_to}, final=FAILED))
+            if r.cert_from not in inv.certs:               # deleted, so no host has it
+                runs.release(self._engine, holder)
+                return None, 0
+            own = set(self._settings.allowed_hosts)        # ProxyKeep's own names, if they are set
+            plan = switch.build(inv, r.cert_from, r.cert_to, own, self._trust)
+            if not plan.ok:
+                raise Stop(_problems(plan.problems))
+            chosen = [p for p in plan.hosts if p.preselected]
+            left = len(plan.hosts) - len(chosen)
+            if not chosen:
+                runs.release(self._engine, holder)
+                return None, left
+            steps = self._steps(r, plan, chosen, own)
+            runner = replace(self._tools.runner(), alive=self._alive)
+            run_id = runs.start(self._engine, kind=runs.SWITCH, cert_from=r.cert_from, cert_to=r.cert_to,
+                                cert_from_name=plan.source.npm.name or f"#{r.cert_from}",
+                                cert_to_name=plan.target.npm.name or f"#{r.cert_to}", actor="",
+                                hosts_planned=len(steps))
+            runs.heartbeat(self._engine, holder, run_id)
+        except BaseException:
+            runs.release(self._engine, holder)
+            raise
+        log.info("switch run %d started by itself: %d proxy hosts from certificate %d to %d", run_id, len(steps),
+                 r.cert_from, r.cert_to)
+        try:
+            save(self._engine, r, self._now(), run_id=run_id)
+        except Gone:                                       # stopped a moment ago: this run is under way
+            pass
+        status = runner.execute(run_id, holder, steps, target_sha256=plan.target.info.sha256)
+        if status == runs.OK:
+            return None, left
+        with self._engine.connect() as conn:
+            done = runs.get(conn, run_id).hosts_done
+        return Trouble("run", {"id": run_id}, progress=done > 0), left
+
+    def _steps(self, r: Rollout, plan: switch.Plan, chosen: list[switch.PlanHost], own: set[str]) -> list[switch.Step]:
+        """In the order of every switch, but the hosts earlier tries stopped at come last."""
+        with self._engine.connect() as conn:
+            bad = set(conn.execute(select(run_host.c.npm_host_id).where(
+                run_host.c.cert_to == r.cert_to, run_host.c.status == runs.ERROR)).scalars())
+        first = [p for p in chosen if p.id not in bad]
+        last = [p for p in chosen if p.id in bad]
+        ordered = switch.ordered_selection(first, plan.target, own)
+        again = switch.ordered_selection(last, plan.target, own)
+        if any(p.probe for p in ordered):                  # one probe host per run
+            again = [replace(p, probe=False) for p in again]
+        return switch.steps_for([*ordered, *again], r.cert_from, r.cert_to)
+
+    # --- the SSH targets ------------------------------------------------------------------
+
+    def _open_targets(self, o: Order) -> list[sshtargets.Row]:
+        """Ticked by default and not known to have this certificate."""
+        with self._engine.connect() as conn:
+            return [t for t in sshtargets.all_rows(conn) if t.push_default and t.last_sha256 != _plain(o.sha256)]
+
+    def _targets(self, r: Rollout, o: Order) -> Trouble | None:
+        todo = self._open_targets(o)
+        if not todo:
+            return None
+        if not o.has_key or (o.key_until is not None and o.key_until <= self._now()):
+            return Trouble("key_gone", {"n": len(todo)}, final=FAILED)
+        try:
+            client = sshpush.load_client_key(self._settings.ssh_key_file)
+        except sshpush.ClientKeyError as exc:
+            return Trouble("ssh_key", {"code": exc.code})
+        try:
+            checked = self._checked(o)
+        except Stop as exc:
+            return exc.trouble
+        payload = sshpush.bundle(checked.certificate_pem, checked.chain_pem, checked.key)
+        problem = sshpush.limits_problem(payload)
+        if problem:
+            return _problems([problem])
+        self._beat()
+        push_id = sshdeliver.start(self._engine, cert_action_id=o.cert_action_id, name=checked.name,
+                                   sha256=_plain(o.sha256), not_after=checked.info.not_after, actor="", targets=todo)
+        log.info("push %d of %r to %d SSH target(s) started by itself", push_id, checked.name, len(todo))
+        try:
+            save(self._engine, r, self._now(), push_id=push_id)
+        except Gone:
+            pass
+
+        def push(*args):
+            self._alive()
+            return self._tools.push(*args)
+        sshdeliver.run(self._engine, push_id, payload, client, push=push)
+        left = self._open_targets(o)
+        return Trouble("targets", {"n": len(left)}, progress=len(left) < len(todo)) if left else None
