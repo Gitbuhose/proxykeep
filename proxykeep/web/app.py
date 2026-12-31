@@ -1214,7 +1214,7 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
                    error: str | None = None, name: str | None = None, ticked: set[int] | None = None,
                    status: int = 200) -> HTMLResponse:
         info = longer = action = pushed = None
-        main_ends = None
+        main_ends, ours = None, False
         elsewhere, clicked = False, checked is not None
         if settings.acme_configured:
             try:
@@ -1232,6 +1232,9 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
             if inv.main_cert is not None and inv.main_cert.not_after is not None:
                 main_ends = inv.main_cert.not_after
                 longer = acme_orders.is_successor(order.not_after, main_ends, datetime.now(UTC))
+                names = set(settings.acme_names)
+                ours = (inv.main_cert.info is not None and bool(set(inv.main_cert.info.names) & names)
+                        and set(order.names) >= names)
             if checked is None and not elsewhere:        # what the upload would say, before anybody clicks
                 try:
                     checked = upload.check("", order.certificate, "", order_key(order), state.trust, inv)
@@ -1252,7 +1255,7 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
             "name": name if name is not None else (upload.default_name(info) if info else ""),
             "wait": settings.acme_dns_wait, "can": order_can(order), "key_left": order.key_left(state.worker.now()),
             "replaced": settings.acme_renew_days > 0, "roll": roll, "rolled": rolled,
-            "rolls": settings.acme_rollout and roll is None and longer and set(order.names) >= set(settings.acme_names),
+            "rolls": settings.acme_rollout and roll is None and longer and ours and not elsewhere,
             "renew_days": settings.acme_renew_days,
             "ticked": ticked if ticked is not None else {r.id for r in targets if r.push_default}},
             sess=sess, status=status)
@@ -1379,7 +1382,7 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
         if not checked.ok:
             return order_view(request, sess, order, checked=checked, name=name, ticked=ticked, status=400)
         try:                                             # the second click of a double click ends here
-            order, result = rollout.into_npm(engine, order, checked, inv, open_npm=open_npm,
+            order, npm_id, result = rollout.into_npm(engine, order, checked, inv, open_npm=open_npm,
                                              actor=sess[1].name, now=state.worker.now,
                                              keep_key=ssh_form_state()[1] is not None)   # to push once more
         except acme_orders.Gone:
@@ -1390,7 +1393,6 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
             return order_view(request, sess, order, error=action.message if action else "upload.msg.refused",
                               name=name, ticked=ticked, status=502)
         action_id = result.action_id if result is not None else None
-        npm_id = result.npm_id if result is not None else order.npm_cert_id
         if targets:                                      # on to the SSH targets and to the switch
             launch_push(checked, targets, client, payload, sess[1].name, cert_action_id=action_id)
         state.worker.wake()

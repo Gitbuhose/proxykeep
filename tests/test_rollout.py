@@ -15,8 +15,10 @@ from test_orders import automatic, main_ends_in, make  # noqa: F401 - make is a 
 from proxykeep import certs, config, runs, sshdeliver, sshpush, sshtargets
 from proxykeep.acme import rollout, worker
 from proxykeep.certcheck import TrustStore
-from proxykeep.db.tables import run_lock
+from proxykeep.db.tables import cert_action, run_lock
 from proxykeep.inventory import Inventory
+
+from certgen import leaf, pem
 
 AUTO = {"ACME_ROLLOUT": "auto"}
 GOOD = {1, 2, 3, 4, 5, 11}               # hosts on the main certificate (26) that can be switched
@@ -174,6 +176,22 @@ def test_put_into_npm_by_hand_and_forgotten(site):
     automatic(site)
     assert roll(site, i).status == "done" and on(site, new) == GOOD
     assert len(site.npm.uploads) == 1
+
+
+def test_put_into_npm_by_hand_long_after_the_order(site):
+    """The day counts from the click, not from the time the certificate was fetched."""
+    main_ends_in(site, 40)
+    site.ca.days = 100
+    i = site.start()
+    site.drive(i, "fetched")
+    site.at += timedelta(days=19, hours=23)
+    site.post(f"/orders/{i}/upload", page=f"/orders/{i}", name="mine")
+    with site.engine.begin() as conn:                         # the log takes the real time
+        conn.execute(cert_action.update().values(finished_at=site.at.replace(tzinfo=None)))
+    for hours, want in ((2, False), (21, False), (2, True)):
+        site.at += timedelta(hours=hours)
+        automatic(site)
+        assert (roll(site, i) is not None) is want
 
 
 def test_put_into_npm_by_hand_and_undone(site):
@@ -370,6 +388,16 @@ def test_certificate_deleted_in_npm(site):
     assert (r.status, r.error) == ("failed", "gone") and len(all_runs(site)) == 1
 
 
+def test_another_certificate_under_the_same_id(site):
+    site.kw["probe"].error = "timeout"
+    i = go(site)
+    new = site.get(i).npm_cert_id
+    site.npm.find_cert(new)["meta"]["certificate"] = pem(leaf(days_left=200))
+    site.kw["probe"].error = None
+    r = again(site, i)
+    assert (r.status, r.error) == ("failed", "gone") and on(site, new) == set()
+
+
 def test_unexpected_error_is_tried_again(site, monkeypatch):
     real = rollout.switch.build
     monkeypatch.setattr(rollout.switch, "build", lambda *a, **kw: 1 / 0)
@@ -385,58 +413,81 @@ class Died(BaseException):
     pass
 
 
-@pytest.mark.parametrize("n", range(1, 23))
-def test_process_ends_before_any_call_to_npm(site, n):
-    """Kill the process before its n-th call to NPM after the certificate has arrived. The next one
-    finishes: every host once on the new certificate, one certificate in NPM. With SQLite the file is
-    put back as it was at that moment: a killed process releases no lock and tidies nothing up."""
+def killed_at(site, dies) -> int:
+    """An order whose process is killed at the first request to NPM for which `dies(request)` is true
+    (it may carry the request out first). With SQLite the file is put back as it was at that moment:
+    a killed process releases no lock and tidies nothing up. Then a new process runs to the end."""
     main_ends_in(site, 15)
     i = automatic(site).id
     while site.get(i).status != "issuing":
         site.tick(i)
-    left, saved = [n], []
-    real = site.npm.transport().handle_request
+    real, dead, armed, saved = site.npm.transport().handle_request, [], [False], []
 
     def handle(request):
-        left[0] -= 1
-        if left[0] <= 0:
+        if armed[0] and (dead or dies(request, real)):
             if site.engine.dialect.name == "sqlite" and not saved:
                 saved.append(sqlite3.connect(":memory:"))
                 with closing(sqlite3.connect(site.engine.url.database)) as db:
                     db.backup(saved[0])
+            dead.append(1)
             raise Died
         return real(request)
     site.kw["npm_transport"] = httpx.MockTransport(handle)
-    left[0] = 10**9
     site.restart()
-    site.worker._auto_at = site.at + timedelta(days=9999)
-    left[0] = n
-    try:
-        for _ in range(10):
-            if site.get(i).status not in ("issuing", "ready"):
-                break
-            site.tick(i)
-    except Died:
-        pass
-    assert left[0] <= 0, "fewer calls than that"
-    left[0] = 10**9
+    armed[0] = True
+    with pytest.raises(Died):
+        site.drive(i, "failed")
+    armed[0] = False
     if saved:
         with closing(sqlite3.connect(site.engine.url.database)) as db:
             saved[0].backup(db)
     with site.engine.begin() as conn:                         # its locks go stale after three minutes
         conn.execute(run_lock.update().values(holder=None))
     site.restart()
-    automatic(site)
     for _ in range(12):
+        automatic(site)
         if (r := roll(site, i)) is not None and not r.running:
             break
         site.at += timedelta(minutes=10)
-        site.worker._auto_at = None
-        site.worker.tick()
-    o = site.get(i)
-    assert r.status == "done" and on(site, o.npm_cert_id) == GOOD and on(site, 26) == LEFT
+    return i
+
+
+@pytest.mark.parametrize("after", [False, True])
+@pytest.mark.parametrize("n", range(1, 23))
+def test_process_ends_at_any_call_to_npm(targets, n, after):
+    """Before the n-th call, or after it arrived and before its answer was read. The next process
+    finishes: every host once on the new certificate, one certificate in NPM, the target served."""
+    t = targets("box")
+    site, count = t.site, [0]
+    if after and site.engine.dialect.name != "sqlite":
+        pytest.skip("only SQLite puts the state back, and only then does the difference show")
+
+    def dies(request, real):
+        count[0] += 1
+        if count[0] == n and after:
+            real(request)
+        return count[0] == n
+    i = killed_at(site, dies)
+    o, r = site.get(i), roll(site, i)
+    assert r.status == "done" and on(site, o.npm_cert_id) == GOOD and on(site, 26) == LEFT and t.sent == ["box"]
     new = [c for c in site.npm.certs if c["id"] >= 100 and c["meta"].get("certificate")]
     assert [c["id"] for c in new] == [o.npm_cert_id]
+
+
+def test_host_left_with_an_nginx_error_is_put_back(site):
+    """Killed after a PUT that broke nginx for the host: nobody was there to put it back."""
+    def dies(request, real):
+        if request.method == "PUT" and request.url.path.endswith("/proxy-hosts/3"):
+            site.npm.nginx_fail[(3, 100)] = "answer"
+            real(request)
+            return True
+        return False
+    i = killed_at(site, dies)
+    host = next(h for h in site.npm.hosts if h["id"] == 3)
+    assert host["certificate_id"] == 26 and host["meta"]["nginx_online"] is True
+    assert on(site, 100) == GOOD - {3} and (roll(site, i).status, roll(site, i).error) == ("running", "run")
+    site.npm.nginx_fail.clear()
+    assert again(site, i).status == "done" and on(site, 100) == GOOD
 
 
 def test_lock_of_the_job_is_renewed_during_the_switch(site, monkeypatch):
@@ -509,8 +560,11 @@ def test_stopped_before_the_upload_can_go_on_by_hand(site):
     assert site.get(i).status == "uploaded"
 
 
-def test_stop_during_the_switch(site):
-    """The click comes while the hosts are switched: the run is finished, then nothing more."""
+def test_stop_during_the_switch(targets):
+    """The click comes while the hosts are switched: the run is finished, then nothing more. The key
+    does not go to the SSH targets."""
+    t = targets("box")
+    site = t.site
     main_ends_in(site, 15)
     i = automatic(site).id
 
@@ -521,6 +575,24 @@ def test_stop_during_the_switch(site):
     site.npm.on_put = on_put
     site.drive(i, "uploaded")
     assert roll(site, i).status == "stopped" and on(site, 26) == LEFT and all_runs(site)[0].status == "ok"
+    with site.engine.connect() as conn:
+        assert t.sent == [] and sshdeliver.recent(conn) == []
+
+
+def test_stop_while_npm_is_read(site):
+    """No run is under way yet, so there is none to finish."""
+    main_ends_in(site, 15)
+    i, real = automatic(site).id, site.worker._roller._load
+
+    def load():
+        if (r := roll(site, i)) and r.running and r.cert_to is not None:
+            rollout.end(site.engine, r, site.at, rollout.STOPPED, "by_hand")
+        return real()
+    site.worker._roller._load = load
+    site.drive(i, "uploaded")
+    assert roll(site, i).status == "stopped" and all_runs(site) == [] and on(site, 26) == GOOD | LEFT
+    with site.engine.connect() as conn:
+        assert runs.lock_busy(conn) is None
 
 
 def test_stop_just_before_the_switch(site, monkeypatch):
@@ -585,6 +657,31 @@ def test_rest_done_by_hand(site):
     assert r.status == "done" and len(all_runs(site)) == 1
 
 
+@pytest.mark.parametrize("deleted", [False, True])
+def test_hosts_moved_elsewhere_by_hand(targets, deleted):
+    """No host serves the certificate, so the SSH targets do not get it either."""
+    t = targets("box")
+    site = t.site
+    site.kw["probe"].error = "timeout"
+    i = go(site)
+    for h in site.npm.hosts:
+        if h["certificate_id"] == 26:
+            h["certificate_id"] = 28
+    if deleted:
+        site.npm.certs = [c for c in site.npm.certs if c["id"] != 26]
+    site.kw["probe"].error = None
+    r = again(site, i)
+    assert (r.status, r.error, t.sent) == ("stopped", "elsewhere", []) and len(all_runs(site)) == 1
+
+
+def test_no_host_can_take_it(site):
+    main_ends_in(site, 15)
+    site.npm.hosts = [h for h in site.npm.hosts if h["id"] in LEFT]
+    i = go(site)
+    r = roll(site, i)
+    assert (r.status, r.error, r.params, all_runs(site)) == ("failed", "no_host", {"n": 2}, [])
+
+
 # --- two containers, pages ----------------------------------------------------------------------
 
 def test_only_the_container_with_the_key(site):
@@ -630,3 +727,9 @@ def test_one_rollout_per_order_and_one_at_a_time(site):
     assert rollout.start(site.engine, 1, 26, at) and not rollout.start(site.engine, 1, 26, at)
     assert rollout.start(site.engine, 2, 26, at)
     assert roll(site, 1).status == "stopped" and roll(site, 1).error == "replaced" and roll(site, 2).running
+
+
+def test_unreadable_folder_only_matters_when_something_is_due(site):
+    (site.folder / "store").write_text("garbage")
+    site.worker._store_id = None
+    site.worker.tick()

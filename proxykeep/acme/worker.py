@@ -189,8 +189,9 @@ class Worker:
         at = self.now()
         with self._engine.connect() as conn:
             due = orders.due(conn, at)
-            rolls = rollout.due(conn, at, self._store()) if self._roller is not None else []
+            rolls = rollout.due(conn, at) if self._roller is not None else []
         ids = [order_id for order_id, store in due if store == self._store()]
+        rolls = [order_id for order_id, store in rolls if store == self._store()]
         auto = self._auto_at is None or at >= self._auto_at
         if not ids and not rolls and not auto:
             return
@@ -208,7 +209,7 @@ class Worker:
                     self._handle(started)
                 if self._roller is not None:
                     with self._engine.connect() as conn:
-                        rolls = rollout.due(conn, self.now(), self._store())
+                        rolls = [i for i, store in rollout.due(conn, self.now()) if store == self._store()]
             for order_id in rolls:
                 self._roller.work(order_id)
         except LockLost:
@@ -625,7 +626,7 @@ class Worker:
                       and orders.is_successor(o.not_after, main.not_after, at)), None)
             if o is None or rollout.get(conn, o.id) is not None or not (o.status == orders.FETCHED or (
                     o.status == orders.UPLOADED and o.npm_cert_id in inv.certs
-                    and at - o.finished_at >= BY_HAND and not rollout.touched(conn, o.npm_cert_id))):
+                    and at - rollout.uploaded_at(conn, o) >= BY_HAND and not rollout.touched(conn, o.npm_cert_id))):
                 return False
         if not rollout.start(self._engine, o.id, main.npm.id, at):
             return False

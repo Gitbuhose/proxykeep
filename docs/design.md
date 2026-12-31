@@ -1066,16 +1066,17 @@ main certificate; in the last three days any gain counts.
 - **When:** a fetched certificate that counts as a successor (see above) and has all
   `ACME_NAMES`, once the main certificate ends within `ACME_RENEW_DAYS`. Who ordered it does not
   matter: one ordered by hand and early waits for a click until then. One that a person put into
-  NPM but switched no host to gets a day, then its hosts are switched as well; if a switch run
-  with it exists (also an undone one), a person is at it and nothing happens.
+  NPM but switched no host to gets a day from that click, then the hosts are switched as well; if a
+  switch run with it exists (also an undone one), a person is at it and nothing happens.
 - **What:** the same parts as the clicks – `upload.check` and `upload.run`, `switch.build` and
   `switch.Runner` (probe host first, stop at the first error, the host put back, a run with undo
   in the log), `sshdeliver.run` for the targets ticked by default. Hosts the certificate does not
   cover and hosts with an nginx error stay where they are; the page says how many.
 - **Table `acme_rollout`, one row per order**, so an order is rolled out once at most. What to do
   next follows from the live state, not from the row: hosts still on the old certificate, targets
-  whose last confirmed SHA-256 is another one. Tested by ending the process before each of
-  its calls to NPM.
+  whose last confirmed SHA-256 is another one. Tested by killing the process at each of its calls
+  to NPM, before it and between its arrival and the answer. A host that such an end left on the new
+  certificate with an nginx error is put back first; nobody else would.
 - **Locks:** the background job's lock is held throughout and renewed with every step of the
   switch and before every target; the hosts are switched under the switch lock like any run.
 - **After an error** it goes on by itself after 5 minutes, 1 hour, 6 hours, then daily (if only
@@ -1083,10 +1084,12 @@ main certificate; in the last three days any gain counts.
   next one: with "stop at the first error" alone, one broken host early in the alphabet would keep
   all others on the old certificate until it expires. After 30 days it gives up.
 - **SSH targets** follow as soon as one host was switched and probed; a host that fails does not
-  hold them up. A target that did not confirm is tried again for as long as the key is kept (7
+  hold them up. If somebody moved the hosts to a third certificate meanwhile, the targets do not get
+  this one either. A target that did not confirm is tried again for as long as the key is kept (7
   days after the upload).
 - **A person has the last word:** undoing the run, "Stop the roll-out", throwing the certificate
-  away or setting `ACME_ROLLOUT` back ends it for good. A run that is under way is finished.
+  away or setting `ACME_ROLLOUT` back ends it for good. A run that is under way is finished; what
+  would come after it (SSH targets) is left out.
 - **What a person sees:** ProxyKeep sends no messages; the overview says for 30 days how the last
   one went, runs and pushes stand in the log as "by itself".
 - Measured 2026-12-31 against a real NPM 2.17.1: 3 hosts in 2.4 s, 2 s of it the wait before the

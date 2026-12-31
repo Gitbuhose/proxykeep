@@ -121,18 +121,24 @@ def latest(conn: Connection) -> Rollout | None:
     return _rollout(row) if row else None
 
 
+def uploaded_at(conn: Connection, o: Order) -> datetime:
+    """When the certificate was put into NPM (when it was fetched, if NPM had it already)."""
+    action = certactions.get(conn, o.cert_action_id) if o.cert_action_id is not None else None
+    return orders._utc(action.finished_at or action.started_at) if action is not None else o.finished_at
+
+
 def touched(conn: Connection, npm_cert_id: int) -> bool:
     """Somebody has switched hosts to this certificate, or back from it."""
     return conn.execute(select(run.c.id).where(or_(run.c.cert_to == npm_cert_id, run.c.cert_from == npm_cert_id))
                         .limit(1)).first() is not None
 
 
-def due(conn: Connection, at: datetime, store: str) -> list[int]:
-    """Orders whose roll-out goes on now; only where the folder with the key is."""
-    return list(conn.execute(
-        select(acme_rollout.c.order_id).join(acme_order, acme_order.c.id == acme_rollout.c.order_id)
-        .where(acme_rollout.c.next_at <= orders._naive(at), acme_order.c.store == store)
-        .order_by(acme_rollout.c.order_id)).scalars())
+def due(conn: Connection, at: datetime) -> list[tuple[int, str]]:
+    """Orders whose roll-out goes on now, each with the folder that holds its key (orders.due)."""
+    return [(r.order_id, r.store) for r in conn.execute(
+        select(acme_rollout.c.order_id, acme_order.c.store)
+        .join(acme_order, acme_order.c.id == acme_rollout.c.order_id)
+        .where(acme_rollout.c.next_at <= orders._naive(at)).order_by(acme_rollout.c.order_id))]
 
 
 # --- into NPM: the same for the click and the roll-out ------------------------------------------
@@ -155,9 +161,9 @@ def _settle(engine: Engine, order: Order, now: Callable[[], datetime], **values)
 
 def into_npm(engine: Engine, order: Order, checked: upload.Checked, inv: Inventory, *,
              open_npm: Callable[[], NpmClient], actor: str, now: Callable[[], datetime],
-             keep_key: bool) -> tuple[Order, upload.Result | None]:
-    """The certificate of a fetched order into NPM. Raises Gone if somebody else is at it.
-    No result: it was there already (a process that ended had put it there)."""
+             keep_key: bool) -> tuple[Order, int | None, upload.Result | None]:
+    """The certificate of a fetched order into NPM; returns its id there. Raises Gone if somebody
+    else is at it. No result: it was there already (a process that ended had put it there)."""
     at = now()
     order = orders.save(engine, order, at, status=orders.UPLOADING, next_at=at + certactions.STALE)
     there = next((i for i, c in inv.certs.items() if c.info is not None and c.info.sha256 == order.sha256), None)
@@ -171,11 +177,12 @@ def into_npm(engine: Engine, order: Order, checked: upload.Checked, inv: Invento
             if result is None or not result.ok:
                 order = _settle(engine, order, now, status=orders.FETCHED)
         if not result.ok:
-            return order, result
-    order = _settle(engine, order, now, status=orders.UPLOADED, npm_cert_id=result.npm_id if result else there,
+            return order, None, result
+    npm_id = result.npm_id if result is not None else there
+    order = _settle(engine, order, now, status=orders.UPLOADED, npm_cert_id=npm_id,
                     cert_action_id=result.action_id if result else None,
                     key_until=now() + (orders.KEEP_KEY if keep_key else timedelta()))
-    return order, result
+    return order, npm_id, result
 
 
 # --- the work ------------------------------------------------------------------------------------
@@ -277,7 +284,7 @@ class Roller:
             return Trouble("discarded", final=STOPPED)
         if r.cert_to != o.npm_cert_id:
             r = save(self._engine, r, self._now(), cert_to=o.npm_cert_id, tries=0, error=None, params={})
-        trouble, left = self._hosts(r)
+        trouble, left = self._hosts(r, o)
         behind = self._targets(r, o) if trouble is None or self._serves(r) else None
         if trouble is not None:                            # the hosts matter more; both are tried again
             return trouble
@@ -307,10 +314,10 @@ class Roller:
         inv = self._live()
         checked = self._checked(o, inv)
         with self._engine.connect() as conn:
-            keep = any(t.push_default for t in sshtargets.all_rows(conn))
+            keep = bool(sshtargets.all_rows(conn))         # also for those a person sends it to later
         self._beat()
-        o, result = into_npm(self._engine, o, checked, inv, open_npm=self._tools.open_npm, actor="", now=self._now,
-                             keep_key=keep)
+        o, _npm_id, result = into_npm(self._engine, o, checked, inv, open_npm=self._tools.open_npm, actor="",
+                                      now=self._now, keep_key=keep)
         if result is not None and not result.ok:
             raise Stop(Trouble("upload", {"message": result.message, "params": result.params}))
         return o
@@ -328,7 +335,38 @@ class Roller:
             return conn.execute(select(run_host.c.id).where(
                 run_host.c.cert_to == r.cert_to, run_host.c.status == runs.OK).limit(1)).first() is not None
 
-    def _hosts(self, r: Rollout) -> tuple[Trouble | None, int]:
+    def _last_rows(self, r: Rollout) -> dict[int, str]:
+        """How the last try of each host with the new certificate ended."""
+        with self._engine.connect() as conn:
+            return {x.npm_host_id: x.status for x in conn.execute(
+                select(run_host.c.npm_host_id, run_host.c.status).where(run_host.c.cert_to == r.cert_to)
+                .order_by(run_host.c.id))}
+
+    def _put_back(self, r: Rollout, holder: str, inv: Inventory) -> int:
+        """Hosts a process left on the new certificate with an nginx error (it ended before it could
+        put them back, or that failed): do it now. Returns how many there were."""
+        rows = self._last_rows(r)
+        hosts = [v.host for v in inv.hosts if v.host.certificate_id == r.cert_to and v.host.enabled
+                 and v.host.nginx_online is False and rows.get(v.host.id) in (runs.PENDING, runs.ERROR)]
+        if hosts:
+            with self._tools.open_npm() as npm:
+                for h in hosts:
+                    self._beat()
+                    if not runs.heartbeat(self._engine, holder):
+                        raise LockLost
+                    back = switch.revert_one(npm, switch.Step(h.id, h.domains, True, r.cert_from, r.cert_to))
+                    log.warning("proxy host %d: nginx error on certificate %d after an interruption, put back: %s",
+                                h.id, r.cert_to, back)
+        return len(hosts)
+
+    def _nothing_to_switch(self, r: Rollout, inv: Inventory, left: int) -> tuple[Trouble | None, int]:
+        """Through, if a host is on the new certificate. If none is, somebody has moved them
+        elsewhere: then the SSH targets are none of our business either."""
+        if any(v.host.certificate_id == r.cert_to for v in inv.hosts):
+            return None, left
+        raise Stop(Trouble("no_host", {"n": left}, final=FAILED) if left else Trouble("elsewhere", final=STOPPED))
+
+    def _hosts(self, r: Rollout, o: Order) -> tuple[Trouble | None, int]:
         """Switch every host that is still on the old certificate; also how many cannot be."""
         self._beat()
         holder = runs.acquire(self._engine)
@@ -338,11 +376,15 @@ class Roller:
             if self._undone(r):                            # asked under the lock: no undo can start now
                 raise Stop(Trouble("undone", final=STOPPED))
             inv = self._live()
-            if r.cert_to not in inv.certs:
+            new = inv.certs.get(r.cert_to)
+            if new is None or new.info is None or new.info.sha256 != o.sha256:
                 raise Stop(Trouble("gone", {"id": r.cert_to}, final=FAILED))
+            if back := self._put_back(r, holder, inv):
+                raise Stop(Trouble("offline", {"n": back}))
             if r.cert_from not in inv.certs:               # deleted, so no host has it
+                found = self._nothing_to_switch(r, inv, 0)
                 runs.release(self._engine, holder)
-                return None, 0
+                return found
             own = set(self._settings.allowed_hosts)        # ProxyKeep's own names, if they are set
             plan = switch.build(inv, r.cert_from, r.cert_to, own, self._trust)
             if not plan.ok:
@@ -350,10 +392,12 @@ class Roller:
             chosen = [p for p in plan.hosts if p.preselected]
             left = len(plan.hosts) - len(chosen)
             if not chosen:
+                found = self._nothing_to_switch(r, inv, left)
                 runs.release(self._engine, holder)
-                return None, left
+                return found
             steps = self._steps(r, plan, chosen, own)
             runner = replace(self._tools.runner(), alive=self._alive)
+            save(self._engine, r, self._now())             # a stop while NPM was read: Gone, no run
             run_id = runs.start(self._engine, kind=runs.SWITCH, cert_from=r.cert_from, cert_to=r.cert_to,
                                 cert_from_name=plan.source.npm.name or f"#{r.cert_from}",
                                 cert_to_name=plan.target.npm.name or f"#{r.cert_to}", actor="",
@@ -366,8 +410,8 @@ class Roller:
                  r.cert_from, r.cert_to)
         try:
             save(self._engine, r, self._now(), run_id=run_id)
-        except Gone:                                       # stopped a moment ago: this run is under way
-            pass
+        except Exception as exc:  # noqa: BLE001 - Gone: stopped just now. The run is in the log: carry it out
+            log.info("switch run %d goes on (%s)", run_id, type(exc).__name__)
         status = runner.execute(run_id, holder, steps, target_sha256=plan.target.info.sha256)
         if status == runs.OK:
             return None, left
@@ -377,9 +421,7 @@ class Roller:
 
     def _steps(self, r: Rollout, plan: switch.Plan, chosen: list[switch.PlanHost], own: set[str]) -> list[switch.Step]:
         """In the order of every switch, but the hosts earlier tries stopped at come last."""
-        with self._engine.connect() as conn:
-            bad = set(conn.execute(select(run_host.c.npm_host_id).where(
-                run_host.c.cert_to == r.cert_to, run_host.c.status == runs.ERROR)).scalars())
+        bad = {i for i, status in self._last_rows(r).items() if status in (runs.PENDING, runs.ERROR)}
         first = [p for p in chosen if p.id not in bad]
         last = [p for p in chosen if p.id in bad]
         ordered = switch.ordered_selection(first, plan.target, own)
@@ -414,13 +456,15 @@ class Roller:
         if problem:
             return _problems([problem])
         self._beat()
+        save(self._engine, r, self._now())                 # stopped during the switch: the key stays here
         push_id = sshdeliver.start(self._engine, cert_action_id=o.cert_action_id, name=checked.name,
                                    sha256=_plain(o.sha256), not_after=checked.info.not_after, actor="", targets=todo)
         log.info("push %d of %r to %d SSH target(s) started by itself", push_id, checked.name, len(todo))
         try:
             save(self._engine, r, self._now(), push_id=push_id)
-        except Gone:
-            pass
+        except Exception:
+            sshdeliver.close_now(self._engine, push_id)
+            raise
 
         def push(*args):
             self._alive()
