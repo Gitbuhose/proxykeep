@@ -622,26 +622,59 @@ def test_run_that_ended_without_a_word_is_closed(site, monkeypatch):
     assert roll(site, i).status == "done" and [r.status for r in all_runs(site)] == ["aborted"]
 
 
-def test_host_that_cannot_be_put_back_does_not_hold_up_the_others(site):
+@pytest.mark.parametrize("stuck, hosts", [(2, GOOD | LEFT), (1, GOOD | LEFT), (2, {1, 2, 5})])
+def test_host_that_cannot_be_put_back_does_not_hold_up_the_others(site, stuck, hosts):
+    """Neither when it was the probe host, nor when only a disabled host is left after the probe."""
     main_ends_in(site, 15)
+    site.npm.hosts = [h for h in site.npm.hosts if h["id"] in hosts]
+    if 7 not in hosts:
+        site.npm.hosts[-1]["enabled"] = False
 
     def on_put(hid, body):
-        if hid == 2 and body["certificate_id"] == 26:
-            site.npm.put_fail[2] = (500, False)
-        elif hid == 2:
-            site.npm.put_fail.pop(2, None)
-            site.npm.nginx_fail[(2, body["certificate_id"])] = "answer"
+        if hid == stuck and body["certificate_id"] == 26:
+            site.npm.put_fail[stuck] = (500, False)
+        elif hid == stuck:
+            site.npm.put_fail.pop(stuck, None)
+            site.npm.nginx_fail[(stuck, body["certificate_id"])] = "answer"
     site.npm.on_put = on_put
     i = site.drive(automatic(site).id, "uploaded").id
     new = site.get(i).npm_cert_id
-    assert roll(site, i).error == "run" and 2 in on(site, new) and on(site, 26) > LEFT
+    assert roll(site, i).error == "run" and stuck in on(site, new) and on(site, 26) > hosts & LEFT
     r = again(site, i)
-    assert (r.status, r.error, r.params) == ("running", "offline", {"n": 1}) and on(site, new) == GOOD
+    assert (r.status, r.error, r.params) == ("running", "offline", {"n": 1}) and on(site, new) == hosts & GOOD
     assert again(site, i).error == "offline"
     site.npm.on_put = None
     site.npm.put_fail.clear()
     site.npm.nginx_fail.clear()
-    assert again(site, i).status == "done" and on(site, new) == GOOD
+    assert again(site, i).status == "done" and on(site, new) == hosts & GOOD
+
+
+@pytest.mark.parametrize("deleted", [False, True])
+def test_stuck_probe_host_holds_up_what_cannot_be_probed(targets, deleted):
+    """The probe failed and so did putting back: nobody has seen NPM serve the new certificate, so
+    neither the disabled host nor the SSH target gets it. The same if the old one was deleted then."""
+    t = targets("box")
+    site = t.site
+    site.npm.hosts = [h for h in site.npm.hosts if h["id"] in (1, 5)]
+    site.npm.hosts[-1]["enabled"] = False
+    site.kw["probe"].error = "timeout"
+    site.npm.on_put = lambda hid, body: site.npm.put_fail.update(
+        {1: (500, False)} if body["certificate_id"] == 26 else {})
+    i = go(site)
+    new = site.get(i).npm_cert_id
+    if deleted:
+        site.npm.hosts.pop()
+        site.npm.certs = [c for c in site.npm.certs if c["id"] != 26]
+    for _ in range(2):
+        r = again(site, i)
+        assert (r.status, r.error, r.params) == ("running", "offline", {"n": 1})
+        assert on(site, new) == {1} and t.sent == [] and len(all_runs(site)) == 1
+    if deleted:
+        return
+    site.npm.on_put = None
+    site.npm.put_fail.clear()
+    site.kw["probe"].error = None
+    assert again(site, i).status == "done" and on(site, new) == {1, 5} and t.sent == ["box"]
 
 
 def test_host_a_process_ended_at_comes_last(site):

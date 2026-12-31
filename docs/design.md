@@ -1077,7 +1077,8 @@ main certificate; in the last three days any gain counts.
   whose last confirmed SHA-256 is another one. Tested by killing the process at each of its calls
   to NPM, before it and between its arrival and the answer. A host that such an end (or a failed
   put-back) left on the new certificate is put back first and then switched by a run of its own, with
-  the probe. One that cannot be put back is reported, the others go on.
+  the probe. One that cannot be put back is reported and the others go on, but no
+  host and no target before a probe has succeeded.
 - **Locks:** the background job's lock is held throughout and renewed with every step of the
   switch and before every target; the hosts are switched under the switch lock like any run.
 - **After an error** it goes on by itself after 5 minutes, 1 hour, 6 hours, then daily (if only

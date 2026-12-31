@@ -362,7 +362,8 @@ class Roller:
         hosts = [v.host for v in inv.hosts if v.host.certificate_id == r.cert_to
                  and failed.get(v.host.id, (0, False))[1]]
         if r.cert_from not in inv.certs:                   # deleted: nothing to go back to
-            return 0, sum(1 for h in hosts if h.enabled and h.nginx_online is False)
+            served = self._serves(r)
+            return 0, sum(1 for h in hosts if not served or h.enabled and h.nginx_online is False)
         back = 0
         if hosts:
             with self._tools.open_npm() as npm:
@@ -416,6 +417,9 @@ class Roller:
                 runs.release(self._engine, holder)
                 return through, left
             steps = self._steps(r, plan, chosen, own)
+            if through and not any(s.probe for s in steps) and not self._serves(r):
+                runs.release(self._engine, holder)         # the host to probe is stuck: none without it
+                return through, left
             runner = replace(self._tools.runner(), alive=self._alive)
             save(self._engine, r, self._now())             # a stop while NPM was read: Gone, no run
             run_id = runs.start(self._engine, kind=runs.SWITCH, cert_from=r.cert_from, cert_to=r.cert_to,
