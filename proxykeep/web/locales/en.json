@@ -910,7 +910,7 @@
   "rollout.err.gone": "Certificate #{id} is no longer in NPM, or another one is in its place.",
   "rollout.err.elsewhere": "No proxy host is on the old certificate any more and none on the new one: somebody has switched them elsewhere.",
   "rollout.err.no_host": "None of the {n} proxy host(s) on the old certificate can take the new one: it does not cover them, or nginx reports an error for them.",
-  "rollout.err.offline": "{n} proxy host(s) had an nginx error with the new certificate after an interruption; ProxyKeep has tried to put them back.",
+  "rollout.err.offline": "{n} proxy host(s) were left on the new certificate by a switch that failed or was interrupted, and could not be put back.",
   "rollout.err.run": "Switch run #{id} stopped with an error.",
   "rollout.err.ssh_key": "The SSH client key (SSH_KEY_FILE) cannot be used, so nothing can go to the SSH targets.",
   "rollout.err.targets": "{n} SSH target(s) have not confirmed the certificate.",

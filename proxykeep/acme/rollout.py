@@ -19,6 +19,7 @@ have not confirmed the new one –, so the process may end anywhere and nothing 
 
 from __future__ import annotations
 
+import json
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
@@ -291,7 +292,7 @@ class Roller:
         if r.cert_to != o.npm_cert_id:
             r = save(self._engine, r, self._now(), cert_to=o.npm_cert_id, tries=0, error=None, params={})
         trouble, left = self._hosts(r, o)
-        served = trouble is None or trouble.key == "run" and self._serves(r)     # busy: maybe an undo
+        served = trouble is None or trouble.key != "busy" and self._serves(r)    # busy: maybe an undo
         behind = self._targets(r, o) if served else None
         if trouble is not None:                            # the hosts matter more; both are tried again
             return trouble
@@ -343,38 +344,43 @@ class Roller:
             return conn.execute(select(run_host.c.id).where(
                 run_host.c.cert_to == r.cert_to, run_host.c.status == runs.OK).limit(1)).first() is not None
 
-    def _failed(self, r: Rollout) -> dict[int, int]:
+    def _failed(self, r: Rollout) -> dict[int, tuple[int, bool]]:
         """The hosts whose last switch from the old certificate to the new one did not end well, or
-        did not end; the smaller the number, the longer ago."""
+        did not end: (the smaller, the longer ago; was it left on the new certificate?)."""
         with self._engine.connect() as conn:
             last = {x.npm_host_id: x for x in conn.execute(
-                select(run_host.c.id, run_host.c.npm_host_id, run_host.c.status)
-                .where(run_host.c.cert_from == r.cert_from, run_host.c.cert_to == r.cert_to)
+                select(run_host).where(run_host.c.cert_from == r.cert_from, run_host.c.cert_to == r.cert_to)
                 .order_by(run_host.c.id))}
-        return {host: x.id for host, x in last.items() if x.status in (runs.PENDING, runs.ERROR)}
+        return {host: (x.id, x.status == runs.PENDING or json.loads(x.params or "{}").get("revert") == "failed")
+                for host, x in last.items() if x.status in (runs.PENDING, runs.ERROR)}
 
-    def _put_back(self, r: Rollout, holder: str, inv: Inventory) -> int:
-        """Hosts a process left on the new certificate with an nginx error (it ended before it could
-        put them back, or that failed): do it now. Returns how many there were."""
+    def _put_back(self, r: Rollout, holder: str, inv: Inventory) -> tuple[int, int]:
+        """Hosts left on the new certificate by a process that ended before it could probe them or
+        put them back, or because putting back failed: do it now, so that a run of its own switches
+        and probes them. Returns how many are back and how many are not."""
         failed = self._failed(r)
-        hosts = [v.host for v in inv.hosts if v.host.certificate_id == r.cert_to and v.host.enabled
-                 and v.host.nginx_online is False and v.host.id in failed]
+        hosts = [v.host for v in inv.hosts if v.host.certificate_id == r.cert_to
+                 and failed.get(v.host.id, (0, False))[1]]
+        if r.cert_from not in inv.certs:                   # deleted: nothing to go back to
+            return 0, sum(1 for h in hosts if h.enabled and h.nginx_online is False)
+        back = 0
         if hosts:
             with self._tools.open_npm() as npm:
                 for h in hosts:
                     self._beat()
                     if not runs.heartbeat(self._engine, holder):
                         raise LockLost
-                    back = switch.revert_one(npm, switch.Step(h.id, h.domains, True, r.cert_from, r.cert_to))
-                    log.warning("proxy host %d: nginx error on certificate %d after an interruption, put back: %s",
-                                h.id, r.cert_to, back)
-        return len(hosts)
+                    how = switch.revert_one(npm, switch.Step(h.id, h.domains, h.enabled, r.cert_from, r.cert_to))
+                    log.warning("proxy host %d: left on certificate %d by an earlier run, put back: %s", h.id,
+                                r.cert_to, how)
+                    back += how != "failed"
+        return back, len(hosts) - back
 
-    def _nothing_to_switch(self, r: Rollout, inv: Inventory, left: int) -> tuple[Trouble | None, int]:
+    def _nothing_to_switch(self, r: Rollout, inv: Inventory, left: int) -> None:
         """Through, if a host is on the new certificate. If none is, somebody has moved them
         elsewhere: then the SSH targets are none of our business either."""
         if any(v.host.certificate_id == r.cert_to for v in inv.hosts):
-            return None, left
+            return
         raise Stop(Trouble("no_host", {"n": left}, final=FAILED) if left else Trouble("elsewhere", final=STOPPED))
 
     def _hosts(self, r: Rollout, o: Order) -> tuple[Trouble | None, int]:
@@ -384,18 +390,21 @@ class Roller:
         if holder is None:
             return Trouble("busy", soon=True), 0
         try:
+            runs.abort_dead(self._engine)
             if self._undone(r):                            # asked under the lock: no undo can start now
                 raise Stop(Trouble("undone", final=STOPPED))
             inv = self._live()
             new = inv.certs.get(r.cert_to)
             if new is None or new.info is None or new.info.sha256 != o.sha256:
                 raise Stop(Trouble("gone", {"id": r.cert_to}, final=FAILED))
-            if back := self._put_back(r, holder, inv):
-                raise Stop(Trouble("offline", {"n": back}))
+            back, stuck = self._put_back(r, holder, inv)
+            if back:
+                inv = self._live()
+            through = Trouble("offline", {"n": stuck}) if stuck else None      # the others go on
             if r.cert_from not in inv.certs:               # deleted, so no host has it
-                found = self._nothing_to_switch(r, inv, 0)
+                self._nothing_to_switch(r, inv, 0)
                 runs.release(self._engine, holder)
-                return found
+                return through, 0
             own = set(self._settings.allowed_hosts)        # ProxyKeep's own names, if they are set
             plan = switch.build(inv, r.cert_from, r.cert_to, own, self._trust)
             if not plan.ok:
@@ -403,9 +412,9 @@ class Roller:
             chosen = [p for p in plan.hosts if p.preselected]
             left = len(plan.hosts) - len(chosen)
             if not chosen:
-                found = self._nothing_to_switch(r, inv, left)
+                self._nothing_to_switch(r, inv, left)
                 runs.release(self._engine, holder)
-                return found
+                return through, left
             steps = self._steps(r, plan, chosen, own)
             runner = replace(self._tools.runner(), alive=self._alive)
             save(self._engine, r, self._now())             # a stop while NPM was read: Gone, no run
@@ -425,7 +434,7 @@ class Roller:
             log.info("switch run %d goes on (%s)", run_id, type(exc).__name__)
         status = runner.execute(run_id, holder, steps, target_sha256=plan.target.info.sha256)
         if status == runs.OK:
-            return None, left
+            return through and replace(through, progress=True), left
         with self._engine.connect() as conn:
             done = runs.get(conn, run_id).hosts_done
         return Trouble("run", {"id": run_id}, progress=done > 0), left
@@ -437,7 +446,7 @@ class Roller:
         failed = self._failed(r)
         first = switch.ordered_selection([p for p in chosen if p.id not in failed], plan.target, own)
         again = [switch.ordered_selection([p], plan.target, own)[0] for p in
-                 sorted((p for p in chosen if p.id in failed), key=lambda p: (p.own, failed[p.id]))]
+                 sorted((p for p in chosen if p.id in failed), key=lambda p: (p.own, failed[p.id][0]))]
         probe = [] if any(p.probe for p in first) else [p for p in again if p.probe][:1]
         rest = [replace(p, probe=False) for p in again if p not in probe]
         return switch.steps_for([*probe, *first, *rest], r.cert_from, r.cert_to)

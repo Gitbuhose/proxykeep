@@ -15,7 +15,7 @@ from test_orders import automatic, main_ends_in, make  # noqa: F401 - make is a 
 from proxykeep import certs, config, runs, sshdeliver, sshpush, sshtargets
 from proxykeep.acme import rollout, worker
 from proxykeep.certcheck import TrustStore
-from proxykeep.db.tables import cert_action, run_lock
+from proxykeep.db.tables import acme_rollout, cert_action, run_lock
 from proxykeep.inventory import Inventory
 
 from certgen import leaf, pem
@@ -583,9 +583,65 @@ def test_host_left_with_an_nginx_error_is_put_back(site):
     i = killed_at(site, dies)
     host = next(h for h in site.npm.hosts if h["id"] == 3)
     assert host["certificate_id"] == 26 and host["meta"]["nginx_online"] is True
+    assert [r.status for r in all_runs(site)][:2] == ["aborted", "error"]
     assert on(site, 100) == GOOD - {3} and (roll(site, i).status, roll(site, i).error) == ("running", "run")
     site.npm.nginx_fail.clear()
     assert again(site, i).status == "done" and on(site, 100) == GOOD
+
+
+def test_probe_is_made_up_for(targets):
+    """Killed between the PUT of the probe host and its probe, and no other host can be probed: it is
+    switched once more, with the probe, before the other host and the SSH target get their turn."""
+    t = targets("box")
+    site = t.site
+    site.npm.hosts = [h for h in site.npm.hosts if h["id"] in (1, 5)]
+    site.npm.hosts[-1]["enabled"] = False
+    calls = site.kw["probe"].calls
+
+    def dies(request, real):
+        if request.method == "PUT" and request.url.path.endswith("/proxy-hosts/1"):
+            real(request)
+            site.kw["probe"].error = "timeout"
+            return True
+        return False
+    i = killed_at(site, dies)
+    assert calls and roll(site, i).error == "run" and on(site, 26) == {1, 5} and t.sent == []
+    site.kw["probe"].error = None
+    assert again(site, i).status == "done" and on(site, 26) == set() and t.sent == ["box"]
+
+
+def test_run_that_ended_without_a_word_is_closed(site, monkeypatch):
+    """Killed after the last host: there is nothing left to switch, and no run "in progress"."""
+    monkeypatch.setattr(runs, "finish", lambda *args, **kw: True)
+    i = go(site)
+    (run,) = all_runs(site)
+    assert run.status == "running"
+    with site.engine.begin() as conn:
+        conn.execute(acme_rollout.update().values(status="running", next_at=site.at.replace(tzinfo=None)))
+    site.worker.tick()
+    assert roll(site, i).status == "done" and [r.status for r in all_runs(site)] == ["aborted"]
+
+
+def test_host_that_cannot_be_put_back_does_not_hold_up_the_others(site):
+    main_ends_in(site, 15)
+
+    def on_put(hid, body):
+        if hid == 2 and body["certificate_id"] == 26:
+            site.npm.put_fail[2] = (500, False)
+        elif hid == 2:
+            site.npm.put_fail.pop(2, None)
+            site.npm.nginx_fail[(2, body["certificate_id"])] = "answer"
+    site.npm.on_put = on_put
+    i = site.drive(automatic(site).id, "uploaded").id
+    new = site.get(i).npm_cert_id
+    assert roll(site, i).error == "run" and 2 in on(site, new) and on(site, 26) > LEFT
+    r = again(site, i)
+    assert (r.status, r.error, r.params) == ("running", "offline", {"n": 1}) and on(site, new) == GOOD
+    assert again(site, i).error == "offline"
+    site.npm.on_put = None
+    site.npm.put_fail.clear()
+    site.npm.nginx_fail.clear()
+    assert again(site, i).status == "done" and on(site, new) == GOOD
 
 
 def test_host_a_process_ended_at_comes_last(site):

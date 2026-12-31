@@ -1075,8 +1075,9 @@ main certificate; in the last three days any gain counts.
 - **Table `acme_rollout`, one row per order**, so an order is rolled out once at most. What to do
   next follows from the live state, not from the row: hosts still on the old certificate, targets
   whose last confirmed SHA-256 is another one. Tested by killing the process at each of its calls
-  to NPM, before it and between its arrival and the answer. A host that such an end left on the new
-  certificate with an nginx error is put back first; nobody else would.
+  to NPM, before it and between its arrival and the answer. A host that such an end (or a failed
+  put-back) left on the new certificate is put back first and then switched by a run of its own, with
+  the probe. One that cannot be put back is reported, the others go on.
 - **Locks:** the background job's lock is held throughout and renewed with every step of the
   switch and before every target; the hosts are switched under the switch lock like any run.
 - **After an error** it goes on by itself after 5 minutes, 1 hour, 6 hours, then daily (if only
