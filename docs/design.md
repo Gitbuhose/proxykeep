@@ -1103,9 +1103,10 @@ from stdin only (certbot's `private_key.json`, a JWK, or PEM; RSA 2048 to 4096 o
 never as an argument or a file name. ProxyKeep asks the CA for the account of the key first and
 changes nothing unless it is valid. A key that is here already is replaced only with
 `--replace`, never while an order runs (an order belongs to its account; the background job's
-lock is held during the change), and stays beside the new one as `<name>.old-<time>`, encrypted as before; renamed back it works again. Both clients
-then use the account; the other one keeps working. Not chosen: changing the account's key
-(RFC 8555 7.3.5), which works at Pebble but locks the other client out.
+lock is held during the change), and stays beside the new one as
+`<name>.pem.old-<time>-<random>`, encrypted as before; renamed back it works again. Both
+clients then use the account; the other one keeps working. Not chosen: changing the account's
+key (RFC 8555 7.3.5), which works at Pebble but locks the other client out.
 
 **Keys (decided 2026-12-09).** Two private keys must outlive a request, which the rule
 "keys only in memory" of stages 2 and 3b does not allow:
