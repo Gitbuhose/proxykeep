@@ -1079,7 +1079,8 @@ NPM. This also answers the open question how the library deals with a finalise t
   `orderNotReady`, a wrong TXT value (`unauthorized`), a second order `ready` at once because
   its authorisations are reused (such a one needs no challenge). It runs in the CI job
   `npm-live`. Measured 2026-12-31 at a commercial CA: registration with a P-256 key, the
-  look-up of an account without a binding.
+  look-up of an account by its key without a binding (an unknown key with ProxyKeep, a known
+  one with certbot's library).
 
 **Account.** `proxykeep acme-register --accept-terms`, once and by hand, because accepting
 the CA's terms is a person's decision; without the switch it prints their address and changes
@@ -1101,8 +1102,8 @@ So `proxykeep acme-import-account` uses the account the other client registered.
 from stdin only (certbot's `private_key.json`, a JWK, or PEM; RSA 2048 to 4096 or EC P-256),
 never as an argument or a file name. ProxyKeep asks the CA for the account of the key first and
 changes nothing unless it is valid. A key that is here already is replaced only with
-`--replace`, never while an order runs (an order belongs to its account), and stays beside the
-new one as `<name>.old-<time>`, encrypted as before; renamed back it works again. Both clients
+`--replace`, never while an order runs (an order belongs to its account; the background job's
+lock is held during the change), and stays beside the new one as `<name>.old-<time>`, encrypted as before; renamed back it works again. Both clients
 then use the account; the other one keeps working. Not chosen: changing the account's key
 (RFC 8555 7.3.5), which works at Pebble but locks the other client out.
 

@@ -213,7 +213,12 @@ class KeyStore:
         except OSError as exc:
             log.error("cannot keep the old key %s (%s)", path, exc.strerror)
             raise KeyStoreError(UNWRITABLE, name) from None
-        self._create(name, key, replace=kept is not None)
+        try:
+            self._create(name, key, replace=kept is not None)
+        except KeyStoreError:
+            if kept is not None and path.samefile(path.with_name(kept)):     # nothing was replaced
+                path.with_name(kept).unlink(missing_ok=True)
+            raise
         return kept
 
     def create_order(self, order: str) -> rsa.RSAPrivateKey:

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable
+from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 
@@ -49,7 +50,8 @@ class OtherKey(RuntimeError):
 
 
 class OrderRunning(RuntimeError):
-    """An order belongs to the account that placed it: it could not go on with another one."""
+    """An order belongs to the account that placed it: it could not go on with another one.
+    Also raised while the background job works on one."""
 
 
 @dataclass(frozen=True)
@@ -97,10 +99,13 @@ def register(settings: Settings, *, accept_terms: bool, transport: httpx.BaseTra
     return account
 
 
-def adopt(settings: Settings, key: AccountKey, *, replace: bool, busy: Callable[[], bool],
+def adopt(settings: Settings, key: AccountKey, *, replace: bool,
+          standstill: Callable[[], AbstractContextManager],
           transport: httpx.BaseTransport | None = None) -> Adopted:
     """Use an account that another client registered. Nothing changes here unless the CA
-    calls it valid. Raises OtherKey, NoSuchAccount, OrderRunning, AcmeError or KeyStoreError."""
+    calls it valid. `standstill` raises OrderRunning, or keeps the background job from working
+    on an order while the key changes. Raises OtherKey, NoSuchAccount, OrderRunning, AcmeError
+    or KeyStoreError."""
     keys = store(settings)
     directory = settings.acme_directory
     try:
@@ -110,17 +115,18 @@ def adopt(settings: Settings, key: AccountKey, *, replace: bool, busy: Callable[
     if same is False and not replace:
         raise OtherKey
     with open_client(settings, key, None, transport=transport) as client:
-        account = client.find_account()
+        account = client.find_account(strict=True)
     if account is None:
         raise NoSuchAccount
-    kept = None
-    if account.status == "valid":
-        if not same:
-            if busy():                                     # looked up last, right before the change
-                raise OrderRunning
-            kept = keys.replace_account(directory, key)
-            log.info("ACME account at %s taken over from another client", urlsplit(directory).hostname)
-        keys.save_account_url(directory, key, account.url)
+    if account.status != "valid" or same:
+        return Adopted(account.status, None)
+    with standstill():
+        kept = keys.replace_account(directory, key)
+        log.info("ACME account at %s taken over from another client", urlsplit(directory).hostname)
+        try:
+            keys.save_account_url(directory, key, account.url)
+        except KeyStoreError:                              # the key is in place, and that decides;
+            pass                                           # logged there, the next order asks the CA
     return Adopted(account.status, kept)
 
 

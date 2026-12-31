@@ -10,6 +10,7 @@ import logging
 import os
 import stat
 import threading
+from contextlib import contextmanager, nullcontext
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -19,8 +20,8 @@ from cryptography import x509
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec, ed25519, rsa
 
-from proxykeep import certs, cli, config, providers
-from proxykeep.acme import account, client, jws, keystore, orders
+from proxykeep import certs, cli, config, providers, runs
+from proxykeep.acme import account, client, jws, keystore, orders, worker
 from proxykeep.acme.client import AcmeClient, AcmeError
 from proxykeep.acme.keystore import KeyStore, KeyStoreError
 from proxykeep.db.engine import make_engine
@@ -832,6 +833,10 @@ def elsewhere(fake, key) -> str:
     return c.register(email=None, eab=(KID, MAC)).url
 
 
+def under_way():
+    raise account.OrderRunning
+
+
 def test_thumbprint_of_an_rsa_key(rsa_key):
     """RFC 7638: SHA-256 over e, kty and n in this order, the numbers without a zero in front."""
     text = json.loads(jwk_text(rsa_key))
@@ -889,7 +894,7 @@ def test_order_with_an_rsa_account(tmp_path, rsa_key):
     fake = FakeAcme()
     url = elsewhere(fake, rsa_key)
     s = settings(tmp_path)
-    got = account.adopt(s, rsa_key, replace=False, busy=lambda: False, transport=fake.transport())
+    got = account.adopt(s, rsa_key, replace=False, standstill=nullcontext, transport=fake.transport())
     assert got == account.Adopted("valid", None)
     keys = account.store(s)
     key = keys.account(DIRECTORY)
@@ -907,11 +912,11 @@ def test_adopt_keeps_the_old_key(tmp_path, rsa_key):
     before = file.read_bytes()
     url = elsewhere(fake, rsa_key)
     with pytest.raises(account.OtherKey):
-        account.adopt(s, rsa_key, replace=False, busy=lambda: False, transport=fake.transport())
+        account.adopt(s, rsa_key, replace=False, standstill=nullcontext, transport=fake.transport())
     with pytest.raises(account.OrderRunning):
-        account.adopt(s, rsa_key, replace=True, busy=lambda: True, transport=fake.transport())
+        account.adopt(s, rsa_key, replace=True, standstill=under_way, transport=fake.transport())
     assert file.read_bytes() == before and len(list(file.parent.iterdir())) == 2
-    got = account.adopt(s, rsa_key, replace=True, busy=lambda: False, transport=fake.transport())
+    got = account.adopt(s, rsa_key, replace=True, standstill=nullcontext, transport=fake.transport())
     kept = file.with_name(got.kept)
     assert kept.read_bytes() == before and stat.S_IMODE(kept.stat().st_mode) == 0o600
     key = keys.account(DIRECTORY)
@@ -926,10 +931,10 @@ def test_adopt_only_what_the_ca_calls_valid(tmp_path, rsa_key):
     s, folder = settings(tmp_path), Path(tmp_path, "acme")
     before = {p.name: p.read_bytes() for p in folder.iterdir()}
     with pytest.raises(account.NoSuchAccount):
-        account.adopt(s, rsa_key, replace=True, busy=lambda: False, transport=fake.transport())
+        account.adopt(s, rsa_key, replace=True, standstill=nullcontext, transport=fake.transport())
     elsewhere(fake, rsa_key)
     fake.accounts[jws.thumbprint(rsa_key)]["status"] = "deactivated"
-    got = account.adopt(s, rsa_key, replace=True, busy=lambda: False, transport=fake.transport())
+    got = account.adopt(s, rsa_key, replace=True, standstill=nullcontext, transport=fake.transport())
     assert got == account.Adopted("deactivated", None)
     assert {p.name: p.read_bytes() for p in folder.iterdir()} == before
 
@@ -938,7 +943,7 @@ def test_adopt_the_key_that_is_there(tmp_path):
     """Also while an order runs: nothing changes."""
     fake, keys, _c = registered(tmp_path)
     key = keys.account(DIRECTORY)
-    got = account.adopt(settings(tmp_path), key, replace=False, busy=lambda: True, transport=fake.transport())
+    got = account.adopt(settings(tmp_path), key, replace=False, standstill=under_way, transport=fake.transport())
     assert got == account.Adopted("valid", None) and len(list(Path(tmp_path, "acme").iterdir())) == 2
 
 
@@ -947,8 +952,8 @@ def test_adopt_over_a_key_that_does_not_open(tmp_path, rsa_key):
     elsewhere(fake, rsa_key)
     s = settings(tmp_path, ACME_KEY_SECRET="z" * 40)
     with pytest.raises(account.OtherKey):
-        account.adopt(s, rsa_key, replace=False, busy=lambda: False, transport=fake.transport())
-    assert account.adopt(s, rsa_key, replace=True, busy=lambda: False, transport=fake.transport()).kept
+        account.adopt(s, rsa_key, replace=False, standstill=nullcontext, transport=fake.transport())
+    assert account.adopt(s, rsa_key, replace=True, standstill=nullcontext, transport=fake.transport()).kept
 
 
 def test_replaced_key_that_cannot_be_kept_stays(tmp_path, rsa_key, monkeypatch):
@@ -960,8 +965,93 @@ def test_replaced_key_that_cannot_be_kept_stays(tmp_path, rsa_key, monkeypatch):
         raise OSError(28, "No space left on device")
     monkeypatch.setattr(keystore.os, "link", no)
     with pytest.raises(KeyStoreError) as exc:
-        account.adopt(settings(tmp_path), rsa_key, replace=True, busy=lambda: False, transport=fake.transport())
+        account.adopt(settings(tmp_path), rsa_key, replace=True, standstill=nullcontext, transport=fake.transport())
     assert exc.value.code == keystore.UNWRITABLE and jws.thumbprint(keys.account(DIRECTORY)) == old
+
+
+def test_a_failed_replacement_leaves_no_copies(tmp_path, rsa_key, monkeypatch):
+    fake, keys, _c = registered(tmp_path)
+    old, folder = jws.thumbprint(keys.account(DIRECTORY)), Path(tmp_path, "acme")
+    before = sorted(p.name for p in folder.iterdir())
+
+    def no(*_a, **_kw):
+        raise OSError(28, "No space left on device")
+    with monkeypatch.context() as m:
+        m.setattr(keystore.os, "replace", no)
+        with pytest.raises(KeyStoreError):
+            keys.replace_account(DIRECTORY, rsa_key)
+    assert sorted(p.name for p in folder.iterdir()) == before and jws.thumbprint(keys.account(DIRECTORY)) == old
+    # replaced, but the folder could not be synced: then the copy is the only one of the old key
+    real, calls = KeyStore._sync, []
+
+    def second(path):
+        calls.append(path)
+        if len(calls) == 1:
+            no()
+        real(path)
+    monkeypatch.setattr(KeyStore, "_sync", staticmethod(second))
+    with pytest.raises(KeyStoreError):
+        keys.replace_account(DIRECTORY, rsa_key)
+    kept = next(folder.glob("*.old-*"))
+    kept.replace(next(folder.glob("*.pem")))
+    assert jws.thumbprint(keys.account(DIRECTORY)) == old
+
+
+def test_replace_refuses_a_linked_folder(tmp_path, rsa_key):
+    _fake, keys, _c = registered(tmp_path)
+    away = tmp_path / "away"
+    Path(tmp_path, "acme").rename(away)
+    Path(tmp_path, "acme").symlink_to(away)
+    with pytest.raises(KeyStoreError):
+        keys.replace_account(DIRECTORY, rsa_key)
+    assert len(list(away.iterdir())) == 2
+
+
+def test_a_link_in_place_of_the_key_is_kept_as_a_link(tmp_path, rsa_key):
+    _fake, keys, _c = registered(tmp_path)
+    file = next(Path(tmp_path, "acme").glob("*.pem"))
+    file.rename(tmp_path / "elsewhere")
+    file.symlink_to(tmp_path / "elsewhere")
+    assert file.with_name(keys.replace_account(DIRECTORY, rsa_key)).is_symlink() and not file.is_symlink()
+    assert keys.account(DIRECTORY).private_numbers() == rsa_key.private_numbers()
+
+
+def test_key_in_place_counts_even_if_the_address_is_not_saved(tmp_path, rsa_key, monkeypatch):
+    fake, keys, _c = registered(tmp_path)
+    url = elsewhere(fake, rsa_key)
+
+    def no(*_a):
+        raise KeyStoreError(keystore.UNWRITABLE, "account")
+    with monkeypatch.context() as m:
+        m.setattr(KeyStore, "save_account_url", no)
+        got = account.adopt(settings(tmp_path), rsa_key, replace=True, standstill=nullcontext,
+                            transport=fake.transport())
+    assert got.status == "valid" and got.kept and keys.account_url(DIRECTORY, rsa_key) is None
+    assert account.register(settings(tmp_path), accept_terms=False, transport=fake.transport()).url == url
+
+
+def test_orders_stand_still_while_the_key_changes(tmp_path, rsa_key):
+    """The CA is asked before, so the lock is held only for a moment; the key changes inside."""
+    fake, keys, _c = registered(tmp_path)
+    elsewhere(fake, rsa_key)
+    fake.calls.clear()
+    seen = []
+
+    @contextmanager
+    def watch():
+        seen.append((len(fake.calls) > 1, jws.thumbprint(keys.account(DIRECTORY)) == jws.thumbprint(rsa_key)))
+        yield
+        seen.append((len(fake.calls) > 1, jws.thumbprint(keys.account(DIRECTORY)) == jws.thumbprint(rsa_key)))
+    account.adopt(settings(tmp_path), rsa_key, replace=True, standstill=watch, transport=fake.transport())
+    assert seen == [(True, False), (True, True)]
+
+
+def test_ca_that_asks_for_the_binding_first_is_not_misread(tmp_path, rsa_key):
+    fake = FakeAcme()
+    fake.binding_first = True
+    with pytest.raises(AcmeError) as exc:
+        account.adopt(settings(tmp_path), rsa_key, replace=False, standstill=nullcontext, transport=fake.transport())
+    assert exc.value.type == client.NEEDS_BINDING
 
 
 class Stdin(io.TextIOWrapper):
@@ -1000,8 +1090,13 @@ def test_command_import_account(run, monkeypatch, tmp_path, rsa_key, caplog):
     with engine.connect() as conn:
         o = orders.get(conn, running)
     orders.end(engine, o, o.started_at, orders.STOPPED)
+    holder = runs.acquire(engine, name=worker.LOCK)          # the background job is at work
+    code, _out, err = give(pem(other), "--replace")
+    assert code == 1 and "an order is running" in err
+    runs.release(engine, holder, name=worker.LOCK)
     code, out, err = give(pem(other), "--replace")
     assert (code, err) == (0, "") and "old key is kept" in out
+    assert runs.acquire(engine, name=worker.LOCK)            # given back
     run.fake.accounts[jws.thumbprint(rsa_key)]["status"] = "deactivated"
     code, _out, err = give(text, "--replace")
     assert code == 1 and "deactivated" in err
@@ -1014,11 +1109,20 @@ def test_command_import_account_from_a_terminal(run, monkeypatch, rsa_key):
     monkeypatch.setattr("sys.stdin", Stdin(b"", tty=True))
     monkeypatch.setattr(cli.getpass, "getpass", lambda prompt: jwk_text(rsa_key).decode())
     assert run("acme-import-account")[0] == 0
+    monkeypatch.setattr(cli.getpass, "getpass", lambda prompt: "-----BEGIN PRIVATE KEY-----")
+    code, _out, err = run("acme-import-account")
+    assert code == 1 and "-T" in err
 
 
 def test_register_hints_at_a_binding_used_before(run, monkeypatch):
     monkeypatch.setenv("ACME_EAB_KID", "kid-2")
     assert "one registration only" in run("acme-register", "--accept-terms")[2]
-    run.fake.binding_first = False
     run.fake.hook = lambda method, _path: httpx.Response(500) if method == "POST" else None
     assert "one registration only" not in run("acme-register", "--accept-terms")[2]
+    no = {"type": "urn:ietf:params:acme:error:unauthorized", "detail": "go away"}
+    run.fake.hook = lambda method, path: httpx.Response(403, json=no) if path == "/new-account" else None
+    run.fake.binding = False
+    monkeypatch.delenv("ACME_EAB_KID")
+    monkeypatch.delenv("ACME_EAB_HMAC")
+    err = run("acme-register", "--accept-terms")[2]
+    assert "go away" in err and "one registration only" not in err

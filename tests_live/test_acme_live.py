@@ -14,6 +14,7 @@ import ssl
 import subprocess  # Pebble's two programs, fetched and checked by the job
 import sys
 import time
+from contextlib import nullcontext
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -187,7 +188,7 @@ def test_account_of_another_client(settings, pebble):
     with AcmeClient(pebble.url, key, verify=trust(pebble)) as other:
         url = other.register(email=None, eab=(KID, mac_key(HMAC))).url
     account.register(settings, accept_terms=True)                 # the account that is no use
-    got = account.adopt(settings, key, replace=True, busy=lambda: False)
+    got = account.adopt(settings, key, replace=True, standstill=nullcontext)
     keys = account.store(settings)
     mine = keys.account(pebble.url)
     assert got.kept and thumbprint(mine) == thumbprint(key) and keys.account_url(pebble.url, mine) == url

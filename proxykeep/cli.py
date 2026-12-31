@@ -231,7 +231,7 @@ KEY_TEXT = {
 def cmd_acme_import_account(settings: config.Settings, args) -> int:
     """The key comes from stdin only: an argument would show up in the process list and the
     shell's history, a file would lie around."""
-    from proxykeep.acme import account, jws, orders
+    from proxykeep.acme import account, jws, worker
     from proxykeep.acme.keystore import KeyStoreError
     from proxykeep.db import migrate
     from proxykeep.providers import ProviderError
@@ -239,6 +239,9 @@ def cmd_acme_import_account(settings: config.Settings, args) -> int:
         raise config.ConfigError("set ACME_DIRECTORY and ACME_KEY_SECRET first")
     if sys.stdin.isatty():
         text = getpass.getpass("Account key (JWK, one line): ").encode("utf-8", "replace")
+        if text.lstrip().startswith(b"-----BEGIN"):
+            return _fail("PEM has several lines; hand it over as a file: "
+                         "docker compose exec -T proxykeep proxykeep acme-import-account < key.pem")
     else:
         text = sys.stdin.buffer.read(jws.MAX_KEY_TEXT + 1)
     try:
@@ -247,20 +250,16 @@ def cmd_acme_import_account(settings: config.Settings, args) -> int:
         return _fail(KEY_TEXT[exc.code])
     engine = _engine(settings)
     migrate.ensure(engine, settings.db_migrate)
-
-    def busy() -> bool:
-        with engine.connect() as conn:
-            return orders.running(conn) is not None
-
     try:
-        result = account.adopt(settings, key, replace=args.replace, busy=busy)
+        result = account.adopt(settings, key, replace=args.replace, standstill=lambda: worker.standstill(engine))
     except account.OtherKey:
         return _fail("ProxyKeep has an account key for this CA already; run this again with --replace to use the "
                      "new one (the old key is kept beside it)")
     except account.NoSuchAccount:
         return _fail("the CA knows no account for this key; nothing was changed")
     except account.OrderRunning:
-        return _fail("an order is running, and it belongs to the present account; wait for it or cancel it first")
+        return _fail("an order is running, and it belongs to the present account; wait for it or cancel "
+                     "it, then try again")
     except (KeyStoreError, ProviderError) as exc:
         return _acme_failed(exc)
     if result.status != "valid":

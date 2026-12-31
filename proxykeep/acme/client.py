@@ -317,13 +317,14 @@ class AcmeClient:
         self.account = account.url
         return account
 
-    def find_account(self) -> Account | None:
+    def find_account(self, *, strict: bool = False) -> Account | None:
         """The account of this key, or None; never creates one. A CA that asks for the binding
-        first (not measured) does not know the key either: one it knows needs no binding."""
+        first (not measured) does not know the key either: one it knows needs no binding. With
+        `strict` that is an error, not "no account"."""
         try:
             resp = self._post(self.directory().new_account, {"onlyReturnExisting": True}, with_key=True)
         except AcmeError as exc:
-            if exc.type in (NO_ACCOUNT, NEEDS_BINDING):
+            if exc.type == NO_ACCOUNT or exc.type == NEEDS_BINDING and not strict:
                 return None
             raise
         if resp.status_code != 200:            # 201: it made one although it was asked not to
