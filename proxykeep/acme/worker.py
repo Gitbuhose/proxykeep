@@ -26,7 +26,8 @@ from __future__ import annotations
 
 import logging
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 
 import httpx
@@ -116,6 +117,25 @@ def _too_long(o: Order, age: timedelta) -> Final:
 
 def _words(problem: client.Problem | None) -> dict:
     return {"type": problem.type or "?", "detail": problem.detail} if problem else {"type": "?", "detail": ""}
+
+
+@contextmanager
+def standstill(engine: Engine) -> Iterator[None]:
+    """No step of any order while this is held; raises OrderRunning if one is under way, JobBusy
+    if the job does something else. An order started meanwhile waits for the end of it."""
+    def refuse_running() -> None:
+        with engine.connect() as conn:
+            if orders.running(conn) is not None:
+                raise account.OrderRunning
+    refuse_running()
+    holder = runs.acquire(engine, name=LOCK)
+    if holder is None:
+        raise account.JobBusy
+    try:
+        refuse_running()                                   # one placed just before the lock was ours
+        yield
+    finally:
+        runs.release(engine, holder, name=LOCK)
 
 
 class Worker:
