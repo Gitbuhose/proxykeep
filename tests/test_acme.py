@@ -25,6 +25,7 @@ from proxykeep.acme import account, client, jws, keystore, orders, worker
 from proxykeep.acme.client import AcmeClient, AcmeError
 from proxykeep.acme.keystore import KeyStore, KeyStoreError
 from proxykeep.db.engine import make_engine
+from proxykeep.db.migrate import migrate
 
 from fakes.acme import BASE, DIRECTORY, KID, MAC, FakeAcme
 
@@ -982,17 +983,14 @@ def test_a_failed_replacement_leaves_no_copies(tmp_path, rsa_key, monkeypatch):
             keys.replace_account(DIRECTORY, rsa_key)
     assert sorted(p.name for p in folder.iterdir()) == before and jws.thumbprint(keys.account(DIRECTORY)) == old
     # replaced, but the folder could not be synced: then the copy is the only one of the old key
-    real, calls = KeyStore._sync, []
+    calls = []
 
     def second(path):
         calls.append(path)
-        if len(calls) == 1:
-            no()
-        real(path)
+        no()
     monkeypatch.setattr(KeyStore, "_sync", staticmethod(second))
-    with pytest.raises(KeyStoreError):
-        keys.replace_account(DIRECTORY, rsa_key)
-    kept = next(folder.glob("*.old-*"))
+    kept = folder / keys.replace_account(DIRECTORY, rsa_key)
+    assert len(calls) == 1 and jws.thumbprint(keys.account(DIRECTORY)) == jws.thumbprint(rsa_key)
     kept.replace(next(folder.glob("*.pem")))
     assert jws.thumbprint(keys.account(DIRECTORY)) == old
 
@@ -1039,11 +1037,27 @@ def test_orders_stand_still_while_the_key_changes(tmp_path, rsa_key):
 
     @contextmanager
     def watch():
-        seen.append((len(fake.calls) > 1, jws.thumbprint(keys.account(DIRECTORY)) == jws.thumbprint(rsa_key)))
+        seen.append((len(fake.calls), jws.thumbprint(keys.account(DIRECTORY)) == jws.thumbprint(rsa_key)))
         yield
-        seen.append((len(fake.calls) > 1, jws.thumbprint(keys.account(DIRECTORY)) == jws.thumbprint(rsa_key)))
+        seen.append((len(fake.calls), jws.thumbprint(keys.account(DIRECTORY)) == jws.thumbprint(rsa_key)))
     account.adopt(settings(tmp_path), rsa_key, replace=True, standstill=watch, transport=fake.transport())
-    assert seen == [(True, False), (True, True)]
+    assert "POST /new-account" in fake.calls and seen == [(len(fake.calls), False), (len(fake.calls), True)]
+
+
+def test_a_key_that_came_meanwhile_is_not_replaced(tmp_path, rsa_key):
+    """`acme-register` or a second import finishes while the CA is asked."""
+    fake = FakeAcme()
+    elsewhere(fake, rsa_key)
+    s = settings(tmp_path)
+    keys = account.store(s)
+
+    @contextmanager
+    def other_first():
+        keys.create_account(DIRECTORY)
+        yield
+    with pytest.raises(account.OtherKey):
+        account.adopt(s, rsa_key, replace=False, standstill=other_first, transport=fake.transport())
+    assert isinstance(keys.account(DIRECTORY), ec.EllipticCurvePrivateKey)
 
 
 def test_ca_that_asks_for_the_binding_first_is_not_misread(tmp_path, rsa_key):
@@ -1052,6 +1066,42 @@ def test_ca_that_asks_for_the_binding_first_is_not_misread(tmp_path, rsa_key):
     with pytest.raises(AcmeError) as exc:
         account.adopt(settings(tmp_path), rsa_key, replace=False, standstill=nullcontext, transport=fake.transport())
     assert exc.value.type == client.NEEDS_BINDING
+
+
+def test_standstill(tmp_path, monkeypatch):
+    engine = make_engine(f"sqlite:///{tmp_path / 'x.sqlite'}", None)
+    migrate(engine)
+
+    def place():
+        return orders.start(engine, names=("example.org",), directory=DIRECTORY, store="0" * 32, actor="admin")
+
+    def finish(order_id):
+        with engine.connect() as conn:
+            o = orders.get(conn, order_id)
+        orders.end(engine, o, o.started_at, orders.STOPPED)
+    first = place()
+    holder = runs.acquire(engine, name=worker.LOCK)          # the job works on this order: say so
+    with pytest.raises(account.OrderRunning), worker.standstill(engine):
+        pass
+    finish(first)
+    with pytest.raises(account.JobBusy), worker.standstill(engine):
+        pass
+    runs.release(engine, holder, name=worker.LOCK)
+    real, placed = runs.acquire, []
+
+    def late(*a, **kw):
+        placed.append(place())                               # a click just before the lock
+        return real(*a, **kw)
+    with monkeypatch.context() as m:
+        m.setattr(worker.runs, "acquire", late)
+        with pytest.raises(account.OrderRunning), worker.standstill(engine):
+            pass
+    finish(placed[0])
+    with pytest.raises(ZeroDivisionError), worker.standstill(engine):
+        assert runs.acquire(engine, name=worker.LOCK) is None
+        raise ZeroDivisionError
+    with worker.standstill(engine):                          # given back each time
+        pass
 
 
 class Stdin(io.TextIOWrapper):
@@ -1092,7 +1142,7 @@ def test_command_import_account(run, monkeypatch, tmp_path, rsa_key, caplog):
     orders.end(engine, o, o.started_at, orders.STOPPED)
     holder = runs.acquire(engine, name=worker.LOCK)          # the background job is at work
     code, _out, err = give(pem(other), "--replace")
-    assert code == 1 and "an order is running" in err
+    assert code == 1 and "background job is at work" in err
     runs.release(engine, holder, name=worker.LOCK)
     code, out, err = give(pem(other), "--replace")
     assert (code, err) == (0, "") and "old key is kept" in out

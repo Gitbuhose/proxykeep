@@ -50,8 +50,11 @@ class OtherKey(RuntimeError):
 
 
 class OrderRunning(RuntimeError):
-    """An order belongs to the account that placed it: it could not go on with another one.
-    Also raised while the background job works on one."""
+    """An order belongs to the account that placed it: it could not go on with another one."""
+
+
+class JobBusy(RuntimeError):
+    """The background job is at work, or was stopped in the middle of it a moment ago."""
 
 
 @dataclass(frozen=True)
@@ -99,21 +102,29 @@ def register(settings: Settings, *, accept_terms: bool, transport: httpx.BaseTra
     return account
 
 
+def _refuse_other(keys: KeyStore, directory: str, key: AccountKey, replace: bool) -> bool:
+    """True if `key` is in use here already; raises OtherKey if another one is and must stay."""
+    try:
+        if thumbprint(keys.account(directory)) == thumbprint(key):
+            return True
+    except KeyStoreError as exc:
+        if exc.code == MISSING:
+            return False
+    if not replace:                                        # also one that does not open
+        raise OtherKey
+    return False
+
+
 def adopt(settings: Settings, key: AccountKey, *, replace: bool,
           standstill: Callable[[], AbstractContextManager],
           transport: httpx.BaseTransport | None = None) -> Adopted:
     """Use an account that another client registered. Nothing changes here unless the CA
-    calls it valid. `standstill` raises OrderRunning, or keeps the background job from working
-    on an order while the key changes. Raises OtherKey, NoSuchAccount, OrderRunning, AcmeError
-    or KeyStoreError."""
+    calls it valid. `standstill` raises OrderRunning or JobBusy, or keeps the background job
+    from working on an order while the key changes. Raises OtherKey, NoSuchAccount, OrderRunning,
+    JobBusy, AcmeError or KeyStoreError."""
     keys = store(settings)
     directory = settings.acme_directory
-    try:
-        same = thumbprint(keys.account(directory)) == thumbprint(key)
-    except KeyStoreError as exc:
-        same = None if exc.code == MISSING else False      # one that does not open is kept as well
-    if same is False and not replace:
-        raise OtherKey
+    same = _refuse_other(keys, directory, key, replace)
     with open_client(settings, key, None, transport=transport) as client:
         account = client.find_account(strict=True)
     if account is None:
@@ -121,6 +132,8 @@ def adopt(settings: Settings, key: AccountKey, *, replace: bool,
     if account.status != "valid" or same:
         return Adopted(account.status, None)
     with standstill():
+        if _refuse_other(keys, directory, key, replace):   # again: the CA took its time to answer
+            return Adopted(account.status, None)
         kept = keys.replace_account(directory, key)
         log.info("ACME account at %s taken over from another client", urlsplit(directory).hostname)
         try:

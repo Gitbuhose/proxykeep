@@ -260,6 +260,9 @@ def cmd_acme_import_account(settings: config.Settings, args) -> int:
     except account.OrderRunning:
         return _fail("an order is running, and it belongs to the present account; wait for it or cancel "
                      "it, then try again")
+    except account.JobBusy:
+        return _fail("ProxyKeep's background job is at work; try again in a moment (up to three minutes after a "
+                     "restart)")
     except (KeyStoreError, ProviderError) as exc:
         return _acme_failed(exc)
     if result.status != "valid":

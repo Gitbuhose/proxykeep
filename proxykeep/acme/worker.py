@@ -121,15 +121,18 @@ def _words(problem: client.Problem | None) -> dict:
 
 @contextmanager
 def standstill(engine: Engine) -> Iterator[None]:
-    """No step of any order while this is held; raises OrderRunning if one is under way. An
-    order started meanwhile waits for the end of it."""
-    holder = runs.acquire(engine, name=LOCK)
-    if holder is None:
-        raise account.OrderRunning
-    try:
+    """No step of any order while this is held; raises OrderRunning if one is under way, JobBusy
+    if the job does something else. An order started meanwhile waits for the end of it."""
+    def refuse_running() -> None:
         with engine.connect() as conn:
             if orders.running(conn) is not None:
                 raise account.OrderRunning
+    refuse_running()
+    holder = runs.acquire(engine, name=LOCK)
+    if holder is None:
+        raise account.JobBusy
+    try:
+        refuse_running()                                   # one placed just before the lock was ours
         yield
     finally:
         runs.release(engine, holder, name=LOCK)

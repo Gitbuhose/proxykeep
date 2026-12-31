@@ -216,9 +216,12 @@ class KeyStore:
         try:
             self._create(name, key, replace=kept is not None)
         except KeyStoreError:
-            if kept is not None and path.samefile(path.with_name(kept)):     # nothing was replaced
+            if kept is None:
+                raise
+            if path.samefile(path.with_name(kept)):        # nothing was replaced
                 path.with_name(kept).unlink(missing_ok=True)
-            raise
+                raise
+            log.warning("the new key %s is in place, but the folder could not be synced", path)
         return kept
 
     def create_order(self, order: str) -> rsa.RSAPrivateKey:

@@ -971,7 +971,7 @@ wildcard certificate._
 
 | | What | State |
 |---|---|---|
-| a | ACME client, account with EAB, encrypted keys, `proxykeep acme-register`, lines in `check` | built |
+| a | ACME client, account with EAB, encrypted keys, `proxykeep acme-register`, `proxykeep acme-import-account`, lines in `check` | built |
 | b | DNS building block for the TXT records, IONOS first, `proxykeep acme-dns-test` | built |
 | c | the order as a background job with table, timer and page; the result waits for a click | built |
 | d | the roll-out without a person: upload, probe host, all hosts, SSH targets | |
@@ -1333,8 +1333,8 @@ real setup.
   - The certificate must once be switched to ACME in the CA's customer account (linked to
     the EAB credential); before that every order fails with "No available certificate found
     for the requested domain(s)", although account, names and DNS are right.
-  - Authorisations are reused (no new DNS check) for at least 22 days (2026-12-31: a new
-    order was `ready` at once, the last one was from 2026-12-09).
+  - An order can be `ready` at once, without a new DNS check: 2026-12-31, 22 days after the
+    last one through the same account (2026-11-30 the authorisations showed 7 days).
   - The chain comes as four certificates: leaf, two intermediates (one cross-signed), root.
     The upload already builds the path and leaves the self-signed root out (measured with
     this very file on 2026-12-09).
