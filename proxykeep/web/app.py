@@ -1214,7 +1214,7 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
                    error: str | None = None, name: str | None = None, ticked: set[int] | None = None,
                    status: int = 200) -> HTMLResponse:
         info = longer = action = pushed = None
-        main_ends, ours = None, False
+        main_ends, rolls = None, False
         elsewhere, clicked = False, checked is not None
         if settings.acme_configured:
             try:
@@ -1233,8 +1233,11 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
                 main_ends = inv.main_cert.not_after
                 longer = acme_orders.is_successor(order.not_after, main_ends, datetime.now(UTC))
                 names = set(settings.acme_names)
-                ours = (inv.main_cert.info is not None and bool(set(inv.main_cert.info.names) & names)
-                        and set(order.names) >= names)
+                if settings.acme_rollout and roll is None and not elsewhere and inv.main_cert.info is not None \
+                        and set(inv.main_cert.info.names) & names:
+                    with engine.connect() as conn:       # the same choice as in the background job
+                        first = rollout.newest(conn, order.store, names, main_ends, datetime.now(UTC))
+                    rolls = first is not None and first.id == order.id
             if checked is None and not elsewhere:        # what the upload would say, before anybody clicks
                 try:
                     checked = upload.check("", order.certificate, "", order_key(order), state.trust, inv)
@@ -1255,8 +1258,7 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
             "name": name if name is not None else (upload.default_name(info) if info else ""),
             "wait": settings.acme_dns_wait, "can": order_can(order), "key_left": order.key_left(state.worker.now()),
             "replaced": settings.acme_renew_days > 0, "roll": roll, "rolled": rolled,
-            "rolls": settings.acme_rollout and roll is None and longer and ours and not elsewhere,
-            "renew_days": settings.acme_renew_days,
+            "rolls": rolls, "renew_days": settings.acme_renew_days,
             "ticked": ticked if ticked is not None else {r.id for r in targets if r.push_default}},
             sess=sess, status=status)
 

@@ -133,6 +133,12 @@ def touched(conn: Connection, npm_cert_id: int) -> bool:
                         .limit(1)).first() is not None
 
 
+def newest(conn: Connection, store: str, names: set[str], main_ends: datetime | None, at: datetime) -> Order | None:
+    """The order a roll-out would take: the newest successor. Older ones never get their turn."""
+    return next((o for o in orders.with_certificate(conn) if o.store == store and set(o.names) >= names
+                 and orders.is_successor(o.not_after, main_ends, at)), None)
+
+
 def due(conn: Connection, at: datetime) -> list[tuple[int, str]]:
     """Orders whose roll-out goes on now, each with the folder that holds its key (orders.due)."""
     return [(r.order_id, r.store) for r in conn.execute(
@@ -277,7 +283,7 @@ class Roller:
         with self._engine.connect() as conn:
             o = orders.get(conn, r.order_id)
         if o.status == orders.FETCHED:
-            o = self._upload(o)
+            o = self._upload(r, o)
         if o.status == orders.UPLOADING:
             return Trouble("uploading", soon=True)
         if o.status != orders.UPLOADED or o.npm_cert_id is None:
@@ -285,7 +291,8 @@ class Roller:
         if r.cert_to != o.npm_cert_id:
             r = save(self._engine, r, self._now(), cert_to=o.npm_cert_id, tries=0, error=None, params={})
         trouble, left = self._hosts(r, o)
-        behind = self._targets(r, o) if trouble is None or self._serves(r) else None
+        served = trouble is None or trouble.key == "run" and self._serves(r)     # busy: maybe an undo
+        behind = self._targets(r, o) if served else None
         if trouble is not None:                            # the hosts matter more; both are tried again
             return trouble
         return behind or Trouble("done", {"left": left} if left else {}, final=DONE)
@@ -310,12 +317,13 @@ class Roller:
 
     # --- the certificate ------------------------------------------------------------------
 
-    def _upload(self, o: Order) -> Order:
+    def _upload(self, r: Rollout, o: Order) -> Order:
         inv = self._live()
         checked = self._checked(o, inv)
         with self._engine.connect() as conn:
             keep = bool(sshtargets.all_rows(conn))         # also for those a person sends it to later
         self._beat()
+        save(self._engine, r, self._now())                 # stopped while NPM was read: Gone, no upload
         o, _npm_id, result = into_npm(self._engine, o, checked, inv, open_npm=self._tools.open_npm, actor="",
                                       now=self._now, keep_key=keep)
         if result is not None and not result.ok:
@@ -335,19 +343,22 @@ class Roller:
             return conn.execute(select(run_host.c.id).where(
                 run_host.c.cert_to == r.cert_to, run_host.c.status == runs.OK).limit(1)).first() is not None
 
-    def _last_rows(self, r: Rollout) -> dict[int, str]:
-        """How the last try of each host with the new certificate ended."""
+    def _failed(self, r: Rollout) -> dict[int, int]:
+        """The hosts whose last switch from the old certificate to the new one did not end well, or
+        did not end; the smaller the number, the longer ago."""
         with self._engine.connect() as conn:
-            return {x.npm_host_id: x.status for x in conn.execute(
-                select(run_host.c.npm_host_id, run_host.c.status).where(run_host.c.cert_to == r.cert_to)
+            last = {x.npm_host_id: x for x in conn.execute(
+                select(run_host.c.id, run_host.c.npm_host_id, run_host.c.status)
+                .where(run_host.c.cert_from == r.cert_from, run_host.c.cert_to == r.cert_to)
                 .order_by(run_host.c.id))}
+        return {host: x.id for host, x in last.items() if x.status in (runs.PENDING, runs.ERROR)}
 
     def _put_back(self, r: Rollout, holder: str, inv: Inventory) -> int:
         """Hosts a process left on the new certificate with an nginx error (it ended before it could
         put them back, or that failed): do it now. Returns how many there were."""
-        rows = self._last_rows(r)
+        failed = self._failed(r)
         hosts = [v.host for v in inv.hosts if v.host.certificate_id == r.cert_to and v.host.enabled
-                 and v.host.nginx_online is False and rows.get(v.host.id) in (runs.PENDING, runs.ERROR)]
+                 and v.host.nginx_online is False and v.host.id in failed]
         if hosts:
             with self._tools.open_npm() as npm:
                 for h in hosts:
@@ -420,15 +431,16 @@ class Roller:
         return Trouble("run", {"id": run_id}, progress=done > 0), left
 
     def _steps(self, r: Rollout, plan: switch.Plan, chosen: list[switch.PlanHost], own: set[str]) -> list[switch.Step]:
-        """In the order of every switch, but the hosts earlier tries stopped at come last."""
-        bad = {i for i, status in self._last_rows(r).items() if status in (runs.PENDING, runs.ERROR)}
-        first = [p for p in chosen if p.id not in bad]
-        last = [p for p in chosen if p.id in bad]
-        ordered = switch.ordered_selection(first, plan.target, own)
-        again = switch.ordered_selection(last, plan.target, own)
-        if any(p.probe for p in ordered):                  # one probe host per run
-            again = [replace(p, probe=False) for p in again]
-        return switch.steps_for([*ordered, *again], r.cert_from, r.cert_to)
+        """In the order of every switch, but the hosts earlier tries stopped at come last, the one that
+        was tried last at the very end. If only such a host can be probed, one of them still goes
+        first: no host is switched ahead of the probe."""
+        failed = self._failed(r)
+        first = switch.ordered_selection([p for p in chosen if p.id not in failed], plan.target, own)
+        again = [switch.ordered_selection([p], plan.target, own)[0] for p in
+                 sorted((p for p in chosen if p.id in failed), key=lambda p: (p.own, failed[p.id]))]
+        probe = [] if any(p.probe for p in first) else [p for p in again if p.probe][:1]
+        rest = [replace(p, probe=False) for p in again if p not in probe]
+        return switch.steps_for([*probe, *first, *rest], r.cert_from, r.cert_to)
 
     # --- the SSH targets ------------------------------------------------------------------
 
@@ -441,6 +453,8 @@ class Roller:
         todo = self._open_targets(o)
         if not todo:
             return None
+        with self._engine.connect() as conn:
+            o = orders.get(conn, o.id)                     # somebody may have deleted the key meanwhile
         if not o.has_key or (o.key_until is not None and o.key_until <= self._now()):
             return Trouble("key_gone", {"n": len(todo)}, final=FAILED)
         try:
@@ -457,6 +471,8 @@ class Roller:
             return _problems([problem])
         self._beat()
         save(self._engine, r, self._now())                 # stopped during the switch: the key stays here
+        if self._undone(r):
+            return Trouble("undone", final=STOPPED)
         push_id = sshdeliver.start(self._engine, cert_action_id=o.cert_action_id, name=checked.name,
                                    sha256=_plain(o.sha256), not_after=checked.info.not_after, actor="", targets=todo)
         log.info("push %d of %r to %d SSH target(s) started by itself", push_id, checked.name, len(todo))

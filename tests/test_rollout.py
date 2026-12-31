@@ -278,6 +278,91 @@ def test_no_target_before_a_host_serves_it(targets):
     assert again(t.site, i).status == "done" and t.sent == ["box"]
 
 
+def test_key_deleted_by_hand_during_the_switch(targets):
+    """The click on "delete the key" counts at once, not after the push."""
+    t = targets("box")
+    site = t.site
+    main_ends_in(site, 15)
+    i = automatic(site).id
+
+    def on_put(hid, body):
+        o = site.get(i)
+        if o.key_until > site.at:
+            site.post(f"/orders/{i}/end", page=f"/orders/{i}", what="forget")
+    site.npm.on_put = on_put
+    site.drive(i, "uploaded")
+    r = roll(site, i)
+    assert (r.status, r.error, t.sent) == ("failed", "key_gone", []) and on(site, 26) == LEFT
+
+
+def test_no_target_while_somebody_else_switches(targets):
+    """The lock may be held by the undo of this very switch."""
+    t = targets("nas")
+    t.answer["nas"] = sshpush.Outcome(sshpush.YELLOW, "unreachable")
+    site = t.site
+    i = go(site)
+    t.answer.clear()
+    holder = runs.acquire(site.engine)
+    assert again(site, i).error == "busy" and t.sent == ["nas"]
+    runs.release(site.engine, holder)
+    assert again(site, i).status == "done" and t.sent == ["nas", "nas"]
+
+
+def test_undone_just_before_the_push(targets, monkeypatch):
+    t = targets("box")
+    site, real = t.site, sshpush.load_client_key
+
+    def load(path):
+        if done := all_runs(site):
+            site.post(f"/runs/{done[0].id}/undo", page=f"/runs/{done[0].id}")
+        return real(path)
+    monkeypatch.setattr(sshpush, "load_client_key", load)
+    i = go(site)
+    r = roll(site, i)
+    assert (r.status, r.error, t.sent) == ("stopped", "undone", []) and on(site, 26) == GOOD | LEFT
+
+
+def test_stop_just_before_the_push(targets, monkeypatch):
+    """The push is in the log already, but nothing has gone out: it is closed, not carried out."""
+    t = targets("box")
+    site, real = t.site, sshdeliver.start
+
+    def start(engine, **kw):
+        push_id = real(engine, **kw)
+        rollout.end(engine, roll(site, i), site.at, rollout.STOPPED, "by_hand")
+        return push_id
+    main_ends_in(site, 15)
+    i = automatic(site).id
+    monkeypatch.setattr(sshdeliver, "start", start)
+    site.drive(i, "uploaded")
+    with site.engine.connect() as conn:
+        (push,) = sshdeliver.recent(conn)
+    assert roll(site, i).status == "stopped" and t.sent == [] and push.finished_at is not None
+
+
+def test_key_stays_for_targets_that_are_not_ticked(targets):
+    """A person may still want to send it there."""
+    t = targets()
+    t.add("by-hand", ticked=False)
+    i = go(t.site)
+    assert roll(t.site, i).status == "done" and t.sent == []
+    assert t.site.get(i).key_until > t.site.at + timedelta(days=6) and t.site.keys()
+
+
+def test_hosts_without_a_probe_wait_for_the_probe(targets):
+    """No probe ever succeeds: the disabled host, which cannot be probed, stays where it is, too."""
+    t = targets("box")
+    site = t.site
+    site.npm.hosts = [h for h in site.npm.hosts if h["id"] in (1, 2, 5)]
+    site.npm.hosts[-1]["enabled"] = False
+    site.kw["probe"].error = "timeout"
+    i = go(site)
+    again(site, i, 3)
+    assert on(site, 26) == {1, 2, 5} and t.sent == [] and len(all_runs(site)) == 4
+    site.kw["probe"].error = None
+    assert again(site, i).status == "done" and on(site, 26) == set() and t.sent == ["box"]
+
+
 # --- what can go wrong --------------------------------------------------------------------------
 
 def test_probe_fails_every_time(site):
@@ -313,6 +398,19 @@ def test_one_broken_host_does_not_hold_up_the_others(site):
     site.npm.on_put = None
     site.npm.nginx_fail.clear()
     assert again(site, i).status == "done" and on(site, new) == GOOD
+
+
+def test_two_failed_hosts_take_turns(site):
+    """Host 2 had a bad moment, host 1 is broken for good: 2 must not wait behind 1 for ever."""
+    site.npm.hosts = [h for h in site.npm.hosts if h["id"] in (1, 2)]
+    site.kw["probe"].error = "timeout"
+    i = go(site)
+    again(site, i)
+    assert len(all_runs(site)) == 2 and on(site, 26) == {1, 2}
+    site.kw["probe"].error = None
+    site.npm.nginx_fail[(1, site.get(i).npm_cert_id)] = "answer"
+    again(site, i, 2)
+    assert on(site, 26) == {1}
 
 
 def test_given_up_after_a_month(site):
@@ -490,6 +588,43 @@ def test_host_left_with_an_nginx_error_is_put_back(site):
     assert again(site, i).status == "done" and on(site, 100) == GOOD
 
 
+def test_host_a_process_ended_at_comes_last(site):
+    def dies(request, real):
+        return request.method == "PUT" and request.url.path.endswith("/proxy-hosts/3")
+    i = killed_at(site, dies)
+    assert roll(site, i).status == "done"
+    with site.engine.connect() as conn:
+        last = [h.npm_host_id for h in runs.hosts_of(conn, all_runs(site)[-1].id)]
+    assert len(last) > 1 and last[-1] == 3
+
+
+@pytest.mark.parametrize("cert_from, status", [(26, runs.OK), (27, runs.ERROR)])
+def test_nginx_error_that_is_not_ours_is_left_alone(targets, cert_from, status):
+    """The host went through and broke later, or somebody else moved it there from another certificate."""
+    t = targets("nas")
+    t.answer["nas"] = sshpush.Outcome(sshpush.YELLOW, "unreachable")
+    site = t.site
+    i = go(site)
+    new, host = site.get(i).npm_cert_id, next(h for h in site.npm.hosts if h["id"] == 10)
+    holder = runs.acquire(site.engine)
+    run_id = runs.start(site.engine, kind=runs.SWITCH, cert_from=cert_from, cert_to=new, cert_from_name="a",
+                        cert_to_name="b", actor="admin", hosts_planned=1)
+    row = runs.host_pending(site.engine, run_id, 10, ("x.example.org",), cert_from, new)
+    runs.host_result(site.engine, row, status, nginx_online=False, duration_ms=1)
+    runs.finish(site.engine, run_id, status, done=0)
+    runs.release(site.engine, holder)
+    host["certificate_id"], host["meta"]["nginx_online"] = new, False
+    assert again(site, i).error == "targets" and host["certificate_id"] == new
+
+
+def test_lock_of_the_job_is_renewed_before_every_target(targets, monkeypatch):
+    t, calls = targets("a", "b", "c"), []
+    real = t.site.worker._roller._alive
+    t.site.worker._roller._alive = lambda: (calls.append(len(t.sent)), real())
+    go(t.site)
+    assert t.sent == ["a", "b", "c"] and calls[-3:] == [0, 1, 2]
+
+
 def test_lock_of_the_job_is_renewed_during_the_switch(site, monkeypatch):
     names = []
     real = runs.heartbeat
@@ -579,6 +714,20 @@ def test_stop_during_the_switch(targets):
         assert t.sent == [] and sshdeliver.recent(conn) == []
 
 
+def test_stop_before_the_upload(site):
+    main_ends_in(site, 15)
+    i, real = automatic(site).id, site.worker._roller._load
+
+    def load():
+        if (r := roll(site, i)) and r.running:
+            rollout.end(site.engine, r, site.at, rollout.STOPPED, "by_hand")
+        return real()
+    site.worker._roller._load = load
+    site.drive(i, "fetched")
+    site.worker.tick()
+    assert roll(site, i).status == "stopped" and site.get(i).status == "fetched" and site.npm.uploads == []
+
+
 def test_stop_while_npm_is_read(site):
     """No run is under way yet, so there is none to finish."""
     main_ends_in(site, 15)
@@ -617,6 +766,8 @@ def test_stopped_one_is_not_followed_by_an_older_one(site):
     site.drive(old, "fetched")
     new = site.start()
     site.drive(new, "fetched")
+    assert 'id="order-rolls"' in site.c.get(f"/orders/{new}").text
+    assert 'id="order-rolls"' not in site.c.get(f"/orders/{old}").text
     site.npm.upload_fail = 500
     main_ends_in(site, 15)
     automatic(site)

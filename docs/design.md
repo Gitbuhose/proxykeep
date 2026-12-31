@@ -1082,14 +1082,17 @@ main certificate; in the last three days any gain counts.
 - **After an error** it goes on by itself after 5 minutes, 1 hour, 6 hours, then daily (if only
   something was busy or away, after 1 to 60 minutes). The host a run stopped at comes last in the
   next one: with "stop at the first error" alone, one broken host early in the alphabet would keep
-  all others on the old certificate until it expires. After 30 days it gives up.
+  all others on the old certificate until it expires. If only hosts that failed can be probed, the
+  one whose failure is longest ago goes first: no host is switched ahead of the probe. After 30 days
+  it gives up.
 - **SSH targets** follow as soon as one host was switched and probed; a host that fails does not
   hold them up. If somebody moved the hosts to a third certificate meanwhile, the targets do not get
   this one either. A target that did not confirm is tried again for as long as the key is kept (7
   days after the upload).
 - **A person has the last word:** undoing the run, "Stop the roll-out", throwing the certificate
   away or setting `ACME_ROLLOUT` back ends it for good. A run that is under way is finished; what
-  would come after it (SSH targets) is left out.
+  would come after it (SSH targets) is left out. Deleting the key by hand keeps it from the targets
+  as well, and while somebody else holds the switch lock (maybe the undo) no target is served.
 - **What a person sees:** ProxyKeep sends no messages; the overview says for 30 days how the last
   one went, runs and pushes stand in the log as "by itself".
 - Measured 2026-12-31 against a real NPM 2.17.1: 3 hosts in 2.4 s, 2 s of it the wait before the

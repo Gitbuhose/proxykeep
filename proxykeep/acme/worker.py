@@ -619,11 +619,9 @@ class Worker:
         with it."""
         if self._roller is None or not self._settings.acme_rollout:
             return False
-        main, names = inv.main_cert, set(self._settings.acme_names)
+        main = inv.main_cert
         with self._engine.connect() as conn:
-            o = next((o for o in orders.with_certificate(conn)
-                      if o.store == self._store() and set(o.names) >= names
-                      and orders.is_successor(o.not_after, main.not_after, at)), None)
+            o = rollout.newest(conn, self._store(), set(self._settings.acme_names), main.not_after, at)
             if o is None or rollout.get(conn, o.id) is not None or not (o.status == orders.FETCHED or (
                     o.status == orders.UPLOADED and o.npm_cert_id in inv.certs
                     and at - rollout.uploaded_at(conn, o) >= BY_HAND and not rollout.touched(conn, o.npm_cert_id))):
