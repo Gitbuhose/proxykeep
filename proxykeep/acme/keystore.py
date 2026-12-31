@@ -5,8 +5,9 @@ the ACME account key and the certificate key of a running order.
 They lie under `<DATA_DIR>/acme/` (mode 700, files 600) as PEM, encrypted with
 ACME_KEY_SECRET, which lives outside /data: a copy of /data or of its backup holds no
 usable key. The password of each file is derived from the secret *and the file's name*, so
-a file put in the place of another cannot be read. A key file is never overwritten: a
-key that exists may be bound to an account or to an order already sent.
+a file put in the place of another cannot be read. A key file is never lost: a key that
+exists may be bound to an account or to an order already sent. Only `replace_account` puts
+another one in its place, and it keeps the old file beside it.
 """
 
 from __future__ import annotations
@@ -19,6 +20,7 @@ import os
 import re
 import secrets
 import stat
+from datetime import UTC, datetime
 from pathlib import Path
 
 from cryptography import x509
@@ -170,12 +172,12 @@ class KeyStore:
 
     # --- keys ---------------------------------------------------------------------------
 
-    def _create(self, name: str, key) -> None:
+    def _create(self, name: str, key, *, replace: bool = False) -> None:
         pem = key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
                                 serialization.BestAvailableEncryption(self._password(name)))
-        self._write(self._path(name, ".pem"), pem, name)
+        self._write(self._path(name, ".pem"), pem, name, replace=replace)
 
-    def _load(self, name: str, kind: type):
+    def _load(self, name: str, kind):
         data = self._read(self._path(name, ".pem"), name)
         if b"-----BEGIN ENCRYPTED PRIVATE KEY-----" not in data:
             raise KeyStoreError(UNREADABLE, name)
@@ -192,11 +194,27 @@ class KeyStore:
         self._create(account_name(directory), key)
         return key
 
-    def account(self, directory: str) -> ec.EllipticCurvePrivateKey:
-        key = self._load(account_name(directory), ec.EllipticCurvePrivateKey)
-        if key.curve.name != "secp256r1":
+    def account(self, directory: str) -> jws.AccountKey:
+        key = self._load(account_name(directory), jws.AccountKey)
+        if not jws.usable(key):
             raise KeyStoreError(UNREADABLE, account_name(directory))
         return key
+
+    def replace_account(self, directory: str, key: jws.AccountKey) -> str | None:
+        """Put the key of an account made elsewhere in place. A key that is there stays beside
+        it, encrypted as it was; returns the name of that file (renamed back it works again).
+        A stop in between leaves the old key in place."""
+        name = account_name(directory)
+        path, kept = self._path(name, ".pem"), None
+        try:
+            if path.exists():
+                kept = f"{path.name}.old-{datetime.now(UTC):%Y%m%dT%H%M%S}-{secrets.token_hex(2)}"
+                os.link(path, path.with_name(kept), follow_symlinks=False)
+        except OSError as exc:
+            log.error("cannot keep the old key %s (%s)", path, exc.strerror)
+            raise KeyStoreError(UNWRITABLE, name) from None
+        self._create(name, key, replace=kept is not None)
+        return kept
 
     def create_order(self, order: str) -> rsa.RSAPrivateKey:
         key = rsa.generate_private_key(65537, ORDER_KEY_BITS)
@@ -231,12 +249,12 @@ class KeyStore:
 
     # --- the account's address at the CA (no secret) ------------------------------------
 
-    def save_account_url(self, directory: str, key: ec.EllipticCurvePrivateKey, url: str) -> None:
+    def save_account_url(self, directory: str, key: jws.AccountKey, url: str) -> None:
         name = account_name(directory)
         data = {"directory": directory, "key": jws.thumbprint(key), "url": url}
         self._write(self._path(name, ".json"), json.dumps(data).encode("utf-8"), name, replace=True)
 
-    def account_url(self, directory: str, key: ec.EllipticCurvePrivateKey) -> str | None:
+    def account_url(self, directory: str, key: jws.AccountKey) -> str | None:
         """None if it was never saved, belongs to another key or cannot be used: the CA can
         be asked again. Checked like an address from the CA, as a request goes there."""
         name = account_name(directory)

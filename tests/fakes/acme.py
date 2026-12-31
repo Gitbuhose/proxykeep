@@ -20,7 +20,7 @@ from datetime import UTC, datetime, timedelta
 import httpx
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa
 from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
 
 import certgen
@@ -123,21 +123,25 @@ class FakeAcme:
         body = json.loads(request.content)
         assert set(body) == {"protected", "payload", "signature"}
         head = json.loads(unb64(body["protected"]))
-        assert head["alg"] == "ES256" and head["url"] == str(request.url)
+        assert head["url"] == str(request.url)
         assert ("jwk" in head) != ("kid" in head)
         jwk = head.get("jwk") or next(a["jwk"] for a in self.accounts.values() if a["url"] == head["kid"])
-        numbers = ec.EllipticCurvePublicNumbers(int.from_bytes(unb64(jwk["x"]), "big"),
-                                                int.from_bytes(unb64(jwk["y"]), "big"), ec.SECP256R1())
-        raw = unb64(body["signature"])
-        assert len(raw) == 64
-        numbers.public_key().verify(
-            encode_dss_signature(int.from_bytes(raw[:32], "big"), int.from_bytes(raw[32:], "big")),
-            f"{body['protected']}.{body['payload']}".encode(), ec.ECDSA(hashes.SHA256()))
+        raw, signed = unb64(body["signature"]), f"{body['protected']}.{body['payload']}".encode()
+        if jwk["kty"] == "RSA":
+            assert head["alg"] == "RS256" and set(jwk) == {"e", "kty", "n"}
+            rsa.RSAPublicNumbers(int.from_bytes(unb64(jwk["e"]), "big"), int.from_bytes(unb64(jwk["n"]), "big")) \
+                .public_key().verify(raw, signed, padding.PKCS1v15(), hashes.SHA256())
+        else:
+            assert head["alg"] == "ES256" and len(raw) == 64
+            ec.EllipticCurvePublicNumbers(int.from_bytes(unb64(jwk["x"]), "big"),
+                                          int.from_bytes(unb64(jwk["y"]), "big"), ec.SECP256R1()).public_key().verify(
+                encode_dss_signature(int.from_bytes(raw[:32], "big"), int.from_bytes(raw[32:], "big")),
+                signed, ec.ECDSA(hashes.SHA256()))
         if head["nonce"] not in self.nonces or self.bad_nonces:
             self.bad_nonces = max(0, self.bad_nonces - 1)
             raise Refused(400, "badNonce", "JWS has an invalid anti-replay nonce")
         self.nonces.discard(head["nonce"])
-        thumb = b64(hashlib.sha256(json.dumps({k: jwk[k] for k in ("crv", "kty", "x", "y")},
+        thumb = b64(hashlib.sha256(json.dumps({k: jwk[k] for k in sorted(jwk)},
                                               separators=(",", ":")).encode()).digest())
         return head, json.loads(unb64(body["payload"])) if body["payload"] else None, thumb
 

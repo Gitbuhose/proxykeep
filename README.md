@@ -182,11 +182,26 @@ ACME with external account binding, proves the domain with TXT records in your p
    with its API key, and `ACME_NAMES` (see [Configuration](#configuration); `.env.example` and
    `compose.yaml` have the lines).
 2. Register once, which accepts the CA's terms: `proxykeep acme-register --accept-terms`. Try the
-   DNS provider: `proxykeep acme-dns-test example.org`. `proxykeep check` shows both.
+   DNS provider: `proxykeep acme-dns-test example.org`. `proxykeep check` shows both. If another
+   ACME client got the certificate before, see below instead of registering.
 3. **Orders → Order now.** The page shows each step; the order goes on in the background, also
    after a restart. From 20 days before the main certificate ends one starts by itself.
 4. **Put into NPM**, with a click, and to the ticked SSH targets; then switch the hosts as after an
    upload.
+
+**Another ACME client had the certificate before (certbot, for example).** Some CAs take each
+EAB value for one registration only ("EAB signed with invalid or wrong key"), and give a bought
+certificate only to the account that ordered it first ("No available certificate found for the
+requested domain(s)"). Then let ProxyKeep use that account. It takes the key from stdin,
+certbot's is `accounts/<CA>/directory/<id>/private_key.json` below its configuration folder:
+
+```sh
+docker compose exec -T proxykeep proxykeep acme-import-account < private_key.json
+```
+
+If ProxyKeep has an account at this CA already, add `--replace`; the old key is kept beside the
+new one. The other client goes on working, but do not let both order the same certificate. Whoever
+has the key can order certificates in your name, so do not leave copies of it around.
 
 A bought certificate ordered again in the middle of its period is often only a re-issue with
 the old expiry; the page says so. The new key lies encrypted under `/data/acme` until the

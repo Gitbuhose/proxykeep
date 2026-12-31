@@ -1078,7 +1078,8 @@ NPM. This also answers the open question how the library deals with a finalise t
   name, states `ready` → `processing` → `valid`, a second finalise refused with
   `orderNotReady`, a wrong TXT value (`unauthorized`), a second order `ready` at once because
   its authorisations are reused (such a one needs no challenge). It runs in the CI job
-  `npm-live`. Not measured yet: the same against a commercial CA.
+  `npm-live`. Measured 2026-12-31 at a commercial CA: registration with a P-256 key, the
+  look-up of an account without a binding.
 
 **Account.** `proxykeep acme-register --accept-terms`, once and by hand, because accepting
 the CA's terms is a person's decision; without the switch it prints their address and changes
@@ -1087,6 +1088,23 @@ after the CA's answer, so a stop in between is repaired by running it again: it 
 for the account of the key before it registers one. The saved address is used only together
 with the key it was saved for, and only if it would pass as one from the CA. Another
 `ACME_DIRECTORY` gets a key of its own.
+
+**An account made by another client.** Measured 2026-12-31 at a commercial CA:
+- An external account binding registers one account and no second one ("EAB signed with
+  invalid or wrong key", from certbot as well); the provider's help says so too.
+- A bought certificate that was once ordered through another account stays with that account:
+  a new account of the same customer gets "No available certificate found for the requested
+  domain(s)" at the order, while the old one gets the same order accepted, at the same time
+  and months before the expiry. The customer's pages offered no way to move it.
+
+So `proxykeep acme-import-account` uses the account the other client registered. The key comes
+from stdin only (certbot's `private_key.json`, a JWK, or PEM; RSA 2048 to 4096 or EC P-256),
+never as an argument or a file name. ProxyKeep asks the CA for the account of the key first and
+changes nothing unless it is valid. A key that is here already is replaced only with
+`--replace`, never while an order runs (an order belongs to its account), and stays beside the
+new one as `<name>.old-<time>`, encrypted as before; renamed back it works again. Both clients
+then use the account; the other one keeps working. Not chosen: changing the account's key
+(RFC 8555 7.3.5), which works at Pebble but locks the other client out.
 
 **Keys (decided 2026-12-09).** Two private keys must outlive a request, which the rule
 "keys only in memory" of stages 2 and 3b does not allow:
@@ -1099,8 +1117,9 @@ Both are stored as files under `/data/acme/` (mode 600, PEM encrypted with a key
 `/data` or of its backup holds no usable key; not derived from `APP_SECRET`, which without
 configuration lives in `/data` itself). The password of each file comes from the secret *and
 the file's name* (HMAC-SHA256), so a file put in the place of another does not open. A key
-file is never overwritten: written beside its place, synced, then linked to its name (the
-file system of `/data` must know hard links). Links (also in place of the folder) and
+file is never lost: written beside its place, synced, then linked to its name, which fails if
+the name is taken (the file system of `/data` must know hard links); only the import of an
+account replaces one, and keeps the old file. Links (also in place of the folder) and
 anything but plain files are refused. The order key is RSA with 2048 bits, which the measured
 CA and every SSH receiver take. Never in the database (MySQL may run on another host), never
 in a log or an answer. The certificate key is deleted once the certificate is in NPM (with
@@ -1109,8 +1128,8 @@ when the order failed or was given up; NPM keeps its own copy anyway. Without
 `ACME_KEY_SECRET` stage 4 stays off.
 
 **Credentials.** EAB key id and HMAC only for the registration, as secrets (`*_FILE`); the
-DNS provider's API key as a secret. The EAB values can be removed after the registration. A
-separate EAB credential for ProxyKeep is recommended (not shared with another client).
+DNS provider's API key as a secret. The EAB values can be removed after the registration.
+ProxyKeep needs an EAB credential of its own, or the account of the client that used it.
 
 **Other tools.** ProxyKeep's switch lock does not reach other tools that change NPM's
 hosts. An automatic roll-out must not run while somebody switches certificates elsewhere;
@@ -1313,7 +1332,8 @@ real setup.
   - The certificate must once be switched to ACME in the CA's customer account (linked to
     the EAB credential); before that every order fails with "No available certificate found
     for the requested domain(s)", although account, names and DNS are right.
-  - Authorisations stay valid for 7 days and are reused (no new DNS check).
+  - Authorisations are reused (no new DNS check) for at least 22 days (2026-12-31: a new
+    order was `ready` at once, the last one was from 2026-12-09).
   - The chain comes as four certificates: leaf, two intermediates (one cross-signed), root.
     The upload already builds the path and leaves the self-signed root out (measured with
     this very file on 2026-12-09).

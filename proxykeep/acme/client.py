@@ -31,7 +31,6 @@ from email.utils import parsedate_to_datetime
 from urllib.parse import urlsplit
 
 import httpx
-from cryptography.hazmat.primitives.asymmetric import ec
 
 from proxykeep.acme import jws
 from proxykeep.certs import pem_blocks
@@ -217,7 +216,7 @@ class AcmeClient:
     """`account` is the account's URL at the CA, None before the registration. Without a key
     only the directory can be read (`use_key` hands it in later)."""
 
-    def __init__(self, directory_url: str, key: ec.EllipticCurvePrivateKey | None, account: str | None = None, *,
+    def __init__(self, directory_url: str, key: jws.AccountKey | None, account: str | None = None, *,
                  verify: bool | ssl.SSLContext = True, timeout: float | httpx.Timeout = WRITE_TIMEOUT,
                  transport: httpx.BaseTransport | None = None):
         self._directory_url, self._key, self.account = directory_url, key, account
@@ -225,7 +224,7 @@ class AcmeClient:
         self._nonce: str | None = None
         self._http = make_client("", verify=verify, timeout=timeout, transport=transport)
 
-    def use_key(self, key: ec.EllipticCurvePrivateKey) -> None:
+    def use_key(self, key: jws.AccountKey) -> None:
         self._key, self.account = key, None
 
     def __enter__(self) -> AcmeClient:

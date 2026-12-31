@@ -3,6 +3,8 @@
 every signature; the same steps run against a real test CA in tests_live/test_acme_live.py."""
 
 import base64
+import hashlib
+import io
 import json
 import logging
 import os
@@ -15,12 +17,13 @@ import httpx
 import pytest
 from cryptography import x509
 from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.asymmetric import ec, ed25519, rsa
 
 from proxykeep import certs, cli, config, providers
-from proxykeep.acme import account, client, jws, keystore
+from proxykeep.acme import account, client, jws, keystore, orders
 from proxykeep.acme.client import AcmeClient, AcmeError
 from proxykeep.acme.keystore import KeyStore, KeyStoreError
+from proxykeep.db.engine import make_engine
 
 from fakes.acme import BASE, DIRECTORY, KID, MAC, FakeAcme
 
@@ -795,3 +798,227 @@ def test_address_file_holds_no_secret(tmp_path):
     _fake, _keys, _c = registered(tmp_path)
     data = json.loads(next(Path(tmp_path, "acme").glob("*.json")).read_text())
     assert data == {"directory": DIRECTORY, "key": jws.thumbprint(_keys.account(DIRECTORY)), "url": f"{BASE}/account/0"}
+
+
+# --- an account made by another client ------------------------------------------------------------
+
+@pytest.fixture(scope="module")
+def rsa_key():
+    return rsa.generate_private_key(65537, 2048)
+
+
+def jwk_text(key, **change) -> bytes:
+    """As certbot writes `private_key.json`."""
+    n = key.private_numbers()
+    if isinstance(n, rsa.RSAPrivateNumbers):
+        pub = n.public_numbers
+        data = {"kty": "RSA", "n": pub.n, "e": pub.e, "d": n.d, "p": n.p, "q": n.q, "dp": n.dmp1, "dq": n.dmq1,
+                "qi": n.iqmp}
+    else:
+        data = {"kty": "EC", "crv": "P-256", "x": n.public_numbers.x, "y": n.public_numbers.y, "d": n.private_value}
+    data = {k: jws.b64(v.to_bytes((v.bit_length() + 7) // 8, "big")) if isinstance(v, int) else v
+            for k, v in data.items()}
+    return json.dumps({k: v for k, v in {**data, **change}.items() if v is not None}).encode()
+
+
+def pem(key, password=None) -> bytes:
+    lock = serialization.BestAvailableEncryption(password) if password else serialization.NoEncryption()
+    return key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, lock)
+
+
+def elsewhere(fake, key) -> str:
+    """Another client registers `key`; returns the account's address."""
+    c = AcmeClient(DIRECTORY, key, transport=fake.transport())
+    return c.register(email=None, eab=(KID, MAC)).url
+
+
+def test_thumbprint_of_an_rsa_key(rsa_key):
+    """RFC 7638: SHA-256 over e, kty and n in this order, the numbers without a zero in front."""
+    text = json.loads(jwk_text(rsa_key))
+    plain = f'{{"e":"AQAB","kty":"RSA","n":"{text["n"]}"}}'
+    assert jws.thumbprint(rsa_key) == jws.b64(hashlib.sha256(plain.encode()).digest())
+    assert len(base64.urlsafe_b64decode(text["n"] + "==")) == 256
+
+
+@pytest.mark.parametrize("form", ["jwk", "jwk without crt", "pem", "blanks"])
+def test_key_of_another_client_is_read(rsa_key, form):
+    text = {"jwk": jwk_text(rsa_key), "jwk without crt": jwk_text(rsa_key, dp=None, dq=None, qi=None),
+            "pem": pem(rsa_key), "blanks": b"\n " + jwk_text(rsa_key) + b"\r\n"}[form]
+    assert jws.read_key(text).private_numbers() == rsa_key.private_numbers()
+
+
+def test_ec_key_of_another_client_is_read():
+    key = ec.generate_private_key(ec.SECP256R1())
+    assert jws.thumbprint(jws.read_key(jwk_text(key))) == jws.thumbprint(jws.read_key(pem(key))) == jws.thumbprint(key)
+
+
+def test_text_that_is_no_account_key(rsa_key, caplog):
+    other = rsa.generate_private_key(65537, 2048).private_numbers()
+    short = rsa.generate_private_key(65537, 1024)
+    curve = ec.generate_private_key(ec.SECP384R1())
+    cases = [
+        (b"", "no_key"), (b"{", "no_key"), (b"{}", "kind"), (b"[1]", "no_key"), (b"\xff\xfe", "no_key"),
+        (b"{" + b" " * 20000 + b"}", "no_key"), (b'{"a":' * 3000, "no_key"),
+        (jwk_text(rsa_key, d=None, p=None, q=None), "no_key"),                # the public half only
+        (jwk_text(rsa_key, d=17), "no_key"), (jwk_text(rsa_key, d="***"), "no_key"),
+        (jwk_text(rsa_key, p=""), "no_key"), (jwk_text(rsa_key, p="AA"), "no_key"),
+        (jwk_text(rsa_key, p="AQ"), "no_key"),
+        (jwk_text(rsa_key, p=jws.b64(other.p.to_bytes(128, "big"))), "no_key"),
+        (jwk_text(rsa_key, kty="oct"), "kind"), (jwk_text(short), "kind"), (pem(short), "kind"), (pem(curve), "kind"),
+        (pem(rsa_key, b"geheim"), "encrypted"),
+        (pem(ed25519.Ed25519PrivateKey.generate()), "kind"),
+        (rsa_key.public_key().public_bytes(serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo),
+         "no_key"),
+    ]
+    for text, code in cases:
+        with pytest.raises(jws.KeyTextError) as exc:
+            jws.read_key(text)
+        assert exc.value.code == code, text[:60]
+        assert str(exc.value) == code and exc.value.__cause__ is None and exc.value.__suppress_context__ is (
+            exc.value.__context__ is not None)
+
+
+def test_an_ec_key_that_does_not_belong_together_is_none():
+    a, b = ec.generate_private_key(ec.SECP256R1()), ec.generate_private_key(ec.SECP256R1())
+    d = jws.b64(b.private_numbers().private_value.to_bytes(32, "big"))
+    with pytest.raises(jws.KeyTextError):
+        jws.read_key(jwk_text(a, d=d))
+
+
+def test_order_with_an_rsa_account(tmp_path, rsa_key):
+    fake = FakeAcme()
+    url = elsewhere(fake, rsa_key)
+    s = settings(tmp_path)
+    got = account.adopt(s, rsa_key, replace=False, busy=lambda: False, transport=fake.transport())
+    assert got == account.Adopted("valid", None)
+    keys = account.store(s)
+    key = keys.account(DIRECTORY)
+    assert keys.account_url(DIRECTORY, key) == url and jws.thumbprint(key) == jws.thumbprint(rsa_key)
+    assert b"ENCRYPTED" in next(Path(tmp_path, "acme").glob("*.pem")).read_bytes()
+    c = account.open_client(s, key, url, transport=fake.transport())
+    assert ready_order(fake, c).status == client.READY
+    assert [x.state for x in account.check(s, transport=fake.transport())] == ["ok", "ok"]
+
+
+def test_adopt_keeps_the_old_key(tmp_path, rsa_key):
+    fake, keys, _c = registered(tmp_path)
+    old, s = keys.account(DIRECTORY), settings(tmp_path)
+    file = next(Path(tmp_path, "acme").glob("*.pem"))
+    before = file.read_bytes()
+    url = elsewhere(fake, rsa_key)
+    with pytest.raises(account.OtherKey):
+        account.adopt(s, rsa_key, replace=False, busy=lambda: False, transport=fake.transport())
+    with pytest.raises(account.OrderRunning):
+        account.adopt(s, rsa_key, replace=True, busy=lambda: True, transport=fake.transport())
+    assert file.read_bytes() == before and len(list(file.parent.iterdir())) == 2
+    got = account.adopt(s, rsa_key, replace=True, busy=lambda: False, transport=fake.transport())
+    kept = file.with_name(got.kept)
+    assert kept.read_bytes() == before and stat.S_IMODE(kept.stat().st_mode) == 0o600
+    key = keys.account(DIRECTORY)
+    assert jws.thumbprint(key) == jws.thumbprint(rsa_key) and keys.account_url(DIRECTORY, key) == url
+    kept.replace(file)                                       # and back again
+    assert jws.thumbprint(keys.account(DIRECTORY)) == jws.thumbprint(old)
+    assert keys.account_url(DIRECTORY, old) is None          # the address of the other one is not used
+
+
+def test_adopt_only_what_the_ca_calls_valid(tmp_path, rsa_key):
+    fake, keys, _c = registered(tmp_path)
+    s, folder = settings(tmp_path), Path(tmp_path, "acme")
+    before = {p.name: p.read_bytes() for p in folder.iterdir()}
+    with pytest.raises(account.NoSuchAccount):
+        account.adopt(s, rsa_key, replace=True, busy=lambda: False, transport=fake.transport())
+    elsewhere(fake, rsa_key)
+    fake.accounts[jws.thumbprint(rsa_key)]["status"] = "deactivated"
+    got = account.adopt(s, rsa_key, replace=True, busy=lambda: False, transport=fake.transport())
+    assert got == account.Adopted("deactivated", None)
+    assert {p.name: p.read_bytes() for p in folder.iterdir()} == before
+
+
+def test_adopt_the_key_that_is_there(tmp_path):
+    """Also while an order runs: nothing changes."""
+    fake, keys, _c = registered(tmp_path)
+    key = keys.account(DIRECTORY)
+    got = account.adopt(settings(tmp_path), key, replace=False, busy=lambda: True, transport=fake.transport())
+    assert got == account.Adopted("valid", None) and len(list(Path(tmp_path, "acme").iterdir())) == 2
+
+
+def test_adopt_over_a_key_that_does_not_open(tmp_path, rsa_key):
+    fake, _keys, _c = registered(tmp_path)
+    elsewhere(fake, rsa_key)
+    s = settings(tmp_path, ACME_KEY_SECRET="z" * 40)
+    with pytest.raises(account.OtherKey):
+        account.adopt(s, rsa_key, replace=False, busy=lambda: False, transport=fake.transport())
+    assert account.adopt(s, rsa_key, replace=True, busy=lambda: False, transport=fake.transport()).kept
+
+
+def test_replaced_key_that_cannot_be_kept_stays(tmp_path, rsa_key, monkeypatch):
+    fake, keys, _c = registered(tmp_path)
+    old = jws.thumbprint(keys.account(DIRECTORY))
+    elsewhere(fake, rsa_key)
+
+    def no(*_a, **_kw):
+        raise OSError(28, "No space left on device")
+    monkeypatch.setattr(keystore.os, "link", no)
+    with pytest.raises(KeyStoreError) as exc:
+        account.adopt(settings(tmp_path), rsa_key, replace=True, busy=lambda: False, transport=fake.transport())
+    assert exc.value.code == keystore.UNWRITABLE and jws.thumbprint(keys.account(DIRECTORY)) == old
+
+
+class Stdin(io.TextIOWrapper):
+    def __init__(self, data: bytes, tty=False):
+        super().__init__(io.BytesIO(data))
+        self.tty = tty
+
+    def isatty(self):
+        return self.tty
+
+
+def test_command_import_account(run, monkeypatch, tmp_path, rsa_key, caplog):
+    caplog.set_level(logging.DEBUG)
+    text = jwk_text(rsa_key)
+
+    def give(data, *args):
+        monkeypatch.setattr("sys.stdin", Stdin(data))
+        return run("acme-import-account", *args)
+    code, _out, err = give(b"nothing")
+    assert code == 1 and "no private key" in err and run.fake.calls == []
+    code, _out, err = give(text)
+    assert code == 1 and "knows no account for this key" in err and not list(tmp_path.glob("acme/*.pem"))
+    elsewhere(run.fake, rsa_key)
+    code, out, err = give(text)
+    assert (code, err) == (0, "") and "in use, status valid" in out and "kept" not in out
+    code, out, err = run("check")
+    assert code == 0 and "OK       acme account      Account valid" in out
+    other = ec.generate_private_key(ec.SECP256R1())
+    elsewhere(run.fake, other)
+    code, _out, err = give(pem(other))
+    assert code == 1 and "--replace" in err
+    engine = make_engine(f"sqlite:///{next(tmp_path.glob('*.sqlite'))}", None)
+    running = orders.start(engine, names=("example.org",), directory=DIRECTORY, store="0" * 32, actor="admin")
+    code, _out, err = give(pem(other), "--replace")
+    assert code == 1 and "an order is running" in err
+    with engine.connect() as conn:
+        o = orders.get(conn, running)
+    orders.end(engine, o, o.started_at, orders.STOPPED)
+    code, out, err = give(pem(other), "--replace")
+    assert (code, err) == (0, "") and "old key is kept" in out
+    run.fake.accounts[jws.thumbprint(rsa_key)]["status"] = "deactivated"
+    code, _out, err = give(text, "--replace")
+    assert code == 1 and "deactivated" in err
+    secret = json.loads(text)["d"]
+    assert "PRIVATE KEY" not in caplog.text and secret not in caplog.text + out + err
+
+
+def test_command_import_account_from_a_terminal(run, monkeypatch, rsa_key):
+    elsewhere(run.fake, rsa_key)
+    monkeypatch.setattr("sys.stdin", Stdin(b"", tty=True))
+    monkeypatch.setattr(cli.getpass, "getpass", lambda prompt: jwk_text(rsa_key).decode())
+    assert run("acme-import-account")[0] == 0
+
+
+def test_register_hints_at_a_binding_used_before(run, monkeypatch):
+    monkeypatch.setenv("ACME_EAB_KID", "kid-2")
+    assert "one registration only" in run("acme-register", "--accept-terms")[2]
+    run.fake.binding_first = False
+    run.fake.hook = lambda method, _path: httpx.Response(500) if method == "POST" else None
+    assert "one registration only" not in run("acme-register", "--accept-terms")[2]

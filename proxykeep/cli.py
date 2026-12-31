@@ -12,6 +12,7 @@ Commands:
     check          run the connection test against NPM, the DNS provider and the ACME CA
     acme-dns-test  add two TXT records at _acme-challenge.<name>, look them up, delete them again
     acme-register  create the account at the ACME CA (once; needs --accept-terms)
+    acme-import-account  use the account another ACME client registered (its key from stdin)
     healthcheck    exit 0 if the web application answers on LISTEN_PORT, over HTTPS when TLS is on
     version        print the version
 """
@@ -178,36 +179,96 @@ def cmd_check(settings: config.Settings, _args) -> int:
     return 1 if failed else 0
 
 
+def _fail(text: str) -> int:
+    print(f"error: {text}", file=sys.stderr)
+    return 1
+
+
+def _acme_failed(exc: Exception) -> int:
+    from proxykeep.acme.keystore import KeyStoreError
+    from proxykeep.web.i18n import Translator
+    if isinstance(exc, KeyStoreError):
+        return _fail(Translator().t("en", f"detail.acme.key_{exc.code}"))
+    problem = getattr(exc, "problem", None)
+    if problem is not None:
+        return _fail(f"the CA refused ({problem.type or 'no type'}): {problem.detail}")
+    return _fail(Translator().t("en", f"err.{exc.kind}", status=exc.status or ""))
+
+
 def cmd_acme_register(settings: config.Settings, args) -> int:
     from proxykeep.acme import account
     from proxykeep.acme.keystore import KeyStoreError
     from proxykeep.providers import ProviderError
-    from proxykeep.web.i18n import Translator
     if not settings.acme_configured:
         raise config.ConfigError("set ACME_DIRECTORY and ACME_KEY_SECRET first")
-
-    def fail(text: str) -> int:
-        print(f"error: {text}", file=sys.stderr)
-        return 1
-
     try:
         result = account.register(settings, accept_terms=args.accept_terms)
     except account.TermsNotAccepted as exc:
-        return fail(f"the CA asks to accept its terms ({exc.terms or 'it names no address for them'}); "
-                    "read them, then run this again with --accept-terms")
+        return _fail(f"the CA asks to accept its terms ({exc.terms or 'it names no address for them'}); "
+                     "read them, then run this again with --accept-terms")
     except account.BindingMissing:
-        return fail("this CA wants an external account binding: set ACME_EAB_KID and ACME_EAB_HMAC")
-    except KeyStoreError as exc:
-        return fail(Translator().t("en", f"detail.acme.key_{exc.code}"))
-    except ProviderError as exc:
-        problem = getattr(exc, "problem", None)
-        if problem is not None:
-            return fail(f"the CA refused ({problem.type or 'no type'}): {problem.detail}")
-        return fail(Translator().t("en", f"err.{exc.kind}", status=exc.status or ""))
+        return _fail("this CA wants an external account binding: set ACME_EAB_KID and ACME_EAB_HMAC")
+    except (KeyStoreError, ProviderError) as exc:
+        code = _acme_failed(exc)
+        if settings.acme_eab_kid and getattr(exc, "type", None) == "unauthorized":
+            print("note: some CAs take each external account binding for one registration only; if another ACME "
+                  "client used this one, create a new one or take its account over with acme-import-account",
+                  file=sys.stderr)
+        return code
     print(f"ACME account {'created' if result.created else 'exists already'}, status {result.status}")
     if settings.acme_eab_kid and result.status == "valid":
         print("ACME_EAB_KID and ACME_EAB_HMAC are no longer needed; remove them from the configuration")
     return 0 if result.status == "valid" else 1
+
+
+KEY_TEXT = {
+    "no_key": "this is no private key (a JWK like certbot's private_key.json, or PEM)",
+    "encrypted": "the key has a password; ProxyKeep needs it without one",
+    "kind": "an account key must be RSA with 2048 to 4096 bits or EC P-256",
+}
+
+
+def cmd_acme_import_account(settings: config.Settings, args) -> int:
+    """The key comes from stdin only: an argument would show up in the process list and the
+    shell's history, a file would lie around."""
+    from proxykeep.acme import account, jws, orders
+    from proxykeep.acme.keystore import KeyStoreError
+    from proxykeep.db import migrate
+    from proxykeep.providers import ProviderError
+    if not settings.acme_configured:
+        raise config.ConfigError("set ACME_DIRECTORY and ACME_KEY_SECRET first")
+    if sys.stdin.isatty():
+        text = getpass.getpass("Account key (JWK, one line): ").encode("utf-8", "replace")
+    else:
+        text = sys.stdin.buffer.read(jws.MAX_KEY_TEXT + 1)
+    try:
+        key = jws.read_key(text)
+    except jws.KeyTextError as exc:
+        return _fail(KEY_TEXT[exc.code])
+    engine = _engine(settings)
+    migrate.ensure(engine, settings.db_migrate)
+
+    def busy() -> bool:
+        with engine.connect() as conn:
+            return orders.running(conn) is not None
+
+    try:
+        result = account.adopt(settings, key, replace=args.replace, busy=busy)
+    except account.OtherKey:
+        return _fail("ProxyKeep has an account key for this CA already; run this again with --replace to use the "
+                     "new one (the old key is kept beside it)")
+    except account.NoSuchAccount:
+        return _fail("the CA knows no account for this key; nothing was changed")
+    except account.OrderRunning:
+        return _fail("an order is running, and it belongs to the present account; wait for it or cancel it first")
+    except (KeyStoreError, ProviderError) as exc:
+        return _acme_failed(exc)
+    if result.status != "valid":
+        return _fail(f"the CA has closed this account ({result.status}); nothing was changed")
+    print(f"ACME account in use, status {result.status}")
+    if result.kept:
+        print(f"the old key is kept, encrypted, as acme/{result.kept}")
+    return 0
 
 
 def cmd_acme_dns_test(settings: config.Settings, args) -> int:
@@ -239,7 +300,7 @@ def cmd_acme_dns_test(settings: config.Settings, args) -> int:
 COMMANDS = {
     "serve": cmd_serve, "migrate": cmd_migrate, "db-status": cmd_db_status, "hash-password": cmd_hash_password,
     "set-password": cmd_set_password, "check": cmd_check, "acme-register": cmd_acme_register,
-    "acme-dns-test": cmd_acme_dns_test,
+    "acme-dns-test": cmd_acme_dns_test, "acme-import-account": cmd_acme_import_account,
 }
 
 
@@ -281,6 +342,8 @@ def main(argv: list[str] | None = None) -> int:
     sp.add_argument("--user", help="account name (default: ADMIN_USER)")
     ar = sub.add_parser("acme-register")
     ar.add_argument("--accept-terms", action="store_true", help="you have read and accept the terms of the CA")
+    im = sub.add_parser("acme-import-account")
+    im.add_argument("--replace", action="store_true", help="use it instead of the account key that is here already")
     dt = sub.add_parser("acme-dns-test")
     dt.add_argument("name", help="a domain name in a zone of ACME_DNS_PROVIDER, e.g. example.org")
     args = parser.parse_args(argv)

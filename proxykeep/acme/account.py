@@ -1,21 +1,28 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """The ACME account of this installation: registered once by hand (`proxykeep
-acme-register --accept-terms`), read by `proxykeep check`.
+acme-register --accept-terms`) or taken over from another ACME client (`proxykeep
+acme-import-account`), read by `proxykeep check`.
 
 The order of the steps matters: the key is on the disk before the CA hears of it, and the
 account's address is saved after the CA's answer. A stop in between loses nothing – the
 next run finds the key and asks the CA for its account before it registers one.
+
+Why take one over: a CA may tie a bought certificate to the account that ordered it first
+(measured), and an external account binding may register only one account. Another account of
+the same customer then gets no certificate.
 """
 
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
+from dataclasses import dataclass
 from urllib.parse import urlsplit
 
 import httpx
 
 from proxykeep.acme.client import AcmeClient, AcmeError
-from proxykeep.acme.jws import mac_key
+from proxykeep.acme.jws import AccountKey, mac_key, thumbprint
 from proxykeep.acme.keystore import MISSING, KeyStore, KeyStoreError
 from proxykeep.config import Settings, verify_context
 from proxykeep.providers import READ_TIMEOUT, WRITE_TIMEOUT, Check, ProviderError
@@ -31,6 +38,24 @@ class TermsNotAccepted(RuntimeError):
 
 class BindingMissing(RuntimeError):
     """The CA wants an external account binding and none is configured."""
+
+
+class NoSuchAccount(RuntimeError):
+    """The CA knows no account for this key."""
+
+
+class OtherKey(RuntimeError):
+    """Another account key is in use here and was not to be replaced."""
+
+
+class OrderRunning(RuntimeError):
+    """An order belongs to the account that placed it: it could not go on with another one."""
+
+
+@dataclass(frozen=True)
+class Adopted:
+    status: str
+    kept: str | None          # file with the key that was here before
 
 
 def store(settings: Settings) -> KeyStore:
@@ -70,6 +95,33 @@ def register(settings: Settings, *, accept_terms: bool, transport: httpx.BaseTra
             log.info("ACME account registered at %s", urlsplit(directory).hostname)
     keys.save_account_url(directory, key, account.url)
     return account
+
+
+def adopt(settings: Settings, key: AccountKey, *, replace: bool, busy: Callable[[], bool],
+          transport: httpx.BaseTransport | None = None) -> Adopted:
+    """Use an account that another client registered. Nothing changes here unless the CA
+    calls it valid. Raises OtherKey, NoSuchAccount, OrderRunning, AcmeError or KeyStoreError."""
+    keys = store(settings)
+    directory = settings.acme_directory
+    try:
+        same = thumbprint(keys.account(directory)) == thumbprint(key)
+    except KeyStoreError as exc:
+        same = None if exc.code == MISSING else False      # one that does not open is kept as well
+    if same is False and not replace:
+        raise OtherKey
+    with open_client(settings, key, None, transport=transport) as client:
+        account = client.find_account()
+    if account is None:
+        raise NoSuchAccount
+    kept = None
+    if account.status == "valid":
+        if not same:
+            if busy():                                     # looked up last, right before the change
+                raise OrderRunning
+            kept = keys.replace_account(directory, key)
+            log.info("ACME account at %s taken over from another client", urlsplit(directory).hostname)
+        keys.save_account_url(directory, key, account.url)
+    return Adopted(account.status, kept)
 
 
 def check(settings: Settings, transport: httpx.BaseTransport | None = None) -> list[Check]:

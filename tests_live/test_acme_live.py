@@ -22,13 +22,13 @@ import httpx
 import pytest
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.asymmetric import ec, rsa
 from cryptography.x509.oid import NameOID
 
 from proxykeep import certcheck, certs, config
 from proxykeep.acme import account, keystore, orders
 from proxykeep.acme.client import READY, VALID, AcmeClient, AcmeError, dns_name
-from proxykeep.acme.jws import b64, mac_key
+from proxykeep.acme.jws import b64, mac_key, thumbprint
 from proxykeep.acme.worker import Worker
 from proxykeep.db.engine import make_engine
 from proxykeep.db.migrate import migrate
@@ -178,6 +178,32 @@ def test_wrong_binding_is_refused(pebble):
 def test_unknown_account_is_none(pebble):
     with AcmeClient(pebble.url, ec.generate_private_key(ec.SECP256R1()), verify=trust(pebble)) as client:
         assert client.find_account() is None
+
+
+def test_account_of_another_client(settings, pebble):
+    """Registered elsewhere with an RSA key: found by the key alone, without a binding, used for
+    an order, and the other client keeps its access."""
+    key = rsa.generate_private_key(65537, 2048)
+    with AcmeClient(pebble.url, key, verify=trust(pebble)) as other:
+        url = other.register(email=None, eab=(KID, mac_key(HMAC))).url
+    account.register(settings, accept_terms=True)                 # the account that is no use
+    got = account.adopt(settings, key, replace=True, busy=lambda: False)
+    keys = account.store(settings)
+    mine = keys.account(pebble.url)
+    assert got.kept and thumbprint(mine) == thumbprint(key) and keys.account_url(pebble.url, mine) == url
+    with account.open_client(settings, mine, url) as client:
+        order = client.new_order(("rsa.example.org",))
+        auth = client.authorisation(order.authorisations[0])
+        pebble.txt("_acme-challenge.rsa.example.org", client.dns_value(auth.dns))
+        client.answer(auth.dns)
+        for _ in range(60):
+            order = client.order(order.url)
+            if order.status != "pending":
+                break
+            time.sleep(0.5)
+        assert order.status == READY
+    with AcmeClient(pebble.url, key, url, verify=trust(pebble)) as other:
+        assert other.read_account().status == "valid"
 
 
 def test_wildcard_and_base_name_from_order_to_chain(settings, pebble):
