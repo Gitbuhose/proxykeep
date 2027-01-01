@@ -187,13 +187,13 @@ ACME with external account binding, proves the domain with TXT records in your p
    same on the command line: `proxykeep acme-register --accept-terms` (EAB values from
    `ACME_EAB_KID` and `ACME_EAB_HMAC`), `proxykeep acme-dns-test example.org`, `proxykeep check`.
 3. **Orders → Order now.** The page shows each step; the order goes on in the background, also
-   after a restart. From 20 days before the main certificate ends one starts by itself.
+   after a restart. From 20 days before the certificate in use ends one starts by itself.
 4. **Put into NPM**, with a click, and to the ticked SSH targets; then switch the hosts as after an
    upload.
 
-**Without a click:** with `ACME_ROLLOUT=auto` ProxyKeep does step 4 by itself once the main
-certificate ends within `ACME_RENEW_DAYS`: into NPM, all proxy hosts of the main certificate (one
-first, with the TLS probe), then the SSH targets that are ticked by default. It stops at the first
+**Without a click:** with `ACME_ROLLOUT=auto` ProxyKeep does step 4 by itself once the
+certificate in use ends within `ACME_RENEW_DAYS`: into NPM, all its proxy hosts (one first, with the
+TLS probe) and those an earlier roll-out left on an older certificate, then the SSH targets that are ticked by default. It stops at the first
 error, puts that host back and tries again later; the overview says how it went. Undo works as after
 any switch, and what you undo or stop stays that way. Do not let another tool switch certificates in
 NPM at the same time.
@@ -397,7 +397,7 @@ them all with comments. Passwords can be given as files (`NPM_PASSWORD_FILE`,
 | `ACME_DNS_PROVIDER` | `none` | who serves your public zone, for the TXT records that prove a domain to the CA: `ionos` or `none`. `proxykeep acme-dns-test example.org` adds two such records and deletes them again |
 | `IONOS_API_KEY` | – | API key for `ACME_DNS_PROVIDER=ionos`, as `<public prefix>.<secret>`; it can change every zone of the account |
 | `ACME_NAMES` | – | names of the certificate to order, comma-separated, e.g. `*.example.org,example.org` |
-| `ACME_RENEW_DAYS` | `20` | days before the main certificate ends from which an order starts by itself; `0` = only by hand |
+| `ACME_RENEW_DAYS` | `20` | days before the certificate in use ends from which an order starts by itself; `0` = only by hand. Keep it well below the lifetime of the certificates, or orders follow each other every three days |
 | `ACME_ROLLOUT` | `click` | `auto`: the new certificate goes into NPM, onto the proxy hosts and to the SSH targets by itself |
 | `ACME_DNS_WAIT` | `120` | seconds between adding the TXT records and telling the CA to look |
 

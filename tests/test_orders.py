@@ -1087,6 +1087,29 @@ def test_running_order_goes_on_after_the_clock_was_ahead(site, step):
     assert site.at < real + timedelta(days=1) and max(o.started_at, o.finished_at) <= site.at
 
 
+def test_long_look_is_no_clock_that_was_ahead(site, monkeypatch):
+    """The calls of one look took six minutes: the CA still looks only after ACME_DNS_WAIT."""
+    i, real = site.start(), site.worker._handle
+
+    def slow(order_id):
+        site.at += timedelta(minutes=6)
+        real(order_id)
+    monkeypatch.setattr(site.worker, "_handle", slow)
+    automatic(site)
+    o = site.get(i)
+    assert o.status == "dns" and o.records_at == site.at and o.next_at - site.at == timedelta(seconds=120)
+
+
+def test_looks_at_npm_only_once_an_hour(site, monkeypatch):
+    loads = []
+    monkeypatch.setattr(site.worker, "_load", lambda: loads.append(1) or worker.Inventory(True, False))
+    site.worker._auto_at = None
+    for minutes in (0, 1, 30, 58, 2, 1, 57, 3):
+        site.at += timedelta(minutes=minutes)
+        site.worker.tick()
+    assert len(loads) == 3
+
+
 def test_by_itself_not_with_a_successor_in_npm(site):
     """Bought and uploaded by hand, or an order's own upload: it only waits for the switch."""
     main_ends_in(site, 5)

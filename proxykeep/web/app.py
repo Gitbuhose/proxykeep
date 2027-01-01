@@ -1410,7 +1410,7 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
         targets, key = ssh_form_state()
         with engine.connect() as conn:
             roll = rollout.get(conn, order.id)
-            rolled = runs.get(conn, roll.run_id) if roll is not None and roll.run_id is not None else None
+            rolled = runs.rolled_out(conn, roll.cert_to) if roll is not None and roll.cert_to else []
         if order.certificate:
             info = certs.read(order.certificate)
         if order.status == acme_orders.FETCHED:

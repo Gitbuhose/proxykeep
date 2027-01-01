@@ -164,6 +164,7 @@ class Worker:
         self._wake, self._stop = threading.Event(), threading.Event()
         self._thread: threading.Thread | None = None
         self._auto_at: datetime | None = None
+        self._last: datetime | None = None        # the last look, to notice a clock that was set back
         self._holder: str | None = None
         self._store_id: str | None = None
         self._paused = False                      # this step is the first after a long sleep
@@ -209,18 +210,21 @@ class Worker:
             rolls = rollout.due(conn, at) if self._roller is not None else []
         ids = [order_id for order_id, store in due if store == self._store()]
         rolls = [order_id for order_id, store in rolls if store == self._store()]
-        auto = self._auto_at is None or not self._auto_at - AUTO_EVERY <= at < self._auto_at    # also: clock set back
+        back = self._last is not None and at < self._last - orders.CLOCK_SLACK       # the clock was set back
+        auto = self._auto_at is None or at >= self._auto_at or back
         if not ids and not rolls and not auto:
             return
         self._holder = runs.acquire(self._engine, name=LOCK)
         if self._holder is None:                    # another container works
             return
         try:
+            if auto:                                # first: what is written below is newer than `at`
+                orders.mend_clock(self._engine, at)
+                self._last = at
             for order_id in ids:
                 self._handle(order_id)
             if auto or self._auto_at is None:       # None: a certificate arrived just now
                 self._auto_at = at + AUTO_EVERY
-                orders.mend_clock(self._engine, at)
                 self._abandoned(at)
                 started = self._automatic(at)
                 if started is not None:

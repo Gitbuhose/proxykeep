@@ -1106,7 +1106,8 @@ main certificate; in the last three days any gain counts.
   in the log), `sshdeliver.run` for the targets ticked by default. Hosts the certificate does not
   cover and hosts with an nginx error stay where they are; the page says how many. They come along
   next time: after the main certificate's hosts a roll-out takes those on other certificates that
-  earlier roll-outs switched from or to. Any other certificate is somebody's choice and stays.
+  earlier roll-outs switched from or to, also if single hosts of the first one fail. Any other
+  certificate is somebody's choice and stays.
 - **Needs** neither the account nor the DNS provider: a certificate that is here is rolled out even
   if nothing could be ordered any more.
 - **Table `acme_rollout`, one row per order**, so an order is rolled out once at most. What to do

@@ -526,7 +526,10 @@ def killed_at(site, dies) -> int:
     (it may carry the request out first). With SQLite the file is put back as it was at that moment:
     a killed process releases no lock and tidies nothing up. Then a new process runs to the end."""
     main_ends_in(site, 15)
-    i = automatic(site).id
+    return killed(site, automatic(site).id, dies)
+
+
+def killed(site, i: int, dies) -> int:
     while site.get(i).status != "issuing":
         site.tick(i)
     real, dead, armed, saved = site.npm.transport().handle_request, [], [False], []
@@ -1065,6 +1068,62 @@ def test_host_left_behind_comes_along_with_the_next_one(site):
     assert (r.status, r.params) == ("done", {"left": 1})
     assert on(site, second.npm_cert_id) == GOOD | {7} and on(site, old.npm_cert_id) == set() and on(site, 26) == {8}
     assert [(x.cert_from, x.hosts_done) for x in all_runs(site)] == [(26, 6), (old.npm_cert_id, 6), (26, 1)]
+
+
+def test_failing_host_does_not_hold_up_those_on_another_certificate(site):
+    """The first certificate has a host NPM cannot switch, at every look; the other ones get the new
+    certificate all the same, and the page shows both runs and how many are left."""
+    first = go(site)
+    site.npm.find(7)["meta"] = {"nginx_online": True}
+    site.npm.put_fail = {1: (500, False)}
+    second = renew(site, 75)
+    r = roll(site, second.id)
+    assert (r.status, r.error, r.cert_from) == ("running", "run", site.get(first).npm_cert_id)
+    assert 7 in on(site, second.npm_cert_id)
+    site.npm.put_fail = {}
+    r = again(site, second.id)
+    assert (r.status, r.params) == ("done", {"left": 1}) and on(site, second.npm_cert_id) == GOOD | {7}
+    html = site.c.get(f"/orders/{second.id}").text
+    assert [f"/runs/{x.id}" in html for x in all_runs(site)] == [False, True, True, True]
+
+
+@pytest.mark.parametrize("probe", [True, False])
+def test_others_wait_if_the_first_ones_failed(targets, probe):
+    """The new certificate is not served, or NPM does not take it for the host to probe: a host on
+    another certificate that cannot be probed must not get it either."""
+    site = targets().site
+    first = go(site)
+    one = site.npm.find(7)
+    one["meta"], one["domain_names"] = {"nginx_online": True}, ["*.example.org"]
+    if probe:
+        site.kw["probe"].error = "timeout"
+    else:
+        site.npm.put_fail = {h: (500, False) for h in GOOD}
+    second = renew(site, 75)
+    r = again(site, second.id)
+    assert (r.status, r.error) == ("running", "run") and on(site, second.npm_cert_id) == set()
+    assert 7 in on(site, 26) and on(site, site.get(first).npm_cert_id) == GOOD
+    site.kw["probe"].error, site.npm.put_fail = None, {}
+    assert again(site, second.id).status == "done" and on(site, second.npm_cert_id) == GOOD | {7}
+
+
+@pytest.mark.parametrize("after", [False, True])
+@pytest.mark.parametrize("n", range(8, 27, 3))
+def test_process_ends_during_a_renewal_with_hosts_left_behind(site, n, after):
+    first, count = go(site), [0]
+    site.npm.find(7)["meta"] = {"nginx_online": True}
+
+    def dies(request, real):
+        count[0] += 1
+        if count[0] == n and after:
+            real(request)
+        return count[0] == n
+    site.at += timedelta(days=75)
+    site.ca.days = (site.at - datetime.now(UTC)).total_seconds() / 86400 + 90
+    i = killed(site, automatic(site).id, dies)
+    r = roll(site, i)
+    assert (r.status, r.params) == ("done", {"left": 1})
+    assert on(site, site.get(i).npm_cert_id) == GOOD | {7} and on(site, site.get(first).npm_cert_id) == set()
 
 
 def test_host_on_a_certificate_of_its_own_is_left_alone(site):

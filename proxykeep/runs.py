@@ -250,6 +250,13 @@ def recent(conn: Connection, limit: int = 100) -> list[Run]:
     return [_run(r) for r in conn.execute(select(run).order_by(run.c.id.desc()).limit(limit))]
 
 
+def rolled_out(conn: Connection, cert_to: int, limit: int = 5) -> list[Run]:
+    """The last runs the roll-out of a certificate made by itself, newest first."""
+    return [_run(r) for r in conn.execute(select(run).where(and_(
+        run.c.kind == SWITCH, run.c.actor == "", run.c.cert_to == cert_to))
+        .order_by(run.c.id.desc()).limit(limit))]
+
+
 def undos_of(conn: Connection, run_id: int) -> list[Run]:
     return [_run(r) for r in conn.execute(select(run).where(run.c.undo_of == run_id).order_by(run.c.id))]
 
