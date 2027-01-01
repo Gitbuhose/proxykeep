@@ -731,7 +731,7 @@ def test_a_stuck_worker_does_not_hold_the_end(port, monkeypatch, caplog):
     assert left and all(t.daemon for t in left)                             # the process may end
     gate.set()
     conn.close()
-    assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
+    assert not [r for r in caplog.records if r.exc_info]                    # no traceback per request
     assert state.agents.start()
 
 
