@@ -789,7 +789,7 @@
   "acme.setup.help.secret_set": "encrypts the keys under /data/acme; keep a copy, not in the same backup as /data",
   "acme.setup.help.names": "the names of the certificate, for example *.example.org,example.org",
   "acme.setup.help.dns": "who serves your public zone, so far ionos, with its API key in IONOS_API_KEY_FILE",
-  "acme.setup.auto": "An order starts by itself {days} days before the main certificate ends (ACME_RENEW_DAYS).",
+  "acme.setup.auto": "An order starts by itself {days} days before the certificate in use ends (ACME_RENEW_DAYS).",
   "acme.setup.auto_off": "Orders start only with a click (ACME_RENEW_DAYS=0).",
   "acme.setup.rollout_auto": "The result goes into NPM and to the proxy hosts by itself (ACME_ROLLOUT=auto).",
   "acme.setup.rollout_click": "The result waits for a click (ACME_ROLLOUT=click).",

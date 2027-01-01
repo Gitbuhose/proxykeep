@@ -471,18 +471,22 @@ class Roller:
     def _left_behind(self, r: Rollout) -> tuple[list[int], int]:
         """Other certificates that earlier roll-outs switched hosts from or to and that still have
         hosts which can be switched now: they failed at the time, or a newer certificate came first.
-        Also how many hosts on such certificates cannot."""
+        Or that this roll-out switched a host from which it left on the new one by a failure: it must
+        go back first. Also how many hosts on such certificates cannot be switched."""
         with self._engine.connect() as conn:
             known = {i for row in conn.execute(select(acme_rollout.c.cert_from, acme_rollout.c.cert_to)) for i in row}
         if not known - {None, r.cert_from, r.cert_to}:
             return [], 0
         inv, more, left = self._live(), [], 0
-        for i in sorted(known & inv.certs.keys() - {r.cert_from, r.cert_to}):
+        here = {v.host.id for v in inv.hosts if v.host.certificate_id == r.cert_to}
+        for i in sorted(known - {None, r.cert_from, r.cert_to}):
+            if any(host in here and stuck for host, (_, stuck) in self._failed(replace(r, cert_from=i)).items()):
+                more.append(i)
             plan = switch.build(inv, i, r.cert_to, set(self._settings.allowed_hosts), self._trust)
             if plan.ok:
                 can = sum(p.preselected for p in plan.hosts)
                 left += len(plan.hosts) - can
-                more += [i] if can else []
+                more += [i] if can and i not in more else []
         return more, left
 
     def _steps(self, r: Rollout, plan: switch.Plan, chosen: list[switch.PlanHost], own: set[str]) -> list[switch.Step]:

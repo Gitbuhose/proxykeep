@@ -211,6 +211,8 @@ class Worker:
         ids = [order_id for order_id, store in due if store == self._store()]
         rolls = [order_id for order_id, store in rolls if store == self._store()]
         back = self._last is not None and at < self._last - orders.CLOCK_SLACK       # the clock was set back
+        if not back:
+            self._last = at
         auto = self._auto_at is None or at >= self._auto_at or back
         if not ids and not rolls and not auto:
             return

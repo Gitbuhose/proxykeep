@@ -789,7 +789,7 @@
   "acme.setup.help.secret_set": "verschlüsselt die Schlüssel unter /data/acme; eine Kopie aufheben, nicht in derselben Sicherung wie /data",
   "acme.setup.help.names": "die Namen des Zertifikats, zum Beispiel *.example.org,example.org",
   "acme.setup.help.dns": "wer deine öffentliche Zone betreibt, bisher ionos, mit dem API-Schlüssel in IONOS_API_KEY_FILE",
-  "acme.setup.auto": "Eine Bestellung startet von selbst {days} Tage vor Ablauf des Hauptzertifikats (ACME_RENEW_DAYS).",
+  "acme.setup.auto": "Eine Bestellung startet von selbst {days} Tage vor Ablauf des genutzten Zertifikats (ACME_RENEW_DAYS).",
   "acme.setup.auto_off": "Bestellungen starten nur mit einem Klick (ACME_RENEW_DAYS=0).",
   "acme.setup.rollout_auto": "Das Ergebnis kommt von selbst in NPM und auf die Proxy Hosts (ACME_ROLLOUT=auto).",
   "acme.setup.rollout_click": "Das Ergebnis wartet auf einen Klick (ACME_ROLLOUT=click).",

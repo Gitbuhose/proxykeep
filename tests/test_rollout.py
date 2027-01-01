@@ -1124,6 +1124,56 @@ def test_process_ends_during_a_renewal_with_hosts_left_behind(site, n, after):
     r = roll(site, i)
     assert (r.status, r.params) == ("done", {"left": 1})
     assert on(site, site.get(i).npm_cert_id) == GOOD | {7} and on(site, site.get(first).npm_cert_id) == set()
+    with site.engine.connect() as conn:                       # every host by a run that was finished
+        last = {h.npm_host_id: h.status for x in all_runs(site)[1:] for h in runs.hosts_of(conn, x.id)}
+    assert last == dict.fromkeys(GOOD | {7}, "ok")
+
+
+def test_process_ends_at_a_host_from_another_certificate(site):
+    """NPM has taken the change, and nobody has probed or noted it: back, and a run of its own."""
+    go(site)
+    site.npm.find(7)["meta"] = {"nginx_online": True}
+
+    def dies(request, real):
+        if request.method == "PUT" and request.url.path.endswith("/proxy-hosts/7"):
+            real(request)
+            return True
+    site.at += timedelta(days=75)
+    site.ca.days = (site.at - datetime.now(UTC)).total_seconds() / 86400 + 90
+    i = killed(site, automatic(site).id, dies)
+    assert roll(site, i).status == "done" and on(site, site.get(i).npm_cert_id) == GOOD | {7}
+    assert [x.hosts_done for x in all_runs(site)[1:]] == [6, 0, 1]
+    if site.engine.dialect.name == "sqlite":                  # see killed_at
+        assert [x.status for x in all_runs(site)[1:]] == ["ok", "aborted", "ok"]
+
+
+@pytest.mark.parametrize("deleted", [False, True])
+def test_host_from_another_certificate_that_cannot_be_put_back_is_reported(site, deleted):
+    """It stands on the new certificate with an nginx error: no "done" over a host that is down."""
+    go(site)
+    site.npm.find(7)["meta"] = {"nginx_online": True}
+
+    def on_put(hid, body):
+        if hid == 7 and body["certificate_id"] == 26:
+            site.npm.put_fail[7] = (500, False)
+        elif hid == 7:
+            site.npm.put_fail.pop(7, None)
+            site.npm.nginx_fail[(7, body["certificate_id"])] = "answer"
+    site.npm.on_put = on_put
+    i = renew(site, 75).id
+    new = site.get(i).npm_cert_id
+    assert roll(site, i).error == "run" and on(site, new) == GOOD | {7}
+    r = again(site, i)
+    assert (r.status, r.error, r.params) == ("running", "offline", {"n": 1})
+    site.npm.on_put = None
+    site.npm.put_fail.clear()
+    site.npm.nginx_fail.clear()
+    if deleted:                                               # nothing to go back to: a person mends the host
+        site.npm.certs = [c for c in site.npm.certs if c["id"] != 26]
+        assert again(site, i).error == "offline"
+        site.npm.find(7)["meta"] = {"nginx_online": True}
+    assert again(site, i).status == "done" and on(site, new) == GOOD | {7}
+    assert len(all_runs(site)) == (3 if deleted else 4)
 
 
 def test_host_on_a_certificate_of_its_own_is_left_alone(site):
