@@ -1239,11 +1239,16 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
         have, has_key, offer, broken, terms = "off", False, None, None, None
         if settings.acme_configured:
             try:
-                have, has_key = "there" if acme_account.ready(settings) else "missing", True
+                has_key = acme_store(settings).account(settings.acme_directory) is not None
+                have = "there" if acme_account.recover(settings, state.acme_transport) else "missing"
+            except ProviderError as exc:
+                have = "missing"                     # if the CA did answer, registering may still work
+                broken = provider_words(exc) if getattr(exc, "problem", None) is None else None
             except KeyStoreError as exc:
                 has_key = exc.code != keystore.MISSING
                 have, broken = ("unusable", provider_words(exc)) if has_key else ("missing", None)
-            if have == "missing":                    # the form needs the CA's terms and whether it wants an EAB
+            if have == "missing" and broken is None:
+                # the form needs the CA's terms and whether it wants an EAB
                 with acme_account.open_client(settings, None, None, timeout=READ_TIMEOUT,
                                               transport=state.acme_transport) as client:
                     try:

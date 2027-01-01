@@ -993,7 +993,8 @@ people without a shell in the container:
   stored encrypted only. Both forms are read like an upload (URL-encoded only, in memory).
 - **An account counts as there** once its address was saved. A key alone does not: a refused
   registration leaves one, the next try uses it, and an account taken over replaces it (with the
-  box ticked; the old file is kept as with `--replace`).
+  box ticked; the old file is kept as with `--replace`). If the address was lost, the page and the
+  hourly look ask the CA for it again, so that the renewal does not end without a word.
 - **The CA is asked** when the page opens without an account (its terms, and whether it wants a
   binding), otherwise only on a click. The terms are a link only if they are a web address.
 - **The DNS trial** writes to the public zone, so it takes a click, only names from `ACME_NAMES`, and

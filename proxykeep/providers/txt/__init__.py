@@ -26,7 +26,7 @@ import httpx
 
 from proxykeep.acme.jws import b64
 from proxykeep.config import Settings, verify_context
-from proxykeep.providers import READ_TIMEOUT, WRITE_TIMEOUT, Check, ProviderError, error_check
+from proxykeep.providers import READ_TIMEOUT, TIMEOUT, UNREACHABLE, WRITE_TIMEOUT, Check, ProviderError, error_check
 
 NO_ZONE = "no_zone"               # further error kind: the account serves no zone for this name
 NAME_RE = re.compile(r"_acme-challenge(\.[a-z0-9_]([a-z0-9_-]{0,61}[a-z0-9_])?){2,}")
@@ -144,16 +144,17 @@ def trial(provider: TxtProvider, name: str, say: Callable[[Step], None]) -> bool
     """Two records at one name (what a wildcard and its base name need) added, seen and deleted
     again, with random values. True if all went well and nothing stays behind."""
     values = [b64(secrets.token_bytes(32)) for _ in range(2)]
-    ok = True
+    ok, silent, sent = True, False, []
 
     def step(what: str, n: int, call: Callable[[], object], want: object) -> None:
-        nonlocal ok
+        nonlocal ok, silent
         start = time.monotonic()
         got = error = None
         try:
             got = call()
         except ProviderError as exc:
             error = exc
+            silent = silent or exc.kind in (TIMEOUT, UNREACHABLE)
         good = error is None and got == want
         ok = ok and good
         with contextlib.suppress(OSError):       # nobody reads any more (`| head`): clean up all the same
@@ -161,12 +162,15 @@ def trial(provider: TxtProvider, name: str, say: Callable[[Step], None]) -> bool
 
     try:
         for i, value in enumerate(values, 1):
+            if silent:                           # every further call would wait as long: only clean up
+                break
+            sent.append(value)
             step("add", i, lambda v=value: provider.add(name, v), None)
-        for i, value in enumerate(values, 1):
+        for i, value in enumerate([] if silent else values, 1):
             step("look up", i, lambda v=value: provider.count(name, v), 1)
     finally:
-        for i, value in enumerate(values, 1):
+        for i, value in enumerate(sent, 1):
             step("delete", i, lambda v=value: provider.remove(name, v), 1)
-        for i, value in enumerate(values, 1):
+        for i, value in enumerate(sent, 1):
             step("gone", i, lambda v=value: provider.count(name, v), 0)
     return ok

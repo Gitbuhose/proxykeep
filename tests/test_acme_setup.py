@@ -12,7 +12,7 @@ import httpx
 import pytest
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec
-from test_orders import ENV, RECORD, Site, make  # noqa: F401 - make is a fixture
+from test_orders import ENV, RECORD, Site, automatic, main_ends_in, make  # noqa: F401 - make is a fixture
 
 from proxykeep import runs
 from proxykeep.acme import account, jws, worker
@@ -96,7 +96,7 @@ def site_ready(make):  # noqa: F811
 
 def test_pages_and_buttons_need_sign_in_and_token(site_ready, monkeypatch):
     c = site_ready.c
-    monkeypatch.setattr(account, "ready", lambda settings: False)        # every form is on the page
+    monkeypatch.setattr(account, "recover", lambda *args: False)         # every form is on the page
     text = page(site_ready)
     for what in ("account", "adopt", "check", "dns"):
         assert c.post(f"{PAGE}/{what}", data={"csrf_token": "x"}).status_code == 403
@@ -165,6 +165,40 @@ def test_refused_then_taken_over(bare):
     assert 'id="order-need"' in site.c.get("/orders").text
     assert send(site, "adopt", key=pem_of(key), replace="1").status_code == 303
     assert 'id="setup-ready"' in page(site)
+
+
+def lose_address(site) -> None:
+    next(site.folder.glob("account-*.json")).unlink()
+
+
+def test_lost_address_is_asked_for_again(site_ready):
+    site = site_ready
+    lose_address(site)
+    assert worker.missing(site.settings) == ["account"]
+    site.ca.hook = lambda method, path: httpx.Response(503)
+    text = page(site)
+    assert "HTTP 503" in text and 'id="setup-ready"' not in text
+    site.ca.hook = lambda method, path: httpx.Response(403, json={"type": "urn:ietf:params:acme:error:unauthorized"}) \
+        if path == "/new-account" else None
+    assert 'name="kid"' in page(site)
+    site.ca.hook = None
+    assert 'id="setup-ready"' in page(site) and worker.missing(site.settings) == []
+
+
+def test_lost_address_does_not_end_the_renewal(site_ready):
+    lose_address(site_ready)
+    main_ends_in(site_ready, 15)
+    assert automatic(site_ready).automatic
+
+
+def test_closed_account_is_none_to_order_with(site_ready):
+    site = site_ready
+    lose_address(site)
+    for a in site.ca.accounts.values():
+        a["status"] = "deactivated"
+    r = send(site, "account", accept="1")
+    assert r.status_code == 502 and "closed" in r.text and 'id="setup-ready"' not in r.text
+    assert worker.missing(site.settings) == ["account"]
 
 
 def test_account_key_that_does_not_open(make):  # noqa: F811
@@ -294,6 +328,16 @@ def test_dns_trial_of_a_name_too_long_for_a_record(make):  # noqa: F811
     name = ".".join(["a" * 60] * 3 + ["b" * 45, "example.org"])
     site = make({"ACME_NAMES": name})
     assert send(site, "dns", place=name).status_code == 400 and site.dns.calls == []
+
+
+def test_dns_trial_does_not_wait_for_every_call(site_ready):
+    """A provider that does not answer: what was tried is cleaned up, nothing else is."""
+    def hook(request):
+        raise httpx.ReadTimeout("")
+    site_ready.dns.hook = hook
+    r = send(site_ready, "dns", place="example.org")
+    assert "Not everything went well" in r.text and r.text.count(" ms</td>") == 3
+    assert len(site_ready.dns.calls) == 3
 
 
 def test_dns_trial_only_at_own_names_and_one_at_a_time(site_ready):

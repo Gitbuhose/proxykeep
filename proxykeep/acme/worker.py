@@ -576,7 +576,14 @@ class Worker:
         """When the main certificate ends soon: the roll-out of a successor that waits (stage 4d),
         or an order if none is there or on its way."""
         s = self._settings
-        if not s.acme_renew_days or missing(s):
+        need = missing(s) if s.acme_renew_days else ["off"]
+        if need == ["account"]:                            # maybe only its address was lost: no silent end for that
+            self._beat()
+            try:
+                need = [] if account.recover(s, self._acme_transport) else need
+            except (KeyStoreError, AcmeError):
+                pass
+        if need:
             return None
         with self._engine.connect() as conn:
             last = next(iter(orders.recent(conn, 1)), None)
