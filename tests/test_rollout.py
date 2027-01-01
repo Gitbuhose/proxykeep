@@ -716,6 +716,29 @@ def test_no_probe_at_all(site):
     assert roll(site, i).status == "done" and on(site, 26) == set()
 
 
+def test_error_without_any_host_to_probe(site):
+    """One bad moment of NPM: no probe has failed, so the next try goes on without one, too."""
+    site.npm.hosts = [h for h in site.npm.hosts if h["id"] in (1, 5)]
+    for h in site.npm.hosts:
+        h["enabled"] = False
+    site.npm.put_fail.update({1: (500, False), 5: (500, False)})
+    i = go(site)
+    assert roll(site, i).error == "run" and on(site, 26) == {1, 5}
+    site.npm.put_fail.clear()
+    assert again(site, i).status == "done" and on(site, 26) == set()
+
+
+def test_probe_host_disabled_after_its_probe_failed(targets):
+    t = targets("box")
+    site = t.site
+    site.npm.hosts = [h for h in site.npm.hosts if h["id"] in (1, 5)]
+    site.npm.hosts[-1]["enabled"] = False
+    site.kw["probe"].error = "timeout"
+    i = go(site)
+    site.npm.hosts[0]["enabled"] = False
+    assert again(site, i).error == "no_probe" and on(site, 26) == {1, 5} and t.sent == []
+
+
 def test_host_a_process_ended_at_comes_last(site):
     def dies(request, real):
         return request.method == "PUT" and request.url.path.endswith("/proxy-hosts/3")

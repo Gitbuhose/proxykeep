@@ -1077,8 +1077,11 @@ main certificate; in the last three days any gain counts.
   whose last confirmed SHA-256 is another one. Tested by killing the process at each of its calls
   to NPM, before it and between its arrival and the answer. A host that such an end (or a failed
   put-back) left on the new certificate is put back first and then switched by a run of its own, with
-  the probe. One that cannot be put back is reported and the others go on, but no
-  host and no target before a probe has succeeded.
+  the probe. One that cannot be put back is reported and the others go on.
+- **No switch without the probe:** if a probe failed, or the host to probe dropped out after a
+  failure (stuck, nginx error, disabled, deleted), hosts that cannot be probed and the SSH targets
+  wait until a probe has succeeded. Only where no host could be probed from the start, or with
+  `NPM_TLS_PROBE=off`, it goes without one, as in a switch by click.
 - **Locks:** the background job's lock is held throughout and renewed with every step of the
   switch and before every target; the hosts are switched under the switch lock like any run.
 - **After an error** it goes on by itself after 5 minutes, 1 hour, 6 hours, then daily (if only
@@ -1087,10 +1090,10 @@ main certificate; in the last three days any gain counts.
   all others on the old certificate until it expires. If only hosts that failed can be probed, the
   one whose failure is longest ago goes first: no host is switched ahead of the probe. After 30 days
   it gives up.
-- **SSH targets** follow as soon as one host was switched and probed; a host that fails does not
-  hold them up. If somebody moved the hosts to a third certificate meanwhile, the targets do not get
-  this one either. A target that did not confirm is tried again for as long as the key is kept (7
-  days after the upload).
+- **SSH targets** follow as soon as one host was switched (the first one with the probe); a host
+  that fails does not hold them up. If somebody moved the hosts to a third certificate meanwhile, the
+  targets do not get this one either. A target that did not confirm is tried again for as long as the
+  key is kept (7 days after the upload).
 - **A person has the last word:** undoing the run, "Stop the roll-out", throwing the certificate
   away or setting `ACME_ROLLOUT` back ends it for good. A run that is under way is finished; what
   would come after it (SSH targets) is left out. Deleting the key by hand keeps it from the targets

@@ -418,8 +418,7 @@ class Roller:
                 return through, left
             steps = self._steps(r, plan, chosen, own)
             if self._settings.probe_target is not None and not any(s.probe for s in steps) \
-                    and self._failed(r) and not self._serves(r):
-                # a switch was tried and the host to probe cannot be tried again now: none goes without it
+                    and self._probe_lost(r, steps) and not self._serves(r):
                 runs.release(self._engine, holder)
                 return through or Trouble("no_probe", {"n": len(steps)}), left
             runner = replace(self._tools.runner(), alive=self._alive)
@@ -456,6 +455,17 @@ class Roller:
         probe = [] if any(p.probe for p in first) else [p for p in again if p.probe][:1]
         rest = [replace(p, probe=False) for p in again if p not in probe]
         return switch.steps_for([*probe, *first, *rest], r.cert_from, r.cert_to)
+
+    def _probe_lost(self, r: Rollout, steps: list[switch.Step]) -> bool:
+        """Did an earlier try fail at its probe, or at a host that cannot be tried again now (the one
+        to probe, as a rule)? Then no host goes without a probe. A failure of hosts that never could
+        be probed says nothing about one: they are simply tried again."""
+        failed, now = self._failed(r), {s.host_id for s in steps}
+        with self._engine.connect() as conn:
+            unprobed = conn.execute(select(run_host.c.id).where(
+                run_host.c.id.in_([row for row, _ in failed.values()]),
+                run_host.c.message == "host.msg.probe_failed").limit(1)).first()
+        return unprobed is not None or not failed.keys() <= now
 
     # --- the SSH targets ------------------------------------------------------------------
 
