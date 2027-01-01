@@ -557,8 +557,6 @@ def test_process_ends_at_any_call_to_npm(targets, n, after):
     finishes: every host once on the new certificate, one certificate in NPM, the target served."""
     t = targets("box")
     site, count = t.site, [0]
-    if after and site.engine.dialect.name != "sqlite":
-        pytest.skip("only SQLite puts the state back, and only then does the difference show")
 
     def dies(request, real):
         count[0] += 1
