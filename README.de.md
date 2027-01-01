@@ -79,7 +79,7 @@ Die ausführliche Anleitung steht in der [englischen README](README.md). Das Wic
   ohne NPM über „An SSH-Ziele senden“. Die Seite eines Ziels zeigt einen
   Einrichtungsblock, der dort als root eingefügt wird und `authorized_keys` einträgt
   (Absenderadresse in `SSH_SOURCE`). Für Dienste ohne eigenen Empfangsbefehl gibt es den
-  Empfänger `receiver/proxykeep-receive` (Python ab 3.9, Einstellungen in
+  Empfänger `proxykeep/target/proxykeep-receive` (Python ab 3.9, Einstellungen in
   `/etc/proxykeep-receive.conf`); die Seite zeigt auch dafür einen Installationsblock. Einzelheiten in der englischen README.
 - **Zertifikat bestellen** (Seite „Bestellungen“): `ACME_DIRECTORY`, `ACME_KEY_SECRET_FILE`,
   `ACME_DNS_PROVIDER` (bisher `ionos`) mit API-Schlüssel und `ACME_NAMES` setzen, dann unter

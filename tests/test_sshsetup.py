@@ -409,7 +409,7 @@ def test_upgrade_keeps_targets(engine, monkeypatch):
 # --- installing the receiver -----------------------------------------------------------------------
 
 def test_checksum_is_the_one_of_the_file():
-    data = (Path(__file__).parent.parent / "receiver" / "proxykeep-receive").read_bytes()
+    data = (Path(__file__).parent.parent / "proxykeep" / "target" / "proxykeep-receive").read_bytes()
     assert hashlib.sha256(data).hexdigest() == sshsetup.RECEIVER_SHA256, "update RECEIVER_SHA256 in sshsetup.py"
 
 
@@ -422,7 +422,7 @@ def test_release_tag(version, tag):
 @pytest.mark.parametrize("what", ["good", "changed", "no download", "not root"])
 def test_install_block(box, tmp_path, what):
     """Run with another place and a stand-in for curl."""
-    source = Path(__file__).parent.parent / "receiver" / "proxykeep-receive"
+    source = Path(__file__).parent.parent / "proxykeep" / "target" / "proxykeep-receive"
     place, conf = tmp_path / "sbin" / "receive", tmp_path / "receive.conf"
     place.parent.mkdir()
     place.write_text("old")

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""The generic receiver (stage 3c, receiver/proxykeep-receive), run as the program it is:
+"""The generic receiver (stage 3c, proxykeep/target/proxykeep-receive), run as the program it is:
 stdin, settings in a temporary folder, one line and an exit code. The CI runs these tests
 also with the oldest Python it supports (PROXYKEEP_TEST_RECEIVER_PYTHON)."""
 
@@ -31,7 +31,7 @@ from proxykeep.secret import Secret
 
 from certgen import CA_USES, PURPOSES, ca, chain_pem, key_pem, leaf, pem, root_pem, used_chain, used_leaf
 
-SCRIPT = Path(__file__).parent.parent / "receiver" / "proxykeep-receive"
+SCRIPT = Path(__file__).parent.parent / "proxykeep" / "target" / "proxykeep-receive"
 PYTHON = os.environ.get("PROXYKEEP_TEST_RECEIVER_PYTHON") or sys.executable
 MODULE = runpy.run_path(str(SCRIPT), run_name="receiver")            # constants and small functions
 

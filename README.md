@@ -142,7 +142,7 @@ a forced command (contract in `docs/design.md`, "Stage 3b").
   after a new client key. It changes nothing while the receiving command is not installed,
   and without `SSH_SOURCE` until the address has been entered in the block.
 - **Receiver:** a service that has no receiving command of its own uses
-  [`receiver/proxykeep-receive`](receiver/proxykeep-receive): one file for the target, Python
+  [`proxykeep/target/proxykeep-receive`](proxykeep/target/proxykeep-receive): one file for the target, Python
   3.9 or newer and nothing else. The target's page shows a block that installs the file of
   your version (checked against its SHA-256) and writes `/etc/proxykeep-receive.conf`; enter
   where certificate and key go, owner and modes, the names it must cover and the reload

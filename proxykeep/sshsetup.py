@@ -31,9 +31,9 @@ from proxykeep import __version__
 from proxykeep.certcheck import Problem
 
 DEFAULT_RECEIVER = "/usr/local/sbin/proxykeep-receive"
-# the file receiver/proxykeep-receive of this version (tests compare it)
+# the file proxykeep/target/proxykeep-receive of this version (tests compare it)
 RECEIVER_SHA256 = "39b19989d6a20e8375e31ff42d3a2b0ab9b89d8ac7099f43ccff56ab9c74f5ab"
-RECEIVER_URL = "https://raw.githubusercontent.com/gitbuhose/proxykeep/{tag}/receiver/proxykeep-receive"
+RECEIVER_URL = "https://raw.githubusercontent.com/gitbuhose/proxykeep/{tag}/proxykeep/target/proxykeep-receive"
 MAX_RECEIVER = 255
 # printable ASCII; `"` would end the option in authorized_keys and `\` escape its end
 RECEIVER_RE = re.compile(r'[ !#-\[\]-~]+')
