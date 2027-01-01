@@ -325,6 +325,7 @@ class Runner:
     probe: Callable[[str, int, str], str] | None
     probe_target: tuple[str, int] | None
     sleep: Callable[[float], None] = time.sleep
+    alive: Callable[[], None] = lambda: None        # called with every renewal of the lock
 
     def _probe(self, name: str, want: str) -> tuple[bool, dict]:
         host, port = self.probe_target
@@ -377,6 +378,7 @@ class Runner:
         lost = []
 
         def beat() -> bool:
+            self.alive()
             if runs.heartbeat(self.engine, holder, run_id):
                 return True
             lost.append(True)

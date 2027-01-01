@@ -24,8 +24,8 @@ does what neither interface can:
 2. **Create a proxy host and its DNS rewrite together**, and show where NPM and DNS have
    drifted apart.
 3. **Fetch certificates via ACME with external account binding** (bought certificates from
-   commercial CAs such as Sectigo or ZeroSSL): ordered in the background, taken into NPM with
-   a click ([in the making](#order-a-certificate-acme)). Later also rolled out automatically.
+   commercial CAs such as Sectigo or ZeroSSL): ordered in the background, then rolled out
+   with a click or by itself ([in the making](#order-a-certificate-acme)).
 
 [Deutsche Kurzfassung](README.de.md)
 
@@ -174,7 +174,7 @@ a forced command (contract in `docs/design.md`, "Stage 3b").
 
 ## Order a certificate (ACME)
 
-New and so far tried only against a test CA. ProxyKeep orders a certificate from a CA that speaks
+New: tried against a test CA and, once, a commercial one. ProxyKeep orders a certificate from a CA that speaks
 ACME with external account binding, proves the domain with TXT records in your public zone
 (DNS provider so far: IONOS) and fetches the result, also if the CA needs hours for it.
 
@@ -188,6 +188,13 @@ ACME with external account binding, proves the domain with TXT records in your p
    after a restart. From 20 days before the main certificate ends one starts by itself.
 4. **Put into NPM**, with a click, and to the ticked SSH targets; then switch the hosts as after an
    upload.
+
+**Without a click:** with `ACME_ROLLOUT=auto` ProxyKeep does step 4 by itself once the main
+certificate ends within `ACME_RENEW_DAYS`: into NPM, all proxy hosts of the main certificate (one
+first, with the TLS probe), then the SSH targets that are ticked by default. It stops at the first
+error, puts that host back and tries again later; the overview says how it went. Undo works as after
+any switch, and what you undo or stop stays that way. Do not let another tool switch certificates in
+NPM at the same time.
 
 **Another ACME client had the certificate before (certbot, for example).** Some CAs take each
 EAB value for one registration only ("EAB signed with invalid or wrong key"), and give a bought
@@ -388,6 +395,7 @@ them all with comments. Passwords can be given as files (`NPM_PASSWORD_FILE`,
 | `IONOS_API_KEY` | – | API key for `ACME_DNS_PROVIDER=ionos`, as `<public prefix>.<secret>`; it can change every zone of the account |
 | `ACME_NAMES` | – | names of the certificate to order, comma-separated, e.g. `*.example.org,example.org` |
 | `ACME_RENEW_DAYS` | `20` | days before the main certificate ends from which an order starts by itself; `0` = only by hand |
+| `ACME_ROLLOUT` | `click` | `auto`: the new certificate goes into NPM, onto the proxy hosts and to the SSH targets by itself |
 | `ACME_DNS_WAIT` | `120` | seconds between adding the TXT records and telling the CA to look |
 
 ### Database

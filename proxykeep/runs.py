@@ -160,14 +160,24 @@ def lock_busy(conn: Connection, now: datetime | None = None) -> int | None:
 
 # --- runs ------------------------------------------------------------------------------------
 
+def _abort_dead(conn: Connection, now: datetime) -> None:
+    conn.execute(update(run).where(run.c.status == RUNNING)
+                 .values(status=ABORTED, finished_at=now, message="run.msg.aborted"))
+
+
+def abort_dead(engine: Engine) -> None:
+    """Only call while holding the lock: every run still `running` is then dead."""
+    with engine.begin() as conn:
+        _abort_dead(conn, utcnow())
+
+
 def start(engine: Engine, *, kind: str, cert_from: int, cert_to: int, cert_from_name: str, cert_to_name: str,
           actor: str, hosts_planned: int, undo_of: int | None = None) -> int:
     """Create a run. Only call while holding the lock: every other run still `running`
     is then dead and is marked `aborted`."""
     now = utcnow()
     with engine.begin() as conn:
-        conn.execute(update(run).where(run.c.status == RUNNING)
-                     .values(status=ABORTED, finished_at=now, message="run.msg.aborted"))
+        _abort_dead(conn, now)
         return conn.execute(insert(run).values(
             kind=kind, cert_from=cert_from, cert_to=cert_to, cert_from_name=cert_from_name[:255],
             cert_to_name=cert_to_name[:255], undo_of=undo_of, actor=actor[:64], started_at=now, finished_at=None,

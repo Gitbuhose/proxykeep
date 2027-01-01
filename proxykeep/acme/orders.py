@@ -44,6 +44,10 @@ class Gone(RuntimeError):
     """The row is not the one the caller read: somebody else changed it."""
 
 
+class LockLost(RuntimeError):
+    """The background job no longer holds its lock, or the process is about to end."""
+
+
 @dataclass(frozen=True)
 class Order:
     id: int

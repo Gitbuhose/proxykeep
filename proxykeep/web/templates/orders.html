@@ -23,7 +23,8 @@
         {%- elif not inv.npm_ok or not ends %}{{ t('orders.auto.unknown') }}
         {%- elif not ours %}{{ t('orders.auto.other') }}
         {%- else %}{{ t('orders.auto.from', date=fmt_date(due), days=renew_days, end=fmt_date(ends)) }}{% endif -%}
-      </dd>{% endif %}
+      </dd>
+      <dt class="col-sm-3">{{ t('orders.rollout') }}</dt><dd class="col-sm-9" id="order-rollout">{{ t('orders.rollout.auto', days=renew_days) if rollout else t('orders.rollout.click') }}</dd>{% endif %}
     </dl>
     <form method="post" action="/orders/new">
       <input type="hidden" name="csrf_token" value="{{ csrf_for('/orders/new') }}">

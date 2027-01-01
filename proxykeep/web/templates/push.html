@@ -6,7 +6,7 @@
 <h1 class="h3 mb-2">{{ t('push.title', id=pushed.id) }}</h1>
 <dl class="row small mb-3">
   <dt class="col-sm-3">{{ t('push.cert') }}</dt><dd class="col-sm-9 text-break">{{ pushed.name }} · {{ t('certs.until', date=fmt_date(pushed.not_after)) }} · <span class="font-monospace">{{ pushed.sha256[:16] }}…</span></dd>
-  <dt class="col-sm-3">{{ t('push.started') }}</dt><dd class="col-sm-9">{{ fmt_dt(pushed.started_at) }} · {{ pushed.actor }}{% if pushed.cert_action_id %} · {{ t('push.after_upload') }}{% endif %}</dd>
+  <dt class="col-sm-3">{{ t('push.started') }}</dt><dd class="col-sm-9">{{ fmt_dt(pushed.started_at) }} · {{ pushed.actor or t('orders.by_itself') }}{% if pushed.cert_action_id %} · {{ t('push.after_upload') }}{% endif %}</dd>
   <dt class="col-sm-3">{{ t('push.status') }}</dt><dd class="col-sm-9" id="push-status">{% if pushed.running %}{{ t('push.state.running') }}{% else %}{{ t('push.summary.done', green=pushed.tally('green'), red=pushed.tally('red'), yellow=pushed.tally('yellow')) }}{% endif %}</dd>
 </dl>
 <div class="table-responsive">
