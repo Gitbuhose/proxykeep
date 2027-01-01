@@ -1,8 +1,8 @@
 # ProxyKeep – design
 
-_Status: v0.3.0, stage 3c (stage 2: switch, upload, clean-up; stage 3: host with DNS
+_Status: v0.4.0, stage 4 (stage 2: switch, upload, clean-up; stage 3: host with DNS
 rewrite, buttons in the comparison, undo; stages 3b and 3c: push to SSH targets, setup
-block, receiver) · started 2026-12-03 · Python · SQLite/MySQL · GPL-3.0-or-later.
+block, receiver; stage 4: certificates via ACME) · started 2026-12-03 · Python · SQLite/MySQL · GPL-3.0-or-later.
 Origin: the "proxy & certificates" module of the maintainer's HomeKeep dashboard (PHP),
 whose measurements and logic are taken over; no code is copied._
 
@@ -20,8 +20,8 @@ three things neither interface can:
    all proxy hosts, log, undo.
 2. **Create a proxy host and its DNS rewrite in one step** – plus a comparison showing
    where NPM and DNS have drifted apart.
-3. **Later: certificates via ACME with external account binding** (bought certificates
-   from commercial CAs such as Sectigo or ZeroSSL) fetched and rolled out automatically.
+3. **Certificates via ACME with external account binding** (bought certificates from
+   commercial CAs such as Sectigo or ZeroSSL) fetched and rolled out automatically.
 
 ## Why another tool
 
@@ -1068,9 +1068,11 @@ click). It runs only with `ACME_DIRECTORY` and `ACME_KEY_SECRET` set. States:
 - **A clock that was ahead** and is set back leaves rows and locks "in the future"; once an hour,
   and at once when the clock jumps back, they are brought to the present (`orders.mend_clock`), and a
   lock from the future counts as abandoned.
-- Not measured: whether the CA revokes the earlier certificate after a re-issue. Orders follow each
-  other every three days as long as the result is a re-issue, so this must be looked at before
-  `ACME_ROLLOUT=auto` is recommended.
+- **The CA does not revoke the earlier certificate after a re-issue** (measured 2027-01-01 at a
+  commercial CA, about 17 hours after the re-issue: not in the CA's revocation list of that day, whose
+  signature was checked). This matters because orders follow each other every three days as long as
+  the result is a re-issue. Not excluded: a revocation days later. OCSP is no help on the day itself:
+  the answer was three days old, from before the re-issue, and valid for four more.
 
 **When.** By itself from `ACME_RENEW_DAYS` (default 20, decided 2026-12-09; 0 = only by hand)
 before the main certificate expires, looked at once an hour. "Main certificate" means here the one
@@ -1254,10 +1256,9 @@ a TXT record, delete it again. The first provider is IONOS (`ACME_DNS_PROVIDER=i
 - **Tried 2026-12-29** with the stand-in in front of Pebble's DNS server: an order for a wildcard
   and its base name gets `ready` with the records the building block set; since 2026-12-30 the
   whole background job runs against it as well, a new process at every step, down to the
-  certificate and a second order on reused authorisations. **Not measured yet:**
-  the real API. It is written after the provider's OpenAPI description; `acme-dns-test` on a real
-  account is the measurement (does a second value leave the first one alone, does a record show
-  at once, how is the content quoted, is a TTL of 60 s taken). The description warns that a
+  certificate and a second order on reused authorisations.
+- **Measured 2026-12-31 at the real API:** `acme-dns-test` passes, with two values at one name (adding
+  0.4 and 0.7 s, looking up 0.1 s, deleting 0.3 s each). The provider's description warns that a
   change "might conflict with active services" of the account, whose records are then
   deactivated; nothing of IONOS is known to use `_acme-challenge` in a zone whose certificates
   come over ACME.
@@ -1285,9 +1286,11 @@ days before the expiry.
    3c. **Easier SSH targets:** a setup block per target and a generic receiver; built.
 4. **ACME with EAB:** certificate via DNS-01 (DNS providers as building blocks, one
    commercial CA first), rolled out automatically on a timer. Long completion times (measured
-   at a commercial CA: 25 min to hours) must work. In four parts, see above; built: a (client,
-   account, keys), b (TXT records at the DNS provider) and c (order in the background, with a
-   page; the result goes into NPM with a click).
+   at a commercial CA: 25 min to hours) must work. In parts, see above, all built: a (client,
+   account, keys), b (TXT records at the DNS provider), c (order in the background, with a
+   page), d (roll-out without a click, off by default) and e (set-up page). → **v0.4.0** after an
+   independent review of the whole stage and three release candidates on the maintainer's setup;
+   the roll-out without a click has not run there yet.
 5. **LXC installation**, official: guide, systemd unit, update path, run once in CI in a
    Debian/Ubuntu container.
 6. *(optional)* more DNS providers, expiry warnings by webhook (Home Assistant, ntfy,
