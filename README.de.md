@@ -8,13 +8,13 @@
 # ProxyKeep (Kurzfassung)
 
 > [!WARNING]
-> **Frühe Version (v0.3).** ProxyKeep ist gegen die automatischen Tests und eine
-> Testinstanz von NPM 2.17.1 geprüft, hatte zwei Sicherheitsprüfungen und vor v0.3 eine
-> unabhängige Prüfung und läuft in einer echten Umgebung (Wechsel mit Rückgängig, ein
-> Upload, ein Aufräumen, ein Versand an ein SSH-Ziel); breiterer Einsatz fehlt noch. Es
-> ändert Zertifikate an laufenden Proxy Hosts: einen Wechsel zuerst an Hosts ausprobieren,
-> die kurz ausfallen dürfen, eine Sicherung von NPMs `/data` bereithalten und Auffälliges
-> bitte in den Issues melden.
+> **Frühe Version (v0.4).** ProxyKeep ist gegen die automatischen Tests und eine
+> Testinstanz von NPM 2.17.1 geprüft, hatte zwei Sicherheitsprüfungen und vor v0.3 und
+> v0.4 unabhängige Prüfungen und läuft in einer echten Umgebung (Wechsel mit Rückgängig,
+> ein Upload, ein Aufräumen, ein Versand an ein SSH-Ziel, eine Zertifikatsbestellung);
+> breiterer Einsatz fehlt noch. Es ändert Zertifikate an laufenden Proxy Hosts: einen
+> Wechsel zuerst an Hosts ausprobieren, die kurz ausfallen dürfen, eine Sicherung von NPMs
+> `/data` bereithalten und Auffälliges bitte in den Issues melden.
 
 Ein kleiner Container neben **Nginx Proxy Manager** und **AdGuard Home**:
 
@@ -23,17 +23,17 @@ Ein kleiner Container neben **Nginx Proxy Manager** und **AdGuard Home**:
 2. **Proxy Host und DNS-Rewrite in einem Schritt anlegen**, dazu ein Abgleich, wo NPM und
    DNS auseinanderlaufen.
 3. **Zertifikate per ACME mit EAB** (gekaufte Zertifikate kommerzieller Anbieter) im
-   Hintergrund bestellen und mit einem Klick oder von selbst verteilen (im Aufbau).
+   Hintergrund bestellen und mit einem Klick oder von selbst verteilen.
 
-> **Stand:** v0.3, eine frühe Version (Stufen 1 bis 3c gebaut). ProxyKeep zeigt Übersicht,
+> **Stand:** v0.4, eine frühe Version (Stufen 1 bis 4 gebaut). ProxyKeep zeigt Übersicht,
 > Proxy Hosts, Zertifikate und DNS-Abgleich, lädt ein eigenes Zertifikat mit
 > Schlüsselprüfung hoch, stellt Proxy Hosts darauf um (Prüfung, Protokoll je Host,
 > TLS-Probe, Rückgängig), räumt abgelaufene Zertifikate auf, legt Proxy Hosts mit
-> DNS-Rewrites an, repariert Rewrites aus dem Abgleich und macht Änderungen an Hosts und
-> Rewrites rückgängig; neu in v0.3: Zertifikat und Schlüssel per SSH an weitere Ziele
-> schicken (mit Einrichtungsblock je Ziel und einem Empfänger für Dienste ohne eigenen)
-> und drei Designs zur Auswahl. Es läuft in einer echten Umgebung; breiterer Einsatz
-> fehlt noch.
+> DNS-Rewrites an, repariert Rewrites aus dem Abgleich, macht Änderungen an Hosts und
+> Rewrites rückgängig und schickt Zertifikat und Schlüssel per SSH an weitere Ziele. Neu in
+> v0.4: Zertifikate bei einer kommerziellen ACME-CA bestellen und auf Wunsch von selbst
+> ausrollen. Es läuft in einer echten Umgebung; breiterer Einsatz fehlt noch. Das Ausrollen
+> ohne Klick lief bisher nur gegen eine Testinstanz des NPM.
 
 Drei Designs sind eingebaut und unten auf jeder Seite umschaltbar (gilt je Browser):
 **Schaltplan** (hell, Standard), **Tresor** (dunkel, Menü in einer Seitenleiste) und
@@ -81,6 +81,12 @@ Die ausführliche Anleitung steht in der [englischen README](README.md). Das Wic
   (Absenderadresse in `SSH_SOURCE`). Für Dienste ohne eigenen Empfangsbefehl gibt es den
   Empfänger `receiver/proxykeep-receive` (Python ab 3.9, Einstellungen in
   `/etc/proxykeep-receive.conf`); die Seite zeigt auch dafür einen Installationsblock. Einzelheiten in der englischen README.
+- **Zertifikat bestellen** (Seite „Bestellungen“): `ACME_DIRECTORY`, `ACME_KEY_SECRET_FILE`,
+  `ACME_DNS_PROVIDER` (bisher `ionos`) mit API-Schlüssel und `ACME_NAMES` setzen, dann unter
+  „Einrichten“ das Konto bei der CA anlegen oder das eines anderen ACME-Programms (z. B.
+  certbot) übernehmen und den DNS-Anbieter ausprobieren. Ab 20 Tagen vor Ablauf startet eine
+  Bestellung von selbst. Ins NPM und auf die Hosts kommt das Ergebnis per Klick, mit
+  `ACME_ROLLOUT=auto` von selbst. Einzelheiten in der englischen README.
 - Für ProxyKeep einen **eigenen NPM-Benutzer** ohne Administratorrechte anlegen: „Proxy
   Hosts“ und „Certificates“ verwalten, Sichtbarkeit „Alle Elemente“; „Access Lists“
   ansehen, wenn neue Hosts eine Access List bekommen sollen. Ein in der

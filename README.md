@@ -8,12 +8,12 @@
 # ProxyKeep
 
 > [!WARNING]
-> **Early version (v0.3).** ProxyKeep is tested against the automated tests and a test
-> instance of NPM 2.17.1, has had two security reviews and an independent review before
-> v0.3, and runs in a real setup (switches with undo, an upload, a clean-up, a push to an
-> SSH target); wider use is still missing. It changes certificates on live proxy hosts: try
-> a switch on hosts you can afford to lose for a moment first, keep a backup of NPM's
-> `/data`, and please report what you find in the issues.
+> **Early version (v0.4).** ProxyKeep is tested against the automated tests and a test
+> instance of NPM 2.17.1, has had two security reviews and independent reviews before v0.3
+> and v0.4, and runs in a real setup (switches with undo, an upload, a clean-up, a push to
+> an SSH target, a certificate order); wider use is still missing. It changes certificates
+> on live proxy hosts: try a switch on hosts you can afford to lose for a moment first, keep
+> a backup of NPM's `/data`, and please report what you find in the issues.
 
 A small companion container for **Nginx Proxy Manager** (NPM) and **AdGuard Home** that
 does what neither interface can:
@@ -25,18 +25,19 @@ does what neither interface can:
    drifted apart.
 3. **Fetch certificates via ACME with external account binding** (bought certificates from
    commercial CAs such as Sectigo or ZeroSSL): ordered in the background, then rolled out
-   with a click or by itself ([in the making](#order-a-certificate-acme)).
+   with a click or by itself ([how](#order-a-certificate-acme)).
 
 [Deutsche Kurzfassung](README.de.md)
 
-> **Status:** v0.3, an early version (stages 1 to 3c of the [design](docs/design.md) built).
+> **Status:** v0.4, an early version (stages 1 to 4 of the [design](docs/design.md) built).
 > ProxyKeep shows the overview, proxy hosts, certificates and the DNS comparison, uploads
 > an own certificate with key check, switches proxy hosts to it, cleans up expired
 > certificates, creates a proxy host together with its DNS rewrites, repairs rewrites from
-> the comparison and undoes host and rewrite changes; new in v0.3: it pushes certificate
-> and key to [SSH targets](#ssh-targets), with a setup block per target and a receiver for
-> services that have none, and has three looks to choose from. It runs in a real setup;
-> wider use is still missing.
+> the comparison, undoes host and rewrite changes, and pushes certificate and key to
+> [SSH targets](#ssh-targets). New in v0.4: it [orders certificates](#order-a-certificate-acme)
+> from a commercial ACME CA and, if you want, rolls them out by itself. It runs in a real
+> setup; wider use is still missing. The roll-out without a click has run only against a
+> test instance of NPM so far.
 
 ## What it shows
 
@@ -174,7 +175,7 @@ a forced command (contract in `docs/design.md`, "Stage 3b").
 
 ## Order a certificate (ACME)
 
-New: tried against a test CA and, once, a commercial one. ProxyKeep orders a certificate from a CA that speaks
+New in v0.4: tried against a test CA and, once, a commercial one. ProxyKeep orders a certificate from a CA that speaks
 ACME with external account binding, proves the domain with TXT records in your public zone
 (DNS provider so far: IONOS) and fetches the result, also if the CA needs hours for it.
 
@@ -214,8 +215,9 @@ new one. The other client goes on working, but do not let both order the same ce
 has the key can order certificates in your name, so do not leave copies of it around.
 
 A bought certificate ordered again in the middle of its period is often only a re-issue with
-the old expiry; the page says so. The new key lies encrypted under `/data/acme` until the
-certificate is in NPM (with SSH targets up to seven days longer) and is then deleted.
+the old expiry; the page says so. Do not revoke the old certificate then: it is the one in use.
+The new key lies encrypted under `/data/acme` until the certificate is in NPM (with SSH targets
+up to seven days longer) and is then deleted.
 
 ## Why
 
@@ -229,8 +231,8 @@ server and their own domain.
 
 ```sh
 mkdir proxykeep && cd proxykeep
-curl -fsSLO https://raw.githubusercontent.com/gitbuhose/proxykeep/v0.3.0/compose.yaml
-curl -fsSL https://raw.githubusercontent.com/gitbuhose/proxykeep/v0.3.0/.env.example -o .env
+curl -fsSLO https://raw.githubusercontent.com/gitbuhose/proxykeep/v0.4.0/compose.yaml
+curl -fsSL https://raw.githubusercontent.com/gitbuhose/proxykeep/v0.4.0/.env.example -o .env
 mkdir -m 700 secrets
 printf '%s' 'the NPM password'     > secrets/npm_password
 printf '%s' 'the AdGuard password' > secrets/adguard_password
@@ -266,7 +268,7 @@ Find the network and fetch `compose.npm.yaml`:
 
 ```sh
 docker inspect <npm container> --format '{{range $name, $_ := .NetworkSettings.Networks}}{{$name}} {{end}}'
-curl -fsSLO https://raw.githubusercontent.com/gitbuhose/proxykeep/v0.3.0/compose.npm.yaml
+curl -fsSLO https://raw.githubusercontent.com/gitbuhose/proxykeep/v0.4.0/compose.npm.yaml
 ```
 
 Set `NPM_NETWORK=<that network>` and `NPM_URL=http://<npm container name>:81` in `.env`
