@@ -457,15 +457,15 @@ class Roller:
         return switch.steps_for([*probe, *first, *rest], r.cert_from, r.cert_to)
 
     def _probe_lost(self, r: Rollout, steps: list[switch.Step]) -> bool:
-        """Did an earlier try fail at its probe, or at a host that cannot be tried again now (the one
-        to probe, as a rule)? Then no host goes without a probe. A failure of hosts that never could
-        be probed says nothing about one: they are simply tried again."""
-        failed, now = self._failed(r), {s.host_id for s in steps}
+        """Did a probe fail, or an earlier try at a host that cannot be tried again now (the one to
+        probe, as a rule)? Then no host goes without a probe. A failure of hosts that never could be
+        probed says nothing about one: they are simply tried again."""
         with self._engine.connect() as conn:
-            unprobed = conn.execute(select(run_host.c.id).where(
-                run_host.c.id.in_([row for row, _ in failed.values()]),
-                run_host.c.message == "host.msg.probe_failed").limit(1)).first()
-        return unprobed is not None or not failed.keys() <= now
+            if conn.execute(select(run_host.c.id).where(
+                    run_host.c.cert_from == r.cert_from, run_host.c.cert_to == r.cert_to,
+                    run_host.c.message == "host.msg.probe_failed").limit(1)).first() is not None:
+                return True
+        return not self._failed(r).keys() <= {s.host_id for s in steps}
 
     # --- the SSH targets ------------------------------------------------------------------
 

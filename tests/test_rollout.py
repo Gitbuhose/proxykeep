@@ -728,13 +728,31 @@ def test_error_without_any_host_to_probe(site):
     assert again(site, i).status == "done" and on(site, 26) == set()
 
 
-def test_probe_host_disabled_after_its_probe_failed(targets):
+def test_probe_host_out_before_its_probe(targets):
+    """nginx refused the new certificate for it, and the old one afterwards: no probe was ever made."""
+    t = targets("box")
+    site = t.site
+    site.npm.hosts = [h for h in site.npm.hosts if h["id"] in (1, 5)]
+    site.npm.hosts[-1]["enabled"] = False
+    site.npm.nginx_fail.update({(1, 26): "answer", (1, 100): "answer"})
+    i = go(site)
+    assert site.get(i).npm_cert_id == 100 and site.kw["probe"].calls == []
+    assert again(site, i).error == "no_probe" and on(site, 26) == {1, 5} and t.sent == []
+
+
+@pytest.mark.parametrize("more", [False, True])
+def test_probe_host_disabled_after_its_probe_failed(targets, more):
+    """Also if the same host failed once more since, for another reason."""
     t = targets("box")
     site = t.site
     site.npm.hosts = [h for h in site.npm.hosts if h["id"] in (1, 5)]
     site.npm.hosts[-1]["enabled"] = False
     site.kw["probe"].error = "timeout"
     i = go(site)
+    if more:
+        site.npm.put_fail[1] = (500, False)
+        again(site, i)
+        site.npm.put_fail.clear()
     site.npm.hosts[0]["enabled"] = False
     assert again(site, i).error == "no_probe" and on(site, 26) == {1, 5} and t.sent == []
 

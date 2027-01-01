@@ -1079,7 +1079,7 @@ main certificate; in the last three days any gain counts.
   put-back) left on the new certificate is put back first and then switched by a run of its own, with
   the probe. One that cannot be put back is reported and the others go on.
 - **No switch without the probe:** if a probe failed, or the host to probe dropped out after a
-  failure (stuck, nginx error, disabled, deleted), hosts that cannot be probed and the SSH targets
+  failure (stuck, nginx error, deleted), hosts that cannot be probed and the SSH targets
   wait until a probe has succeeded. Only where no host could be probed from the start, or with
   `NPM_TLS_PROBE=off`, it goes without one, as in a switch by click.
 - **Locks:** the background job's lock is held throughout and renewed with every step of the
