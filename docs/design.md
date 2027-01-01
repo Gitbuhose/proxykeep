@@ -968,7 +968,7 @@ general.
 
 _Decided with the maintainer on 2027-01-01, for 0.5.0. Three parts, a pull request each: a) ProxyKeep's side
 (`proxykeep/agents/`, migration 0010), built; b) the agent for the target (`proxykeep/target/`), built; c) pages, upload and
-roll-out. Until c) nothing creates a target, so the port stays closed._
+roll-out, built._
 
 An SSH target needs a client key as a secret file, `SSH_SOURCE`, an SSH server on the target, a host
 key compared by hand and one or two pasted blocks. With an agent the target asks ProxyKeep instead:
@@ -1006,7 +1006,7 @@ everybody and holds both programs, ProxyKeep's address (the one the line used) a
 checksum, no secret. It sits in a function that its last line calls, so nothing of a script cut off on
 its way runs. The code is no part of the address and so in no log, and no argument of a command: every
 user of the target could read it in the process list, pair first and get the key (found in review). With
-`sudo` in front of the line it would be one again, so the line belongs in a root shell; the page has to say so. What the target shall do with a
+`sudo` in front of the line it would be one again, so the line belongs in a root shell; the page says so. What the target shall do with a
 certificate (`agent_target.setup`) comes with the answer to the code: a command, or settings for the
 receiver. So a command must hold no secret. Pasted again, the line updates the program and takes over the form's settings; the settings file before
 stays as `receive.conf.prev`. Without settings in ProxyKeep those on the target stay.
@@ -1050,6 +1050,24 @@ stays as `receive.conf.prev`. Without settings in ProxyKeep those on the target 
   for 400 days: one start with a wrong `DATABASE_URL` must not delete what waits.
 - Targets belong to the `/data` folder they were paired with (`store`): a second container on the
   same database serves its own targets only.
+
+**The pages** (part c). "Targets" holds both kinds, agents first:
+
+- The form asks for name, ProxyKeep's address and what shall happen: files and a reload (buttons fill
+  in the usual nginx and Apache paths; owner, modes and single files are folded away), or a command. ProxyKeep
+  checks the form only for what the receiver would refuse in any case; folders, accounts and the
+  reload program are checked on the target, and the line prints that answer.
+- The address is a proposal from `AGENT_ADDRESS`, else the name the browser used. It is not stored: it
+  counts for the line, and the agent keeps the one it was set up with.
+- The line is shown once, in the answer to the form. Its page asks every 3 s whether the code was used
+  and then goes on. Connected again by somebody else shows as host name, address and time of the connection.
+- Upload, "Send to targets" and orders list agents and SSH targets with a box each. One that
+  is not connected cannot be ticked, and a ticked one that is not stops the upload before NPM, like a bad pair.
+- The roll-out of an order puts the certificate ready for connected agents ticked by default, after the
+  first host serves it, and then is through with them: a target that is switched off does not hold it
+  open, its page and the overview tell. The key of an order stays for seven days if there is any target.
+- Overview: port closed or off with targets there, a target silent for a day, a delivery that
+  failed, an outdated agent. `proxykeep check` connects to the port and compares its certificate.
 
 **Limits of the port:** bodies up to 8 KiB within 5 s, 64 requests at a time, 32 of them with a slow
 body, 4 in the database, the connection limits of `web/connguard.py` with counters of their own. As on

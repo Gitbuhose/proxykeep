@@ -14,6 +14,7 @@ services:
     restart: unless-stopped
     ports:
       - "8080:8080"         # reach ProxyKeep directly on this port, not through NPM (https:// with TLS)
+      - "8439:8439"         # targets with an agent fetch their certificate here (README "Agent targets")
     env_file: .env
     environment:
       NPM_PASSWORD_FILE: /run/secrets/npm_password

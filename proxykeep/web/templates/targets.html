@@ -1,5 +1,5 @@
 {% extends "base.html" %}
-{% from "_macros.html" import push_badge with context %}
+{% from "_macros.html" import push_badge, agent_port_note, delivery_badge with context %}
 {% block title %}{{ t('targets.title') }}{% endblock %}
 {% block content %}
 <h1 class="h3 mb-2">{{ t('targets.title') }}</h1>
@@ -12,6 +12,39 @@
 </div>
 {% endif %}
 
+<h2 class="h5" id="agents">{{ t('agents.title') }}</h2>
+<p class="text-body-secondary small mb-2">{{ t('agents.intro') }}</p>
+{% if agents or not agent.port %}{{ agent_port_note(agent) }}{% endif %}
+{% if agents %}
+<div class="table-responsive mb-2">
+<table class="table table-sm align-middle" id="agents-table">
+  <thead><tr>
+    <th>{{ t('targets.name') }}</th><th>{{ t('agents.status') }}</th><th>{{ t('targets.default') }}</th>
+    <th>{{ t('targets.last') }}</th><th></th>
+  </tr></thead>
+  <tbody>
+  {% for r in agents %}{% set d = latest.get(r.id) %}
+    <tr>
+      <td class="text-break">{{ r.name }}{% if r.hostname %}<div class="small text-body-secondary">{{ r.hostname }} · <span class="font-monospace">{{ r.address }}</span></div>{% endif %}</td>
+      <td class="small">{% if not r.paired %}<span class="badge pk-state-unknown">{{ t('agents.not_connected') }}</span>{% else %}{% if r.silent(now) %}<span class="badge pk-lvl-warn">{{ t('agents.silent') }}</span>{% else %}<span class="badge pk-lvl-ok">{{ t('agents.connected') }}</span>{% endif %}
+        <div class="text-body-secondary">{{ t('agents.seen') }}: {{ fmt_dt(r.seen_at) }}</div>{% endif %}
+        {% if r.version and r.version != agent.version %}<div><span class="badge pk-lvl-info">{{ t('agents.old', version=agent.version) }}</span></div>{% endif %}</td>
+      <td>{{ t('targets.yes') if r.push_default else t('targets.no') }}</td>
+      <td class="small">{% if r.last_not_after %}{{ t('targets.last_value', date=fmt_date(r.last_not_after), sha=r.last_sha256[:12], at=fmt_dt(r.last_at)) }}{% else %}<span class="text-body-secondary">{{ t('targets.last_none') }}</span>{% endif %}
+        {% if d and (d.open or d.color != 'green') %}<div>{{ delivery_badge(d) }}</div>
+        {% elif main and main.not_after and (not r.last_not_after or r.last_not_after < main.not_after) %}<div><span class="badge pk-lvl-warn" data-pk-older-agent="{{ r.id }}">{{ t('targets.older', date=fmt_date(main.not_after)) }}</span></div>{% endif %}</td>
+      <td class="text-end text-nowrap">{% if r.paired %}<a class="btn btn-sm btn-outline-primary" href="/targets/push?agent={{ r.id }}">{{ t('targets.send') }}</a> {% endif %}<a class="btn btn-sm btn-outline-secondary" href="/agents/{{ r.id }}">{{ t('targets.edit') }}</a></td>
+    </tr>
+  {% endfor %}
+  </tbody>
+</table>
+</div>
+{% endif %}
+<p class="mb-4">{% if agent.port %}<a class="btn btn-sm btn-primary" href="/agents/new" id="agent-add">{{ t('agents.new') }}</a>{% endif %}
+  {% if rows or agents %}<a class="btn btn-sm btn-outline-primary" href="/targets/push">{{ t('push.form.title') }}</a>{% endif %}</p>
+
+<h2 class="h5" id="ssh">{{ t('targets.ssh') }}</h2>
+<p class="text-body-secondary small mb-2">{{ t('targets.ssh_intro') }}</p>
 <div class="card mb-4" id="client-key">
   <div class="card-header fw-semibold">{{ t('targets.key.title') }}</div>
   <div class="card-body small">
@@ -28,7 +61,6 @@
   </div>
 </div>
 
-<h2 class="h5">{{ t('targets.list') }}</h2>
 {% if rows %}
 <div class="table-responsive mb-4">
 <table class="table table-sm align-middle" id="targets-table">
@@ -56,7 +88,7 @@
 {% endif %}
 
 {% if pushes %}
-<h2 class="h5">{{ t('targets.pushes') }}</h2>
+<h3 class="h6">{{ t('targets.pushes') }}</h3>
 <div class="table-responsive mb-4">
 <table class="table table-sm align-middle" id="pushes-table">
   <thead><tr><th>{{ t('push.started') }}</th><th>{{ t('push.cert') }}</th><th>{{ t('push.result') }}</th><th></th></tr></thead>
@@ -73,9 +105,8 @@
 </table>
 </div>
 {% endif %}
-<p class="mb-4"><a class="btn btn-sm btn-outline-primary" href="/targets/push">{{ t('push.form.title') }}</a></p>
 
-<h2 class="h5">{{ t('targets.add') }}</h2>
+<h3 class="h6">{{ t('targets.add') }}</h3>
 <form method="post" action="/targets/new" autocomplete="off" class="card" id="target-new">
   <input type="hidden" name="csrf_token" value="{{ csrf_for('/targets/new') }}">
   <div class="card-body">

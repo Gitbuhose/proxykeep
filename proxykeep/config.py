@@ -101,6 +101,16 @@ def _probe(env: Mapping[str, str]) -> str:
     return f"{host}:{int(port)}"
 
 
+AGENT_ADDRESS_RE = re.compile(r"(?:[A-Za-z0-9_](?:[A-Za-z0-9._-]{0,251}[A-Za-z0-9_])?|\[[0-9A-Fa-f:.]{2,45}\])"
+                              r"(?::([1-9][0-9]{0,4}))?")
+
+
+def agent_address_ok(text: str) -> bool:
+    match = AGENT_ADDRESS_RE.fullmatch(text)
+    return bool(match) and int(match.group(1) or 1) <= 65535 and (
+        not text.startswith("[") or _is_ip(text[1:text.index("]")]))
+
+
 def _source(env: Mapping[str, str]) -> str | None:
     """SSH_SOURCE: the address (or addresses and networks, comma-separated) ProxyKeep
     connects from, as an SSH target sees it; goes into `from="..."` as it is. Addresses
@@ -201,6 +211,7 @@ class Settings:
     tls_cert_file: str | None = None   # serve HTTPS: certificate (chain) and its key, as files
     tls_key_file: str | None = None
     ssh_key_file: str | None = None    # stage 3b: client key for SSH targets (path, read when needed)
+    agent_address: str | None = None   # stage 3d: how targets reach ProxyKeep, host or host:port (None: as the browser)
     ssh_source: str | None = None      # stage 3c: where ProxyKeep comes from, for `from=` in the setup block
     agent_port: int = 8439             # stage 3d: where agents fetch their certificate (own HTTPS); 0: off
     acme_directory: str | None = None  # stage 4: directory URL of the ACME CA; empty: ACME is off
@@ -322,6 +333,10 @@ def load(env: Mapping[str, str] | None = None) -> Settings:
     agent_port = _int(env, "AGENT_PORT", 8439 if listen_port != 8439 else 0, 0, 65535)
     if agent_port == listen_port:
         raise ConfigError("AGENT_PORT must not be the same as LISTEN_PORT")
+    agent_address = (env.get("AGENT_ADDRESS") or "").strip() or None
+    if agent_address is not None and not agent_address_ok(agent_address):
+        raise ConfigError("AGENT_ADDRESS must be a host name or address, with a port if it is not AGENT_PORT "
+                          "(192.0.2.10 or proxykeep.example.org:8439; IPv6 in brackets)")
 
     app_secret = _secret(env, "APP_SECRET")
     if app_secret is not None and len(app_secret) < 32:
@@ -393,7 +408,7 @@ def load(env: Mapping[str, str] | None = None) -> Settings:
         tls_key_file=tls_key,
         ssh_key_file=(env.get("SSH_KEY_FILE") or "").strip() or None,
         ssh_source=_source(env),
-        agent_port=agent_port,
+        agent_port=agent_port, agent_address=agent_address,
         acme_directory=_acme_directory(env),
         acme_email=acme_email,
         acme_eab_kid=eab_kid,

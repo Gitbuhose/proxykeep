@@ -1,0 +1,103 @@
+{% extends "base.html" %}
+{% from "_macros.html" import agent_setup_fields, agent_address_field, agent_port_note, delivery_badge, delivery_text with context %}
+{% block title %}{{ t('targets.edit_title', name=row.name) }}{% endblock %}
+{% block content %}
+<h1 class="h3 mb-2">{{ t('targets.edit_title', name=row.name) }}</h1>
+{% if notice %}<div class="alert alert-success py-2" role="status" id="agent-notice">{{ t('agents.done.' ~ notice) }}</div>{% endif %}
+{{ agent_port_note(agent) }}
+{% if problems %}
+<div class="alert alert-danger py-2" role="alert" id="agent-problems">
+  <ul class="mb-0">{% for p in problems %}<li>{{ t(p.key, **field_params(p.params)) }}</li>{% endfor %}</ul>
+</div>
+{% endif %}
+{% if line %}
+<div class="card border-primary mb-3" id="agent-line" data-pk-agent-wait="/agents/{{ row.id }}/state" data-pk-agent-done="/agents/{{ row.id }}?done=connected">
+  <div class="card-header fw-semibold">{{ t('agents.line.title') }}</div>
+  <div class="card-body small">
+    <ol class="mb-2 ps-3">
+      <li>{{ t('agents.line.shell') }}</li>
+      <li>{{ t('agents.line.paste') }}</li>
+    </ol>
+    <pre class="pk-pre pk-copy small mb-2" id="set-up-line">{{ line }}</pre>
+    <p class="mb-2">{{ t('agents.line.help') }}</p>
+    <p class="mb-0" role="status"><span data-pk-agent-waiting hidden>{{ t('agents.line.waiting') }}</span><span data-pk-agent-over hidden>{{ t('agents.line.over') }}</span> <a href="/agents/{{ row.id }}">{{ t('agents.line.look') }}</a></p>
+  </div>
+</div>
+{% endif %}
+<div class="card mb-3" id="agent-status">
+  <div class="card-body">
+    <dl class="row small mb-0">
+      <dt class="col-sm-3">{{ t('agents.status') }}</dt>
+      <dd class="col-sm-9">{% if not row.paired %}<span class="badge pk-state-unknown">{{ t('agents.not_connected') }}</span>{% elif silent %}<span class="badge pk-lvl-warn">{{ t('agents.silent') }}</span>{% else %}<span class="badge pk-lvl-ok">{{ t('agents.connected') }}</span>{% endif %}</dd>
+      {% if row.paired %}
+      <dt class="col-sm-3">{{ t('agents.seen') }}</dt><dd class="col-sm-9">{{ fmt_dt(row.seen_at) }}{% if row.hostname %} · {{ row.hostname }}{% endif %}{% if row.address %} · <span class="font-monospace">{{ row.address }}</span>{% endif %}</dd>
+      <dt class="col-sm-3">{{ t('agents.since') }}</dt><dd class="col-sm-9">{{ fmt_dt(row.paired_at) }}</dd>
+      <dt class="col-sm-3">{{ t('agents.version') }}</dt><dd class="col-sm-9">{{ row.version or '–' }}{% if row.version and row.version != agent.version %} <span class="badge pk-lvl-info" id="agent-old">{{ t('agents.old', version=agent.version) }}</span>{% endif %}</dd>
+      {% endif %}
+      <dt class="col-sm-3">{{ t('targets.last') }}</dt><dd class="col-sm-9">{% if row.last_not_after %}{{ t('targets.last_value', date=fmt_date(row.last_not_after), sha=row.last_sha256[:12], at=fmt_dt(row.last_at)) }}{% else %}{{ t('targets.last_none') }}{% endif %}</dd>
+    </dl>
+    {% if row.paired %}<p class="mb-0 mt-2"><a class="btn btn-sm btn-outline-primary" href="/targets/push?agent={{ row.id }}">{{ t('push.form.title') }}</a></p>{% endif %}
+  </div>
+</div>
+{% if deliveries %}
+<h2 class="h5">{{ t('agents.deliveries') }}</h2>
+<div class="table-responsive mb-3">
+<table class="table table-sm align-middle" id="deliveries-table">
+  <thead><tr><th>{{ t('push.started') }}</th><th>{{ t('push.cert') }}</th><th>{{ t('push.result') }}</th><th>{{ t('push.answer') }}</th></tr></thead>
+  <tbody>
+  {% for d in deliveries %}
+    <tr>
+      <td class="small text-nowrap">{{ fmt_dt(d.created_at) }}</td>
+      <td class="small text-break">{{ d.name }} · {{ t('certs.until', date=fmt_date(d.not_after)) }}</td>
+      <td class="text-nowrap">{{ delivery_badge(d) }}</td>
+      <td class="small"><div>{{ delivery_text(d) }}</div>
+        {% if d.line %}<div class="font-monospace text-break text-body-secondary">{{ d.line }}</div>{% endif %}
+        {% if d.open and d.color and d.next_at %}<div class="text-body-secondary">{{ t('agents.next', at=fmt_dt(d.next_at)) }}</div>{% endif %}</td>
+    </tr>
+  {% endfor %}
+  </tbody>
+</table>
+</div>
+{% endif %}
+{% if not line %}
+<form method="post" action="/agents/{{ row.id }}/line" autocomplete="off" class="card mb-3" id="agent-line-form">
+  <input type="hidden" name="csrf_token" value="{{ csrf_for('/agents/' ~ row.id ~ '/line') }}">
+  <div class="card-header fw-semibold">{{ t('agents.line.title') }}</div>
+  <div class="card-body">
+    <p class="small mb-2">{{ t('agents.line.again') if row.paired else t('agents.line.first') }}</p>
+    <div class="mb-2">{{ agent_address_field(address, agent.port) }}</div>
+    <button class="btn btn-primary btn-sm" type="submit"{% if not agent.port %} disabled{% endif %}>{{ t('agents.line.show') }}</button>
+  </div>
+</form>
+<form method="post" action="/agents/{{ row.id }}" autocomplete="off" class="card mb-3" id="agent-edit" data-pk-agent-form>
+  <input type="hidden" name="csrf_token" value="{{ csrf_for('/agents/' ~ row.id) }}">
+  <div class="card-header fw-semibold">{{ t('agents.settings') }}</div>
+  <div class="card-body">
+    <div class="mb-3">
+      <label class="form-label small mb-1" for="a-name">{{ t('targets.name') }}</label>
+      <input class="form-control form-control-sm" id="a-name" name="name" value="{{ name }}" maxlength="64" required>
+    </div>
+    {{ agent_setup_fields(form) }}
+    <div class="form-check mb-3">
+      <input class="form-check-input" type="checkbox" id="a-default" name="push_default" value="1"{% if push_default %} checked{% endif %}>
+      <label class="form-check-label small" for="a-default">{{ t('agents.default_label') }}</label>
+    </div>
+    {% if row.paired %}<p class="form-text">{{ t('agents.save_help') }}</p>{% endif %}
+    <button class="btn btn-primary btn-sm" type="submit">{{ t('targets.save') }}</button>
+    <a class="btn btn-outline-secondary btn-sm" href="/targets">{{ t('targets.cancel') }}</a>
+  </div>
+</form>
+<form method="post" action="/agents/{{ row.id }}/delete" class="card border-danger-subtle" id="agent-delete">
+  <input type="hidden" name="csrf_token" value="{{ csrf_for('/agents/' ~ row.id ~ '/delete') }}">
+  <div class="card-body">
+    <p class="small mb-2">{{ t('agents.delete_help') }} <code>proxykeep-agent uninstall</code></p>
+    <div class="form-check mb-2">
+      <input class="form-check-input" type="checkbox" id="d-sure" name="sure" value="1" required>
+      <label class="form-check-label small" for="d-sure">{{ t('targets.delete_sure', name=row.name) }}</label>
+    </div>
+    {% if delete_error %}<div class="text-danger small mb-2">{{ t('targets.delete_tick') }}</div>{% endif %}
+    <button class="btn btn-outline-danger btn-sm" type="submit">{{ t('targets.delete') }}</button>
+  </div>
+</form>
+{% endif %}
+{% endblock %}

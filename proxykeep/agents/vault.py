@@ -113,15 +113,15 @@ class Vault(PrivateDir):
         except OSError:
             return timedelta(0)
 
-    def identity(self) -> Identity:
-        """Made on first use. If it is lost, every agent refuses ProxyKeep and has to be set up
+    def identity(self, *, make: bool = True) -> Identity:
+        """Made on first use, if `make`. If it is lost, every agent refuses ProxyKeep and has to be set up
         again, so an unreadable one is an error and never replaced."""
         path = self._dir / IDENTITY
         for _ in range(2):
             try:
                 data = self._read(path, "identity")
             except KeyStoreError as exc:
-                if exc.code != MISSING:
+                if exc.code != MISSING or not make:
                     raise
             else:
                 return self._identity(path, data)

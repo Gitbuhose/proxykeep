@@ -9,7 +9,7 @@ Commands:
     db-status      show the schema version; exit code 3 if it is older than the code
     hash-password  print a hash for ADMIN_PASSWORD_HASH (password from the terminal or stdin)
     set-password   set the password of an account in the database (creates it if missing)
-    check          run the connection test against NPM, the DNS provider and the ACME CA
+    check          run the connection test against NPM, the DNS provider, the ACME CA and the agents' port
     acme-dns-test  add two TXT records at _acme-challenge.<name>, look them up, delete them again
     acme-register  create the account at the ACME CA (once; needs --accept-terms)
     acme-import-account  use the account another ACME client registered (its key from stdin)
@@ -162,6 +162,10 @@ def cmd_check(settings: config.Settings, _args) -> int:
                   f"{tr.t('en', f'targets.key.err.{exc.code}', file=settings.ssh_key_file)}")
     else:
         print("ssh: not configured (SSH_KEY_FILE)")
+    from proxykeep.agents import check as agents
+    for state, name, text in agents.lines(settings) or []:
+        failed = failed or state == agents.FAIL
+        print(f"{state.upper():8} {'agent':5} {name:11} {text}")
     if settings.acme_configured:
         from proxykeep.acme import account
         for c in account.check(settings):

@@ -24,7 +24,7 @@ import logging
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import Connection, Engine, insert, select, update
+from sqlalchemy import Connection, Engine, func, insert, select, update
 
 from proxykeep import sshpush
 from proxykeep.agents import targets
@@ -93,6 +93,21 @@ def recent(conn: Connection, target_id: int | None = None, limit: int = 20) -> l
     if target_id is not None:
         query = query.where(agent_delivery.c.target_id == target_id)
     return [_delivery(r) for r in conn.execute(query)]
+
+
+def for_certificate(conn: Connection, sha256: str) -> list[Delivery]:
+    """The newest delivery of this certificate for each target."""
+    newest = select(func.max(agent_delivery.c.id)).where(agent_delivery.c.sha256 == sha256).group_by(
+        agent_delivery.c.target_id)
+    return [_delivery(r) for r in conn.execute(select(agent_delivery).where(agent_delivery.c.id.in_(newest))
+                                               .order_by(agent_delivery.c.target_name))]
+
+
+def latest(conn: Connection) -> dict[int, Delivery]:
+    """The newest delivery of each target."""
+    newest = select(func.max(agent_delivery.c.id)).group_by(agent_delivery.c.target_id)
+    return {r.target_id: _delivery(r) for r in conn.execute(
+        select(agent_delivery).where(agent_delivery.c.id.in_(newest)))}
 
 
 def for_upload(conn: Connection, cert_action_id: int) -> list[Delivery]:

@@ -118,24 +118,108 @@
 </div>
 {%- endmacro %}
 
-{% macro target_boxes(targets, ticked, key, standalone=False) -%}
-{% if targets %}
-<fieldset class="mb-2" id="ssh-boxes">
+{# Where a certificate goes besides NPM: agents and SSH targets. #}
+{% macro target_boxes(targets, agents, ticked, key, standalone=False) -%}
+{% if targets or agents %}
+<fieldset class="mb-2" id="target-boxes">
   <legend class="form-label small mb-1">{{ t('push.targets_only' if standalone else 'push.targets') }}</legend>
-  {% if key %}
+  {% for r in agents %}
+  <div class="form-check">
+    <input class="form-check-input" type="checkbox" id="agent-{{ r.id }}" name="agent_{{ r.id }}" value="1"{% if r.id in ticked.agents and r.paired %} checked{% endif %}{% if not r.paired %} disabled{% endif %}>
+    <label class="form-check-label small" for="agent-{{ r.id }}">{{ r.name }} <span class="text-body-secondary">{{ t('agents.with_agent') if r.paired else t('agents.not_connected') }}</span></label>
+  </div>
+  {% endfor %}
+  {% if targets and key %}
   {% for r in targets %}
   <div class="form-check">
-    <input class="form-check-input" type="checkbox" id="ssh-{{ r.id }}" name="ssh_{{ r.id }}" value="1"{% if r.id in ticked %} checked{% endif %}>
+    <input class="form-check-input" type="checkbox" id="ssh-{{ r.id }}" name="ssh_{{ r.id }}" value="1"{% if r.id in ticked.ssh %} checked{% endif %}>
     <label class="form-check-label small" for="ssh-{{ r.id }}">{{ r.name }} <span class="text-body-secondary font-monospace">{{ r.address }}</span></label>
   </div>
   {% endfor %}
+  {% endif %}
   {% if not standalone %}<div class="form-text">{{ t('push.targets_help') }}</div>{% endif %}
-  {% else %}
+  {% if targets and not key %}
   <div class="small text-warning-emphasis">{{ t('push.no_key') }} <a href="/targets#client-key">{{ t('nav.targets') }}</a></div>
   {% endif %}
 </fieldset>
 {% endif %}
 {%- endmacro %}
+
+{# One delivery to an agent, and the result after an upload. #}
+{% macro delivery_badge(d) -%}
+{% if d.open and not d.color %}<span class="badge pk-state-unknown">{{ t('agents.state.waiting') }}</span>{% else %}<span class="badge pk-lvl-{{ {'green': 'ok', 'yellow': 'warn', 'red': 'danger'}.get(d.color, 'muted') }}">{{ t('agents.state.again' if d.open else 'agents.color.' ~ d.color) }}</span>{% endif %}
+{%- endmacro %}
+
+{% macro delivery_text(d) -%}
+{% if d.kind %}{{ t('agents.kind.' ~ d.kind) if d.kind in ('not_paired', 'unwritable', 'replaced', 'reconnected', 'removed', 'expired', 'lost', 'mismatch', 'unparsed', 'transport') else t('push.kind.' ~ d.kind) }}{% elif d.tries %}{{ t('agents.fetched', at=fmt_dt(d.fetched_at)) }}{% else %}{{ t('agents.waits') }}{% endif %}
+{%- endmacro %}
+
+{% macro offer_summary(offered) -%}
+<div class="alert alert-info py-2" role="status" id="offer-summary">
+  {{ t('agents.summary') }}
+  {% for d in offered %}<a href="/agents/{{ d.target_id }}">{{ d.target_name }}</a> {{ delivery_badge(d) }} {% endfor %}
+</div>
+{%- endmacro %}
+
+{# What an agent does with a certificate (agents/setup.py). #}
+{% macro agent_field(form, name, required=False, mono=True, hint=True) %}
+<label class="form-label small mb-1" for="a-{{ name }}">{{ t('agents.field.' ~ name) }}</label>
+<input class="form-control form-control-sm{% if mono %} font-monospace{% endif %}" id="a-{{ name }}" name="{{ name }}" value="{{ form.values.get(name, '') }}" maxlength="1000" spellcheck="false" autocapitalize="off"{% if hint %} placeholder="{{ t('agents.hint.' ~ name) }}"{% endif %}>
+{% endmacro %}
+
+{% macro agent_setup_fields(form) %}
+<fieldset class="mb-3">
+  <legend class="form-label small mb-1">{{ t('agents.what') }}</legend>
+  <div class="form-check">
+    <input class="form-check-input" type="radio" id="a-kind-receive" name="kind" value="receive"{% if form.kind != 'command' %} checked{% endif %}>
+    <label class="form-check-label small" for="a-kind-receive">{{ t('agents.what.receive') }}</label>
+  </div>
+  <div class="form-check">
+    <input class="form-check-input" type="radio" id="a-kind-command" name="kind" value="command"{% if form.kind == 'command' %} checked{% endif %}>
+    <label class="form-check-label small" for="a-kind-command">{{ t('agents.what.command') }}</label>
+  </div>
+</fieldset>
+<div data-pk-kind="receive" class="mb-3">
+  <div class="mb-2" data-pk-templates hidden>
+    <span class="small text-body-secondary">{{ t('agents.templates') }}</span>
+    <button type="button" class="btn btn-sm btn-outline-secondary" data-pk-fullchain="/etc/nginx/ssl/fullchain.pem" data-pk-key="/etc/nginx/ssl/privkey.pem" data-pk-reload="systemctl reload nginx">nginx</button>
+    <button type="button" class="btn btn-sm btn-outline-secondary" data-pk-fullchain="/etc/apache2/ssl/fullchain.pem" data-pk-key="/etc/apache2/ssl/privkey.pem" data-pk-reload="systemctl reload apache2">Apache</button>
+  </div>
+  <div class="row g-2 mb-2">
+    <div class="col-md-6">{{ agent_field(form, 'fullchain') }}</div>
+    <div class="col-md-6">{{ agent_field(form, 'key') }}</div>
+  </div>
+  <div class="form-text mb-2">{{ t('agents.paths_help') }}</div>
+  <div class="row g-2 mb-2">
+    <div class="col-md-6">{{ agent_field(form, 'reload') }}</div>
+    <div class="col-md-6">{{ agent_field(form, 'names') }}</div>
+  </div>
+  <div class="form-text mb-2">{{ t('agents.reload_help') }}</div>
+  <details{% if form.more %} open{% endif %}>
+    <summary class="small">{{ t('agents.more') }}</summary>
+    <div class="row g-2 mt-1">
+      {% for name in ('cert', 'chain') %}<div class="col-md-6">{{ agent_field(form, name) }}</div>{% endfor %}
+      {% for name in ('owner', 'group', 'key_mode', 'cert_mode') %}<div class="col-6 col-md-3">{{ agent_field(form, name) }}</div>{% endfor %}
+    </div>
+  </details>
+</div>
+<div data-pk-kind="command" class="mb-3">
+  <label class="form-label small mb-1" for="a-command">{{ t('agents.command') }}</label>
+  <input class="form-control form-control-sm font-monospace" id="a-command" name="command" value="{{ form.command }}" maxlength="1000" spellcheck="false" autocapitalize="off">
+  <div class="form-text">{{ t('agents.command_help') }}</div>
+</div>
+{% endmacro %}
+
+{% macro agent_address_field(address, port) %}
+<label class="form-label small mb-1" for="a-address">{{ t('agents.address') }}</label>
+<input class="form-control form-control-sm font-monospace" id="a-address" name="address" value="{{ address }}" maxlength="260" spellcheck="false" autocapitalize="off" required>
+<div class="form-text">{{ t('agents.address_help', port=port) }}</div>
+{% endmacro %}
+
+{% macro agent_port_note(agent) %}
+{% if not agent.port %}<div class="alert alert-warning py-2" role="alert" id="agent-off">{{ t('agents.off') }}</div>
+{% elif agent.error %}<div class="alert alert-danger py-2" role="alert" id="agent-error">{{ t('agents.port_error', error=agent.error) }}</div>{% endif %}
+{% endmacro %}
 
 {# The text to paste on an SSH target (stage 3c); a click selects all of it. #}
 {% macro setup_block(text, source, install) %}

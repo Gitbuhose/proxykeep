@@ -71,12 +71,18 @@ Die ausführliche Anleitung steht in der [englischen README](README.md). Das Wic
   Rewrite-Ziel richten, ausgeschalteten einschalten, verwaisten löschen – jeweils mit
   Bestätigungsseite. Änderungen an Hosts und Rewrites lassen sich im Verlauf rückgängig
   machen, solange der Eintrag noch so ist, wie ProxyKeep ihn hinterlassen hat.
-- **SSH-Ziele** (Seite „SSH-Ziele“): Dienste außerhalb von NPM bekommen nach einem Upload
+- **Ziele mit Agent** (Seite „Ziele“): Ein kleines Programm auf dem Ziel holt das Zertifikat
+  selbst ab, ohne SSH-Zugang. Formular ausfüllen, die angezeigte Zeile auf dem Ziel in einer
+  Root-Shell (`sudo -i`) einfügen, fertig. Das Ziel braucht `curl`, Python ab 3.9 und Zugang
+  zu ProxyKeep auf Port 8439 (steht in `compose.yaml`); `AGENT_ADDRESS` gibt die Adresse in der Zeile
+  vor. Bis das Ziel ihn geholt hat, liegt der Schlüssel verschlüsselt unter `/data/agents`; nur das Ziel
+  kann ihn öffnen. Nach geänderten Einstellungen dort eine neue Zeile einfügen.
+- **SSH-Ziele** (Seite „Ziele“): Dienste außerhalb von NPM bekommen nach einem Upload
   Kette und Schlüssel per SSH, im Hintergrund, mit Ergebnis je Ziel (grün, rot, gelb =
   erneut senden). Auf dem Ziel läuft ein Empfänger als Forced Command; der Host-Key wird
   beim Anlegen per Fingerabdruck bestätigt und danach festgehalten. Client-Schlüssel:
   Ed25519 ohne Passphrase in `SSH_KEY_FILE` (siehe `secrets/README.md`). Erneut senden geht
-  ohne NPM über „An SSH-Ziele senden“. Die Seite eines Ziels zeigt einen
+  ohne NPM über „An Ziele senden“. Die Seite eines Ziels zeigt einen
   Einrichtungsblock, der dort als root eingefügt wird und `authorized_keys` einträgt
   (Absenderadresse in `SSH_SOURCE`). Für Dienste ohne eigenen Empfangsbefehl gibt es den
   Empfänger `proxykeep/target/proxykeep-receive` (Python ab 3.9, Einstellungen in

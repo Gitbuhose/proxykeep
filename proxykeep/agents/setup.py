@@ -21,7 +21,12 @@ from __future__ import annotations
 
 import json
 import re
+import shlex
+from dataclasses import dataclass, field
 from importlib import resources
+
+from proxykeep.certcheck import Problem
+from proxykeep.config import agent_address_ok
 
 HOST_RE = re.compile(r"(?:[A-Za-z0-9._-]{1,253}|\[[0-9A-Fa-f:.]{2,45}\])(?::[0-9]{1,5})?")
 END = "PROXYKEEP_END_OF_FILE"
@@ -75,6 +80,84 @@ class Script:
             return None
         address = host if re.search(r":[0-9]+\Z", host) and not host.endswith("]") else f"{host}:443"
         return self._text.replace("@address@", address).replace("@sha256@", sha256)
+
+
+# --- what the target shall do with a certificate ------------------------------------------------
+
+RECEIVE, COMMAND = "receive", "command"
+PATHS = ("fullchain", "key", "cert", "chain")
+FIELDS = (*PATHS, "names", "reload", "owner", "group", "key_mode", "cert_mode")     # of proxykeep-receive
+MORE = ("cert", "chain", "owner", "group", "key_mode", "cert_mode")
+MAX_VALUE, MAX_COMMAND = 1000, 1000
+MODES = {"key_mode": 0o660, "cert_mode": 0o664}         # as in proxykeep-receive
+ACCOUNT_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]{0,31}")
+
+
+@dataclass(frozen=True)
+class Form:
+    kind: str = RECEIVE
+    command: str = ""
+    values: dict[str, str] = field(default_factory=dict)
+
+    @property
+    def more(self) -> bool:
+        """Is one of the fields set that the page folds away?"""
+        return any(self.values.get(k) for k in MORE)
+
+
+def form_of(text: str | None) -> Form:
+    """The form that shows a stored set-up."""
+    value = decode(text) or {}
+    if isinstance(value.get(COMMAND), str):
+        return Form(COMMAND, value[COMMAND])
+    receive = value.get(RECEIVE)
+    return Form(RECEIVE, "", {k: v for k, v in receive.items() if k in FIELDS and isinstance(v, str)}
+                if isinstance(receive, dict) else {})
+
+
+def check(form: Form) -> tuple[str | None, list[Problem]]:
+    """(JSON for `agent_target.setup`, problems). What only the target knows – folders, owners, the
+    reload program – the receiver checks there, and the set-up line shows its answer."""
+    if form.kind == COMMAND:
+        command = form.command.strip()
+        if not command or not command.isprintable() or len(command) > MAX_COMMAND:
+            return None, [Problem("agents.err.command", {"max": MAX_COMMAND})]
+        return json.dumps({COMMAND: command}), []
+    values = {k: form.values.get(k, "").strip() for k in FIELDS}
+    values = {k: v for k, v in values.items() if v}
+    bad = [k for k, v in values.items() if not v.isprintable() or "#" in v or len(v) > MAX_VALUE]
+    problems = [Problem("agents.err.value", {"field": k}) for k in bad]
+    for name in PATHS:
+        path = values.get(name, "")
+        if name in bad:
+            continue
+        if not path and name in ("fullchain", "key"):
+            problems.append(Problem("agents.err.path_missing", {"field": name}))
+        elif path and (not path.startswith("/") or path.endswith("/")):
+            problems.append(Problem("agents.err.path", {"field": name}))
+    paths = [values[p] for p in PATHS if p in values]
+    if len(set(paths)) != len(paths):
+        problems.append(Problem("agents.err.same_path"))
+    for name, most in MODES.items():
+        mode = values.get(name)
+        if mode and not (re.fullmatch(r"0?[0-7]{3}", mode) and int(mode, 8) & ~most == 0 and int(mode, 8) & 0o400):
+            problems.append(Problem("agents.err.mode", {"field": name, "max": f"{most:o}"}))
+    problems += [Problem("agents.err.account", {"field": k}) for k in ("owner", "group")
+                 if k in values and not ACCOUNT_RE.fullmatch(values[k])]
+    try:
+        shlex.split(values.get("reload", ""))
+    except ValueError:
+        problems.append(Problem("agents.err.reload"))
+    return (None, problems) if problems else (json.dumps({RECEIVE: values}), [])
+
+
+def address(text: str, port: int) -> str | None:
+    """host:port for the line from what somebody typed (`port` if there is none); None if it is no
+    address."""
+    text = text.strip()
+    if not agent_address_ok(text):
+        return None
+    return text if re.search(r":[0-9]+\Z", text) and not text.endswith("]") else f"{text}:{port}"
 
 
 def decode(text: str | None) -> dict | None:

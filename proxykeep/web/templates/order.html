@@ -1,5 +1,5 @@
 {% extends "base.html" %}
-{% from "_macros.html" import order_status, order_error, rollout_error, problems, hints, action_msg, push_summary, target_boxes with context %}
+{% from "_macros.html" import order_status, order_error, rollout_error, problems, hints, action_msg, push_summary, offer_summary, target_boxes with context %}
 {% block head %}{% if o.running or o.status == 'uploading' or (rolled and rolled[0].status == 'running') or (roll and roll.running and not roll.error) %}<meta http-equiv="refresh" content="10;url=/orders/{{ o.id }}">{% endif %}{% endblock %}
 {% block title %}{{ t('order.title', id=o.id) }}{% endblock %}
 {% block content %}
@@ -57,6 +57,7 @@
 <div class="alert alert-success py-2" role="status">{{ action_msg(action) }} <a href="/certificates">{{ t('nav.certificates') }}</a></div>
 {% endif %}
 {% if pushed %}{{ push_summary(pushed) }}{% endif %}
+{% if offered %}{{ offer_summary(offered) }}{% endif %}
 {% if checked and checked.problems %}
 <div class="alert alert-danger py-2" role="alert" id="upload-problems">
   <div class="fw-semibold">{{ t('upload.check_failed') if clicked else t('order.not_yet') }}</div>
@@ -72,7 +73,7 @@
   {{ hints(checked.hints) }}
 </div>
 {% endif %}
-{% if o.has_key and not elsewhere and (o.status == 'fetched' or targets) and not (roll and roll.running) %}
+{% if o.has_key and not elsewhere and (o.status == 'fetched' or targets or agents) and not (roll and roll.running) %}
 <form method="post" action="/orders/{{ o.id }}/upload" class="card mb-3" id="order-upload">
   <input type="hidden" name="csrf_token" value="{{ csrf_for('/orders/' ~ o.id ~ '/upload') }}">
   <div class="card-body">
@@ -81,13 +82,13 @@
       <label class="form-label small mb-1" for="up-name">{{ t('upload.name') }}</label>
       <input class="form-control form-control-sm" id="up-name" name="name" maxlength="100" value="{{ name }}" spellcheck="false">
     </div>
-    {{ target_boxes(targets, ticked, ssh_key) }}
+    {{ target_boxes(targets, agents, ticked, ssh_key) }}
     <button class="btn btn-sm btn-primary" type="submit">{{ t('order.upload') }}</button>
     <div class="form-text">{{ t('order.upload_help') }}</div>
     {% else %}
     <p class="small mb-2">{{ t('order.key_until', date=fmt_dt(o.key_until)) }}</p>
-    {{ target_boxes(targets, ticked, ssh_key, standalone=True) }}
-    <button class="btn btn-sm btn-primary" type="submit"{% if not ssh_key %} disabled{% endif %}>{{ t('push.form.submit') }}</button>
+    {{ target_boxes(targets, agents, ticked, ssh_key, standalone=True) }}
+    <button class="btn btn-sm btn-primary" type="submit"{% if not ssh_key and not agents %} disabled{% endif %}>{{ t('push.form.submit') }}</button>
     {% endif %}
   </div>
 </form>

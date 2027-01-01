@@ -40,7 +40,7 @@
       <span class="pk-node-v">{{ inv.hosts | length }} <small>{{ t('overview.hosts') }}</small></span>
       <span class="pk-node-s">{% if left is not none %}<span class="pk-txt-{{ light(left) }} fw-semibold">{{ t('cert.days', count=left) if left >= 0 else t('cert.expired') }}</span> · {{ t('overview.cert_hosts', used=main.hosts, total=inv.hosts | length) }}{% elif main %}{{ t('overview.cert_unreadable', name=main.npm.name) }}{% else %}{{ t('overview.no_cert') }}{% endif %}</span>
     </li>
-    <li class="pk-wire pk-wire-ssh" aria-hidden="true"><span>SSH</span></li>
+    <li class="pk-wire pk-wire-ssh" aria-hidden="true"><span>{{ t('overview.path.targets') }}</span></li>
     <li class="pk-node">
       <span class="pk-node-k">{{ t('nav.targets') }}</span>
       <span class="pk-node-v">{{ targets | length }}</span>

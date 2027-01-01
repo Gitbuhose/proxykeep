@@ -34,15 +34,15 @@ does what neither interface can:
 > an own certificate with key check, switches proxy hosts to it, cleans up expired
 > certificates, creates a proxy host together with its DNS rewrites, repairs rewrites from
 > the comparison, undoes host and rewrite changes, and pushes certificate and key to
-> [SSH targets](#ssh-targets). New in v0.4: it [orders certificates](#order-a-certificate-acme)
+> [other services](#targets-outside-npm). New in v0.4: it [orders certificates](#order-a-certificate-acme)
 > from a commercial ACME CA and, if you want, rolls them out by itself. It runs in a real
 > setup; wider use is still missing. The roll-out without a click has run only against a
 > test instance of NPM so far.
 
 ## What it shows
 
-- **Overview:** the certificate most proxy hosts use, with days left; hosts, rewrites, SSH
-  targets and a list of what needs attention (nginx errors, certificates that are expired or do not
+- **Overview:** the certificate most proxy hosts use, with days left; hosts, rewrites,
+  targets outside NPM and a list of what needs attention (nginx errors, certificates that are expired or do not
   cover a host's domains, broken rewrite chains, orphaned rewrites, expired unused
   certificates, a newer certificate waiting to be rolled out).
 - **Proxy hosts:** domains with their DNS finding, target, certificate, access list,
@@ -120,15 +120,48 @@ certificates. AdGuard Home is replaced by a stand-in shaped after answers measur
 on a live installation; reading rewrites was tried on AdGuard Home v1.0.0, and the CI
 creates hosts in a real NPM 2.17.1 and writes rewrites to a real AdGuard Home v1.0.2.
 
-## SSH targets
+## Targets outside NPM
 
 Services outside NPM can get the same certificate: a service that must stay reachable
-while NPM restarts, or one that is not behind NPM at all. ProxyKeep pushes chain and key
-to them over SSH; the receiving side is a small command on the target that sshd runs as
-a forced command (contract in `docs/design.md`, "Stage 3b").
+while NPM restarts, or one that is not behind NPM at all. There are two ways, side by side on
+the page "Targets": an agent on the target that fetches it, or a push over SSH. The agent is
+quicker to set up; SSH suits a target that must not open connections to ProxyKeep or has no
+root access for the agent.
+
+### Agent targets
+
+On "Targets" choose "New target with an agent" and say what shall happen there: write files and
+reload a service, or run the service's own receiving command. The next page shows one line to
+paste on the target in a root shell (`sudo -i`; not with `sudo` in front of the line, or other
+users of that machine could read the code). It installs the agent, connects it and starts a timer;
+the page goes on by itself once the target is connected.
+
+- **The target needs** Linux, root, `curl`, Python 3.9 or newer as `/usr/bin/python3`, systemd or a
+  running cron, and a way to ProxyKeep on port 8439 (`compose.yaml` maps it; open it in the
+  firewall for the targets only).
+- **Address:** the name or address of the Docker host, not that of a proxy in front of
+  ProxyKeep. The page proposes the one in your browser's address bar; `AGENT_ADDRESS` sets it.
+- **The line** holds a code that works for one hour and one target, and the checksum of
+  ProxyKeep's key: curl and the agent talk to nobody else. So it needs no certificate of a CA on this port.
+- **The agent** asks every five minutes. It gives chain and key to the
+  [receiver](#ssh-targets) that comes with it, or to your command, as root on stdin (contract in
+  `docs/design.md`, "Stage 3b"), and reports the answer. Put no password into the command.
+- **Until the target has fetched it**, a certificate waits with its key under `/data/agents`, encrypted so
+  that only the token on that target opens it. ProxyKeep forgets it once the target has confirmed it,
+  a newer one replaces it or it expires. After an error the target tries again later by itself.
+- **Changed settings and a new agent version** reach the target when you paste a new line there.
+  ProxyKeep never updates the agent by itself and a delivery never carries a command.
+- **On the target:** `proxykeep-agent run` asks at once, `status` shows what is set up, `remove`
+  takes one target away, `uninstall` all of it. Installed certificates stay.
+- **A target not heard of for a day** shows on the overview, and so does a certificate that did not arrive.
+
+### SSH targets
+
+ProxyKeep pushes chain and key to these over SSH; the receiving side is a small command on the
+target that sshd runs as a forced command (contract in `docs/design.md`, "Stage 3b").
 
 - **Client key:** one Ed25519 key without passphrase for all targets, from
-  `SSH_KEY_FILE` (see `secrets/README.md`). The page "SSH targets" shows its public key
+  `SSH_KEY_FILE` (see `secrets/README.md`). The page "Targets" shows its public key
   and the line for the receiver's `authorized_keys`:
 
       from="<address ProxyKeep connects from>",restrict,command="<receiving command>" ssh-ed25519 AAAA… proxykeep
@@ -164,9 +197,9 @@ a forced command (contract in `docs/design.md`, "Stage 3b").
   another host key, key not accepted – a person must look) or yellow (not reachable, no
   answer within 75 s, connection lost, "try again later", ProxyKeep stopped meanwhile).
   Nothing is retried automatically: the key is gone once the push ends. The page
-  "SSH targets" lists recent pushes and marks targets whose last confirmed certificate is
+  "Targets" lists recent pushes and marks targets whose last confirmed certificate is
   older than NPM's main certificate.
-- **Push again** ("Push to SSH targets", or "Send" at a target): certificate, chain and key
+- **Push again** ("Send to targets", or "Send" at a target): certificate, chain and key
   once more, the same checks as an upload, nothing goes to NPM.
 - ProxyKeep uses only that key and the pinned host key: no agent, no `~/.ssh/config`, no
   `known_hosts` file, no forwarding. It asks the target for the command `false`, so a
@@ -189,12 +222,12 @@ ACME with external account binding, proves the domain with TXT records in your p
    `ACME_EAB_KID` and `ACME_EAB_HMAC`), `proxykeep acme-dns-test example.org`, `proxykeep check`.
 3. **Orders → Order now.** The page shows each step; the order goes on in the background, also
    after a restart. From 20 days before the certificate in use ends one starts by itself.
-4. **Put into NPM**, with a click, and to the ticked SSH targets; then switch the hosts as after an
+4. **Put into NPM**, with a click, and to the ticked targets; then switch the hosts as after an
    upload.
 
 **Without a click:** with `ACME_ROLLOUT=auto` ProxyKeep does step 4 by itself once the
 certificate in use ends within `ACME_RENEW_DAYS`: into NPM, all its proxy hosts (one first, with the
-TLS probe) and those an earlier roll-out left on an older certificate, then the SSH targets that are ticked by default. It stops at the first
+TLS probe) and those an earlier roll-out left on an older certificate, then the targets that are ticked by default. It stops at the first
 error, puts that host back and tries again later; the overview says how it went. Undo works as after
 any switch, and what you undo or stop stays that way. Do not let another tool switch certificates in
 NPM at the same time.
@@ -216,7 +249,7 @@ has the key can order certificates in your name, so do not leave copies of it ar
 
 A bought certificate ordered again in the middle of its period is often only a re-issue with
 the old expiry; the page says so. Do not revoke the old certificate then: it is the one in use.
-The new key lies encrypted under `/data/acme` until the certificate is in NPM (with SSH targets
+The new key lies encrypted under `/data/acme` until the certificate is in NPM (with targets outside NPM
 up to seven days longer) and is then deleted.
 
 ## Why
@@ -390,6 +423,8 @@ them all with comments. Passwords can be given as files (`NPM_PASSWORD_FILE`,
 | `TZ` | `UTC` | time zone for display; the database always stores UTC |
 | `LISTEN_PORT` | `8080` | port inside the container (the health check follows it) |
 | `TLS_CERT_FILE`, `TLS_KEY_FILE` | – | serve HTTPS: certificate (PEM, may hold the chain) and its key (PEM, no password); both or neither |
+| `AGENT_PORT` | `8439` | port in the container where [agents](#agent-targets) fetch their certificate, HTTPS with a certificate of its own; open only while there is such a target; `0` = off |
+| `AGENT_ADDRESS` | – | how those targets reach ProxyKeep, `host` or `host:port` (the Docker host and the port it maps); without it the page proposes the browser's address |
 | `SSH_KEY_FILE` | – | Ed25519 private key without passphrase for [SSH targets](#ssh-targets), readable for user 10001; without it pushing over SSH is off |
 | `SSH_SOURCE` | – | address ProxyKeep connects from, as an SSH target sees it (behind Docker's NAT the Docker host's); several addresses or networks comma-separated; only for `from=` in the setup block |
 | `ACME_DIRECTORY` | – | directory URL of an ACME CA (`https://`), see [Order a certificate](#order-a-certificate-acme) |
@@ -400,7 +435,7 @@ them all with comments. Passwords can be given as files (`NPM_PASSWORD_FILE`,
 | `IONOS_API_KEY` | – | API key for `ACME_DNS_PROVIDER=ionos`, as `<public prefix>.<secret>`; it can change every zone of the account |
 | `ACME_NAMES` | – | names of the certificate to order, comma-separated, e.g. `*.example.org,example.org` |
 | `ACME_RENEW_DAYS` | `20` | days before the certificate in use ends from which an order starts by itself; `0` = only by hand. Keep it well below the lifetime of the certificates, or orders follow each other every three days |
-| `ACME_ROLLOUT` | `click` | `auto`: the new certificate goes into NPM, onto the proxy hosts and to the SSH targets by itself |
+| `ACME_ROLLOUT` | `click` | `auto`: the new certificate goes into NPM, onto the proxy hosts and to the targets by itself |
 | `ACME_DNS_WAIT` | `120` | seconds between adding the TXT records and telling the CA to look |
 
 ### Database
