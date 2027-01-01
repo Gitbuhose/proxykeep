@@ -18,7 +18,8 @@ Until version 1.0, only the newest release and `main` receive fixes.
 
 ## Design rules that reports can be checked against
 
-- Private keys never go into the database, a log or onto the disk.
+- Private keys never go into the database, a log or onto the disk in a form that a copy of
+  `/data` opens (two exceptions, encrypted: `docs/design.md`, stages 3d and 4).
 - Responses from NPM are never logged or shown raw (they can contain private keys).
 - Credentials come only from environment variables or `*_FILE` secret files.
 - Every request that changes data needs a signed-in session (or, for sign-in and setup, a

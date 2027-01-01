@@ -1,0 +1,57 @@
+-- SPDX-License-Identifier: GPL-3.0-or-later
+-- ProxyKeep schema 10 (SQLite): targets with an agent that fetches its certificate (stage 3d).
+-- `agent_target` is one target. `code_sha256` is the digest of the one-time code of the set-up
+-- line, `token_sha256` the digest of the token the agent made; neither is stored itself.
+-- `public_key` is what a parcel for this target is encrypted with; `wrapped_key` is its private
+-- half, encrypted with the token, so nothing here opens a parcel. `store` names the folder under
+-- /data that has the parcels and the identity the agent knows. `setup` (JSON) is what the set-up
+-- writes on the target. A removed target keeps its row, without token and keys.
+-- `agent_delivery` is one certificate for one target: name, SHA-256 of the leaf and expiry, never
+-- the key. `new` until its parcel is on the disk, then `waiting`, in the end `done`; colour, kind,
+-- line and exit code are those of the last answer. Times are UTC. Nothing is ever deleted.
+
+CREATE TABLE IF NOT EXISTS agent_target (
+    id              INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+    name            VARCHAR(64) NOT NULL,
+    setup           TEXT NULL,
+    push_default    BOOLEAN NOT NULL,
+    code_sha256     VARCHAR(64) NULL,
+    code_until      DATETIME NULL,
+    token_sha256    VARCHAR(64) NULL UNIQUE,
+    public_key      VARCHAR(64) NULL,
+    wrapped_key     VARCHAR(255) NULL,
+    store           VARCHAR(32) NULL,
+    paired_at       DATETIME NULL,
+    address         VARCHAR(64) NULL,
+    hostname        VARCHAR(64) NULL,
+    version         VARCHAR(32) NULL,
+    seen_at         DATETIME NULL,
+    last_not_after  DATETIME NULL,
+    last_sha256     VARCHAR(64) NULL,
+    last_at         DATETIME NULL,
+    created_at      DATETIME NOT NULL,
+    updated_at      DATETIME NOT NULL,
+    removed_at      DATETIME NULL
+);
+
+CREATE TABLE IF NOT EXISTS agent_delivery (
+    id              INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+    target_id       INTEGER NOT NULL REFERENCES agent_target(id),
+    target_name     VARCHAR(64) NOT NULL,
+    cert_action_id  INTEGER NULL,
+    name            VARCHAR(255) NOT NULL,
+    sha256          VARCHAR(64) NOT NULL,
+    not_after       DATETIME NOT NULL,
+    actor           VARCHAR(64) NOT NULL,
+    status          VARCHAR(10) NOT NULL,
+    color           VARCHAR(10) NULL,
+    kind            VARCHAR(20) NULL,
+    line            VARCHAR(255) NULL,
+    exit_status     INTEGER NULL,
+    tries           INTEGER NOT NULL,
+    next_at         DATETIME NULL,
+    created_at      DATETIME NOT NULL,
+    fetched_at      DATETIME NULL,
+    answered_at     DATETIME NULL,
+    finished_at     DATETIME NULL
+);

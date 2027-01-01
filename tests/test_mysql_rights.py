@@ -160,3 +160,27 @@ def test_push_to_ssh_targets_with_select_insert_update(limited, tmp_path, rec):
         assert r.status_code == 303
     make_client(config.load(env), trust=trust())           # recovery at start
     assert "pushes-table" in c.get("/targets").text
+
+
+def test_agent_targets_with_select_insert_update(limited, tmp_path):
+    """Pairing, a delivery to its end, replacing and removing need no DELETE either."""
+    import secrets
+
+    from test_agents import NOW, Site, answer_for
+
+    from proxykeep.agents import deliver, targets
+    engine = make_engine(*limited)
+    site = Site(engine, tmp_path)
+    target, token = site.add()
+    site.offer(days_left=60)
+    [delivery], payload, _ = site.offer()
+    assert site.fetch(token).delivery_id == delivery
+    assert site.report(token, delivery, 0, answer_for(payload.reveal().encode())).color == "green"
+    site.offer()
+    code = targets.new_code(engine, target, NOW)
+    assert targets.pair(engine, site.store, code, secrets.token_urlsafe(32), targets.Agent(), NOW)[1]
+    assert targets.edit(engine, target, "new", False, None) and targets.remove(engine, target)
+    deliver.close_open(engine, site.vault, target, deliver.REMOVED)
+    deliver.sweep(engine, site.vault, NOW)
+    assert site.vault.parcels() == []
+    engine.dispose()

@@ -172,9 +172,11 @@ and SBOM from the workflow; cosign signatures as an option. The image runs as us
   stay and are named in a warning.
 - **Optional (later):** trust a header from a sign-in proxy in front (Authelia,
   Authentik), only when switched on explicitly and only from a configured proxy address.
-- **Private keys never go into the database, a log or onto the disk** – with one exception
-  for stage 4 (decided 2026-12-09, see there): the ACME account key and the key of an order
-  that is still running are kept on the disk, encrypted with a secret from outside `/data`.
+- **Private keys never go into the database, a log or onto the disk** – with two exceptions:
+  for stage 4 (decided 2026-12-09, see there) the ACME account key and the key of an order
+  that is still running are kept on the disk, encrypted with a secret from outside `/data`;
+  for stage 3d (decided 2027-01-01, see there) a certificate's key waits on the disk for the
+  target's agent, encrypted so that only that target's token opens it.
   Upload as a text
   field ("choose file" fills it in the browser), not as `UploadFile` – Starlette writes
   larger uploads to a temporary file. To NPM the key goes as a multipart part with a file
@@ -193,7 +195,8 @@ and SBOM from the workflow; cosign signatures as an option. The image runs as us
 Tables: `schema_version`, `account`, `setting` (stage 0); `run`, `run_host`, `run_lock`
 (stage 2a, migration 0002); `cert_action` (stage 2b, migration 0003); `change_action`
 (stage 3, migration 0004); `ssh_target` (stage 3b, migration 0005); `ssh_push`, `ssh_push_target` (stage 3b, migration
-0006); column `ssh_target.receiver` (stage 3c, migration 0007). Proxy hosts, certificates and rewrites are **never mirrored**; they are always read live.
+0006); column `ssh_target.receiver` (stage 3c, migration 0007); `acme_order`, `acme_rollout` (stage 4, migrations
+0008 and 0009); `agent_target`, `agent_delivery` (stage 3d, migration 0010). Proxy hosts, certificates and rewrites are **never mirrored**; they are always read live.
 
 | | Example | For |
 |---|---|---|
@@ -961,6 +964,76 @@ general.
 3. The replaced files are kept once as `*.prev`; no history beyond that.
 4. Python 3.9 is the oldest version on a target (Debian 11).
 
+## Stage 3d: agent targets (decided 2027-01-01)
+
+_Decided with the maintainer on 2027-01-01, for 0.5.0. Three parts, a pull request each: a) ProxyKeep's side
+(`proxykeep/agents/`, migration 0010), built; b) the agent for the target; c) pages, upload and
+roll-out. Until c) nothing creates a target, so the port stays closed._
+
+An SSH target needs a client key as a secret file, `SSH_SOURCE`, an SSH server on the target, a host
+key compared by hand and one or two pasted blocks. With an agent the target asks ProxyKeep instead:
+a short form, and one line pasted on the target as root. SSH targets stay as they are.
+
+**What happens.** The agent, started every five minutes by a timer, asks over HTTPS whether something
+waits. If so it gets chain and key, hands them to the receiving command on its machine – the contract
+of stage 3b, so the same receivers serve both ways – and reports the command's line and exit code,
+which ProxyKeep reads as it reads them over SSH.
+
+**A port of its own** (`AGENT_PORT`, default 8439, 0 = off; `agents/server.py`), HTTPS with a
+self-signed certificate ProxyKeep makes itself and keeps under `/data/agents/`. The set-up line
+carries its fingerprint, and the agent talks to nobody else. So it needs no certificate of a CA and no
+HTTPS on the web interface. It knows three requests (`/v1/pair`, `/v1/fetch`, `/v1/report`), no pages and no
+sign-in. It is open only while there are agent targets. If the port is taken, ProxyKeep runs without it and says so.
+
+**Pairing** (`agents/targets.py`). The line has a one-time code (128 random bits, valid for an hour).
+The agent makes a token (256 random bits), saves it, and sends both; the code binds the token to
+the target. ProxyKeep keeps SHA-256 digests of both, never the values. Asking again after a lost answer, and
+pasting the line again to update the agent, keep the keys; a machine with another token gets new ones, and what
+waited is closed ("reconnected").
+
+**Parcels** (`agents/vault.py`). A pull needs the key to wait until the target asks, perhaps over a
+restart. Pairing makes an X25519 key pair per target. Its public half encrypts a parcel (HPKE,
+RFC 9180, from `cryptography`) bound to target, delivery and certificate; the private half is stored
+only encrypted with a key derived from the token. ProxyKeep can open a parcel only while the target's
+request with the token is there.
+
+| Who | gets |
+|---|---|
+| listens on the network | nothing (TLS) |
+| poses as ProxyKeep | nothing: wrong fingerprint, the agent sends nothing |
+| has a copy of `/data` and the database | no key: parcels do not open |
+| has that copy **and** sits between ProxyKeep and a target | can pose as ProxyKeep and gets the token, hence the certificate of that target. The identity's key lies in `/data` like a TLS key file; encrypting it with a secret would bring back the set-up step this stage removes |
+| takes over ProxyKeep | the keys of the next certificates, as today; no command on a target: the receiving command is set there and never part of a delivery |
+| takes over a target | that target's certificate, as over SSH |
+
+**What waits** (`agents/deliver.py`), one certificate per target:
+
+- Offering a newer one replaces the older one. A target that is not paired is told as yellow at once.
+- Only a green answer naming the SHA-256 that was sent ends a delivery. After any other answer, or
+  none, it is handed out again after 10 minutes, 1 hour, 6 hours, then daily – unlike SSH, where the
+  key is gone after the push. It ends with the certificate's expiry at the latest. An agent started by
+  hand does not wait.
+- The parcel file is written before the row says `waiting`; each step is an `UPDATE` that names the
+  state it expects. What a stopped process left is closed at the next start. A parcel without a row stays
+  for 400 days: one start with a wrong `DATABASE_URL` must not delete what waits.
+- Targets belong to the `/data` folder they were paired with (`store`): a second container on the
+  same database serves its own targets only.
+
+**Limits of the port:** bodies up to 8 KiB within 5 s, 64 requests at a time, 32 of them with a slow
+body, 4 in the database, the connection limits of `web/connguard.py` with counters of their own. As on
+the main port, unfinished TLS handshakes are limited in time (10 s) and not in number, and both ports
+share the process's file descriptors: a flood from the local network (for the places above measured at
+some 200 slow requests a second) can keep agents waiting until it ends. Nothing is lost by that. No brake on failures: codes
+and tokens cannot be guessed, and a brake by address would hit every target behind one router.
+Refused requests, and what is no HTTP at all, make one log line a minute each at most.
+
+**Decided 2027-01-01:**
+
+1. The agent is an addition, not a replacement for SSH.
+2. Waiting keys may lie on the disk in the form above (second exception to the rule on private keys).
+3. The agent does not update itself: ProxyKeep would otherwise run code on every target as root.
+   The page shows an outdated version; pasting the line again updates it.
+
 ## Stage 4: ACME with EAB (draft 2026-12-09, split 2026-12-29)
 
 _Built: `proxykeep/acme/` (a: `jws`, `client`, `keystore`, `account`; c: `orders`, `worker`; d: `rollout`) and
@@ -1284,6 +1357,8 @@ days before the expiry.
    3b. **More targets over SSH:** push chain and key to registered hosts at upload time
    or from a form of its own, in the background; built.
    3c. **Easier SSH targets:** a setup block per target and a generic receiver; built.
+   3d. **Agent targets:** the target fetches its certificate itself, set up with one pasted line;
+   in three parts, a) (ProxyKeep's side) built.
 4. **ACME with EAB:** certificate via DNS-01 (DNS providers as building blocks, one
    commercial CA first), rolled out automatically on a timer. Long completion times (measured
    at a commercial CA: 25 min to hours) must work. In parts, see above, all built: a (client,
