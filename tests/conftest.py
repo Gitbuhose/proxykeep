@@ -27,6 +27,10 @@ from proxykeep.db.engine import make_engine  # noqa: E402
 MYSQL_URL = os.environ.get("PROXYKEEP_TEST_MYSQL_URL")
 MYSQL_PASSWORD = os.environ.get("PROXYKEEP_TEST_MYSQL_PASSWORD")
 # every table any migration creates, children before parents (foreign keys)
+# installs the agent into this machine; the CI asks for it in a job of its own. Left out and not
+# skipped: the MySQL job fails on a skipped test
+collect_ignore = [] if os.environ.get("PROXYKEEP_TEST_SYSTEMD") == "1" else ["test_agent_systemd.py"]
+
 ALL_TABLES = ("agent_delivery", "agent_target", "acme_rollout", "acme_order", "ssh_push_target", "ssh_push",
               "ssh_target", "change_action", "cert_action", "run_host", "run_lock", "run", "account", "setting",
               "schema_version")

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """The set-up line pasted for real: as root, with the systemd of this machine. It installs into
 /usr/local and /etc and removes it again, so it runs only where it is asked for, on a machine
-that is thrown away (the CI): PROXYKEEP_TEST_SYSTEMD=1."""
+that is thrown away (the CI): PROXYKEEP_TEST_SYSTEMD=1, otherwise conftest.py leaves it out."""
 
 from __future__ import annotations
 
@@ -13,12 +13,10 @@ import subprocess
 import time
 from pathlib import Path
 
-import pytest
 from test_agents import port  # noqa: F401 - fixture
 
 from proxykeep.agents import setup, targets
 
-pytestmark = pytest.mark.skipif(os.environ.get("PROXYKEEP_TEST_SYSTEMD") != "1", reason="changes this machine")
 DROP_IN = Path("/etc/systemd/system/proxykeep-agent.timer.d")
 
 
