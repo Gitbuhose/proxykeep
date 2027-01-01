@@ -88,7 +88,8 @@ def missing(settings: Settings) -> list[str]:
         need.append("secret")
     if settings.acme_configured:
         try:
-            account.store(settings).account(settings.acme_directory)
+            if not account.ready(settings):
+                need.append("account")
         except KeyStoreError as exc:
             need.append("account" if exc.code == keystore.MISSING else "account_key")
     if settings.acme_dns_provider == "none":

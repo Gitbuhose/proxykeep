@@ -1106,7 +1106,7 @@ def test_page_says_what_is_missing(make):
 def test_page_without_an_account(site):
     next(site.folder.glob("account-*.pem")).unlink()
     page = site.c.get("/orders").text
-    assert "acme-register" in page and "/orders/new" not in page
+    assert 'href="/orders/setup"' in page and "/orders/new" not in page
 
 
 def test_page_that_reloads_does_not_ask_npm(site):

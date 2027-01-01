@@ -67,6 +67,13 @@ def store(settings: Settings) -> KeyStore:
     return KeyStore(settings.data_dir, settings.acme_key_secret)
 
 
+def ready(settings: Settings) -> bool:
+    """Is there an account here? A key alone is none: a registration the CA refused leaves one.
+    Raises KeyStoreError if there is no key or it cannot be used. Looks at files only."""
+    keys = store(settings)
+    return keys.account_url(settings.acme_directory, keys.account(settings.acme_directory)) is not None
+
+
 def open_client(settings: Settings, key, account: str | None, *, timeout: httpx.Timeout = WRITE_TIMEOUT,
                 transport: httpx.BaseTransport | None = None) -> AcmeClient:
     return AcmeClient(settings.acme_directory, key, account, verify=verify_context(settings.extra_ca_file),

@@ -88,6 +88,7 @@ REFRESH_AFTER = 300          # re-issue the session cookie at most every 5 minut
 # The upload form: four fields of at most 64 KiB, URL-encoded (a few characters grow to
 # three). Anything bigger is refused before it is read.
 UPLOAD_MAX_BODY = 512 * 1024
+TRIAL_TIMEOUT = httpx.Timeout(10.0, connect=5.0)     # about a dozen calls while the browser waits
 FORM_MAX_BODY = 64 * 1024        # every other form: a few short fields
 BODY_TIMEOUT = 15.0              # seconds for a whole request body (an upload in the LAN takes milliseconds)
 BODY_SLOTS = 64                  # bodies still incomplete after 1 s, read at the same time (no signed session)
@@ -120,6 +121,7 @@ class State:
     acme_transport: httpx.BaseTransport | None = None
     txt_transport: httpx.BaseTransport | None = None
     dns_trial: threading.Lock = field(default_factory=threading.Lock)     # one at a time
+    account_work: threading.Lock = field(default_factory=threading.Lock)  # the same for the ACME account
     scan: Callable[[str, int], sshpush.Scanned | None] = sshpush.scan_host_key
     push: Callable[[sshpush.Target, sshpush.ClientKey, Secret], sshpush.Outcome] = sshpush.push
 
@@ -1223,17 +1225,21 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
         """The names whose records an order would need, one per place in the DNS."""
         return list(dict.fromkeys(n.removeprefix("*.") for n in settings.acme_names))
 
+    def web_link(url: str | None) -> str | None:
+        """An address from the CA, if it may become a link."""
+        try:
+            return url if url and urlsplit(url).scheme in ("https", "http") else None
+        except ValueError:
+            return None
+
     def acme_setup_view(request: Request, sess, *, error: tuple[str, str, dict] | None = None, hint: str | None = None,
                         checks: list[Check] | None = None, steps: list | None = None, tried: str | None = None,
                         done: str | None = None, status: int = 200) -> HTMLResponse:
         """`error`: the card it belongs to (account, adopt, dns), text and parameters."""
         have, has_key, offer, broken, terms = "off", False, None, None, None
         if settings.acme_configured:
-            keys = acme_store(settings)
             try:
-                key = keys.account(settings.acme_directory)
-                has_key = True                       # alone it says little: a refused registration leaves one
-                have = "there" if keys.account_url(settings.acme_directory, key) else "missing"
+                have, has_key = "there" if acme_account.ready(settings) else "missing", True
             except KeyStoreError as exc:
                 has_key = exc.code != keystore.MISSING
                 have, broken = ("unusable", provider_words(exc)) if has_key else ("missing", None)
@@ -1244,8 +1250,7 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
                         offer = client.directory()
                     except ProviderError as exc:
                         broken = provider_words(exc)
-                if offer is not None and offer.terms and urlsplit(offer.terms).scheme in ("https", "http"):
-                    terms = offer.terms              # a link only to a web page
+                terms = web_link(offer.terms) if offer is not None else None
         return render(request, "acme_setup.html", {
             "need": acme_missing(settings), "have": have, "has_key": has_key, "offer": offer, "broken": broken,
             "terms": terms,
@@ -1297,8 +1302,9 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
                 return refuse("acme.setup.err.hmac")
             used = replace(settings, acme_eab_kid=kid_text, acme_eab_hmac=mac_text)
         try:
-            account = acme_account.register(used, accept_terms=data.get("accept") == "1",
-                                            transport=state.acme_transport)
+            with state.account_work:                     # a second click finds what the first one made
+                account = acme_account.register(used, accept_terms=data.get("accept") == "1",
+                                                transport=state.acme_transport)
         except acme_account.TermsNotAccepted:
             return refuse("acme.setup.err.terms")
         except acme_account.BindingMissing:
@@ -1325,8 +1331,9 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
         except jws.KeyTextError as exc:
             return refuse(f"acme.setup.err.key_{exc.code}", status=400)
         try:
-            result = acme_account.adopt(settings, account_key, replace=data.get("replace") == "1",
-                                        standstill=lambda: standstill(engine), transport=state.acme_transport)
+            with state.account_work:
+                result = acme_account.adopt(settings, account_key, replace=data.get("replace") == "1",
+                                            standstill=lambda: standstill(engine), transport=state.acme_transport)
         except acme_account.OtherKey:
             return refuse("acme.setup.err.other")
         except acme_account.NoSuchAccount:
@@ -1360,14 +1367,13 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
             return redirect("/login")
         if not form_ok(request, sess, "/orders/setup/dns", csrf_token):
             return forbidden(request)
-        provider = txt.open_provider(settings, transport=state.txt_transport)
-        if provider is None or place not in setup_names():
+        if settings.acme_dns_provider == "none" or place not in setup_names() or len(dns_name(place)) > 253:
             return acme_setup_view(request, sess, error=("dns", "acme.setup.err.place", {}), status=400)
         if not state.dns_trial.acquire(blocking=False):
             return acme_setup_view(request, sess, error=("dns", "acme.setup.err.trial", {}), status=409)
         steps: list[txt.Step] = []
         try:
-            with provider:
+            with txt.open_provider(settings, timeout=TRIAL_TIMEOUT, transport=state.txt_transport) as provider:
                 ok = txt.trial(provider, dns_name(place), steps.append)
         finally:
             state.dns_trial.release()

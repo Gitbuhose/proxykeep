@@ -4,6 +4,8 @@ kept nowhere, an account taken over, the trial of the DNS provider."""
 
 import json
 import logging
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 
 import httpx
@@ -92,11 +94,13 @@ def site_ready(make):  # noqa: F811
     return make()
 
 
-def test_pages_and_buttons_need_sign_in_and_token(site_ready):
+def test_pages_and_buttons_need_sign_in_and_token(site_ready, monkeypatch):
     c = site_ready.c
+    monkeypatch.setattr(account, "ready", lambda settings: False)        # every form is on the page
+    text = page(site_ready)
     for what in ("account", "adopt", "check", "dns"):
         assert c.post(f"{PAGE}/{what}", data={"csrf_token": "x"}).status_code == 403
-        assert c.post(f"{PAGE}/{what}", data={"csrf_token": token(page(site_ready), f"{PAGE}/check")},
+        assert c.post(f"{PAGE}/{what}", data={"csrf_token": token(text, f"{PAGE}/{what}")},
                       headers={"origin": "https://evil.example.net"}).status_code == 403
     c.cookies.clear()
     assert c.get(PAGE).headers["location"] == "/login"
@@ -157,6 +161,8 @@ def test_refused_then_taken_over(bare):
     send(site, "account", kid=KID, hmac=b64(b"another key of thirty-two bytes!"), accept="1")
     text = page(site)
     assert 'id="setup-ready"' not in text and 'name="kid"' in text and 'name="replace"' in text
+    assert worker.missing(site.settings) == ["account"]                 # nor does an order start
+    assert 'id="order-need"' in site.c.get("/orders").text
     assert send(site, "adopt", key=pem_of(key), replace="1").status_code == 303
     assert 'id="setup-ready"' in page(site)
 
@@ -189,6 +195,22 @@ def test_terms_are_a_link_only_to_a_web_page(bare):
     site.ca.terms = "javascript:alert(1)"
     text = page(site)
     assert "javascript:alert(1)" in text and 'href="javascript' not in text
+    site.ca.terms = "https://[ca"
+    assert "https://[ca" in page(site)
+
+
+def test_two_clicks_make_one_account(bare):
+    site = bare()
+    text = page(site)
+    data = {"csrf_token": token(text, f"{PAGE}/account"), "kid": KID, "hmac": b64(MAC), "accept": "1"}
+    gate = threading.Barrier(2)
+
+    def click(_):
+        gate.wait()
+        return site.c.post(f"{PAGE}/account", data=data).headers.get("location")
+    with ThreadPoolExecutor(2) as pool:
+        assert sorted(pool.map(click, range(2))) == [f"{PAGE}?done=created", f"{PAGE}?done=found"]
+    assert len(site.ca.accounts) == 1
 
 
 # --- an account taken over ----------------------------------------------------------------------
@@ -266,6 +288,12 @@ def test_dns_trial_says_what_failed(site_ready):
     r = send(site, "dns", place="example.org")
     assert "Not everything went well" in r.text and "HTTP 500" in r.text and "1 found, 0 expected" in r.text
     assert len(site.dns.values(RECORD)) == 2
+
+
+def test_dns_trial_of_a_name_too_long_for_a_record(make):  # noqa: F811
+    name = ".".join(["a" * 60] * 3 + ["b" * 45, "example.org"])
+    site = make({"ACME_NAMES": name})
+    assert send(site, "dns", place=name).status_code == 400 and site.dns.calls == []
 
 
 def test_dns_trial_only_at_own_names_and_one_at_a_time(site_ready):
