@@ -134,6 +134,7 @@ def test_settings():
     for env in ({"ACME_NAMES": "*.*.example.org"}, {"ACME_NAMES": "example"},
                 {"ACME_NAMES": "a.example.org,A.example.org"},
                 {"ACME_NAMES": ",".join(f"n{i}.example.org" for i in range(101))}, {"ACME_NAMES": "ex ample.org"},
+                {"ACME_NAMES": ".".join(["a" * 59] * 4)[:232] + ".example"},
                 {"ACME_RENEW_DAYS": "-1"}, {"ACME_DNS_WAIT": "9"}, {"ACME_DNS_WAIT": "soon"}):
         with pytest.raises(config.ConfigError):
             config.load(env)
@@ -1003,6 +1004,87 @@ def test_by_itself(site):
     assert automatic(site).id == o.id                        # the successor waits for a click
     site.at += timedelta(days=5)
     assert automatic(site).id == o.id
+
+
+OVERVIEW = {"accept-language": "en"}
+
+
+def test_overview_says_that_no_order_is_possible(site):
+    main_ends_in(site, 30)
+    text = "cannot order a new one"
+    assert text not in site.c.get("/", headers=OVERVIEW).text
+    for gone in ("t" * 40, None):                            # another one, and none at all
+        site.settings = replace(site.settings, acme_key_secret=gone)
+        site.restart()
+        main_ends_in(site, 15)
+        assert text in site.c.get("/", headers=OVERVIEW).text
+        main_ends_in(site, 30)
+        assert text not in site.c.get("/", headers=OVERVIEW).text
+    main_ends_in(site, 15)
+    assert automatic(site) is None
+    html = site.c.get("/", headers=OVERVIEW).text
+    assert text in html and 'href="/orders/setup"' in html
+    site.settings = replace(site.settings, acme_key_secret="s" * 40)
+    site.restart()
+    assert text not in site.c.get("/", headers=OVERVIEW).text and automatic(site) is not None
+
+
+def test_result_without_its_key_does_not_hold_up_the_next_order(site):
+    main_ends_in(site, 15)
+    o = site.drive(automatic(site).id, "fetched")
+    site.at += timedelta(days=3)
+    assert automatic(site).id == o.id
+    KeyStore(site.settings.data_dir, "s" * 40).delete_order(str(o.id))
+    new = automatic(site)
+    assert new.id == o.id + 1 and site.get(o.id).status == "discarded"
+
+
+def test_result_of_a_container_that_is_gone(site):
+    """Nobody here can say whether it comes back: the overview asks for a decision."""
+    main_ends_in(site, 15)
+    o = site.drive(automatic(site).id, "fetched")
+    with site.engine.begin() as conn:
+        conn.execute(acme_order.update().values(store="f" * 32))
+    assert automatic(site).id == o.id
+    text = "lies in another container"
+    assert text not in site.c.get("/", headers=OVERVIEW).text
+    with site.engine.begin() as conn:
+        conn.execute(acme_order.update().values(finished_at=(site.at - timedelta(days=8)).replace(tzinfo=None)))
+    assert automatic(site).id == o.id and text in site.c.get("/", headers=OVERVIEW).text
+    site.end(o.id)
+    assert automatic(site).id == o.id + 1
+
+
+def test_clock_was_ahead(site):
+    """An order that failed in "the future" must not hold up the next one until then."""
+    real = site.at
+    site.at += timedelta(days=400)
+    main_ends_in(site, 15)
+    site.ca.hook = lambda m, p: httpx.Response(403, json={"type": "urn:ietf:params:acme:error:unauthorized"},
+                                               headers={"Replay-Nonce": site.ca.nonce()}) if p == "/new-order" else None
+    first = automatic(site)
+    assert first.status == "failed"
+    site.ca.hook, site.at = None, real
+    main_ends_in(site, 15)
+    site.worker.tick()                                       # not `automatic`: the job finds out by itself
+    assert site.get(first.id).finished_at == real
+    site.at += timedelta(days=1, minutes=1)
+    site.worker.tick()
+    with site.engine.connect() as conn:
+        assert orders.running(conn).id == first.id + 1
+
+
+@pytest.mark.parametrize("step", ["dns", "checking", "issuing"])
+def test_running_order_goes_on_after_the_clock_was_ahead(site, step):
+    real = site.at
+    site.at += timedelta(days=400)
+    i = site.start()
+    site.drive(i, step)
+    site.at = real
+    assert site.get(i).next_at > real + timedelta(days=399)
+    automatic(site)
+    o = site.drive(i, "fetched")
+    assert site.at < real + timedelta(days=1) and max(o.started_at, o.finished_at) <= site.at
 
 
 def test_by_itself_not_with_a_successor_in_npm(site):

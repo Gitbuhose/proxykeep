@@ -107,6 +107,21 @@ def test_binary_secret_file_is_a_clear_error(tmp_path):
         settings(tmp_path, ACME_KEY_SECRET=None, ACME_KEY_SECRET_FILE=str(tmp_path / "secret"))
 
 
+def test_key_secret_under_the_data_folder_is_refused(tmp_path):
+    """Also behind a link: a copy of the folder would hold the keys and what opens them."""
+    data, outside = tmp_path / "data", tmp_path / "data-secrets"
+    data.mkdir()
+    outside.mkdir()
+    (outside / "good").write_text("s" * 40)
+    (data / "secret").write_text("s" * 40)
+    (outside / "link").symlink_to(data / "secret")
+    env = {"DATA_DIR": str(data), "ACME_KEY_SECRET": None}
+    assert settings(tmp_path, **env, ACME_KEY_SECRET_FILE=str(outside / "good")).acme_configured
+    for path in (data / "secret", outside / "link"):
+        with pytest.raises(config.ConfigError, match="must not lie under DATA_DIR"):
+            settings(tmp_path, **env, ACME_KEY_SECRET_FILE=str(path))
+
+
 # --- keys on the disk -----------------------------------------------------------------------------
 
 def test_keys_are_encrypted_private_and_never_overwritten(tmp_path):
@@ -647,7 +662,10 @@ def test_strange_token(tmp_path, token):
 
 
 @pytest.mark.parametrize("where,value", [("status", "odd"), ("status", None), ("challenge", "odd"),
-                                         ("identifier", {"type": "ip", "value": "x"}), ("challenges", None)])
+                                         ("identifier", {"type": "ip", "value": "x"}),
+                                         ("identifier", {"type": "dns", "value": "a" * 300_000}),
+                                         ("identifier", {"type": "dns", "value": "example.org\n<b>"}),
+                                         ("challenges", None)])
 def test_strange_authorisation(tmp_path, where, value):
     fake, _keys, c = registered(tmp_path)
     c.new_order(NAMES)

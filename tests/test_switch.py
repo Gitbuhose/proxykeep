@@ -4,7 +4,7 @@ the run per host with its log, the TLS probe, the stop at the first error with t
 put back, NPM's trap (id saved before the nginx test), undo by the live state, the lock."""
 
 import dataclasses
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from sqlalchemy import update
@@ -552,3 +552,12 @@ def test_finish_twice_keeps_the_first_result(mdb):
     assert not runs.finish(mdb, rid, runs.ERROR, done=0, message="run.msg.internal")
     r = the_run(mdb, rid)
     assert (r.status, r.message, r.hosts_done) == ("ok", None, 1)
+
+
+def test_lock_taken_while_the_clock_was_ahead(mdb):
+    """Its holder ended, and the clock was set back: nobody waits until that time has come."""
+    now = datetime.now(UTC).replace(tzinfo=None)
+    assert runs.acquire(mdb, now + timedelta(days=400)) is not None
+    with mdb.connect() as conn:
+        assert runs.lock_busy(conn) is None
+    assert runs.acquire(mdb) is not None and runs.acquire(mdb) is None

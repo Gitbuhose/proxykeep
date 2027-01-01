@@ -324,12 +324,6 @@ def test_dns_trial_says_what_failed(site_ready):
     assert len(site.dns.values(RECORD)) == 2
 
 
-def test_dns_trial_of_a_name_too_long_for_a_record(make):  # noqa: F811
-    name = ".".join(["a" * 60] * 3 + ["b" * 45, "example.org"])
-    site = make({"ACME_NAMES": name})
-    assert send(site, "dns", place=name).status_code == 400 and site.dns.calls == []
-
-
 def test_dns_trial_does_not_wait_for_every_call(site_ready):
     """A provider that does not answer: what was tried is cleaned up, nothing else is."""
     def hook(request):

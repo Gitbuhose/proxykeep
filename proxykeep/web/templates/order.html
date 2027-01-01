@@ -64,7 +64,7 @@
 </div>
 {% endif %}
 {% if longer is sameas false %}
-<div class="alert alert-warning py-2" role="status" id="order-shorter">{{ t('order.not_longer', end=fmt_date(main_ends)) }}{% if replaced %} {{ t('order.replaced') }}{% endif %}</div>
+<div class="alert alert-warning py-2" role="status" id="order-shorter">{% if over %}{{ t('order.over') }}{% else %}{{ t('order.not_longer', end=fmt_date(main_ends)) }}{% endif %}{% if replaced %} {{ t('order.replaced') }}{% endif %}</div>
 {% endif %}
 {% if checked and checked.hints and o.status == 'fetched' %}
 <div class="alert alert-info py-2" role="status" id="upload-hints">

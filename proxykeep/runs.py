@@ -128,7 +128,8 @@ def acquire(engine: Engine, now: datetime | None = None, *, name: str = LOCK_NAM
             update(run_lock)
             .where(run_lock.c.name == name)
             .where(or_(run_lock.c.holder.is_(None), run_lock.c.heartbeat_at.is_(None),
-                       run_lock.c.heartbeat_at < now - LOCK_STALE))
+                       run_lock.c.heartbeat_at < now - LOCK_STALE,
+                       run_lock.c.heartbeat_at > now + LOCK_STALE))       # the clock was set back
             .values(holder=holder, run_id=None, heartbeat_at=now)).rowcount
     return holder if got == 1 else None
 
@@ -153,7 +154,7 @@ def lock_busy(conn: Connection, now: datetime | None = None) -> int | None:
     """The run id (or 0) that holds a live lock, else None."""
     now = now or db_now(conn)
     row = conn.execute(select(run_lock).where(run_lock.c.name == LOCK_NAME)).first()
-    if row is None or row.holder is None or row.heartbeat_at is None or row.heartbeat_at < now - LOCK_STALE:
+    if row is None or row.holder is None or row.heartbeat_at is None or abs(now - row.heartbeat_at) > LOCK_STALE:
         return None
     return row.run_id or 0
 

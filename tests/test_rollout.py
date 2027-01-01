@@ -6,14 +6,14 @@ word, and what the pages say."""
 import sqlite3
 from contextlib import closing
 from dataclasses import replace
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 
 import httpx
 import pytest
 from test_orders import automatic, main_ends_in, make  # noqa: F401 - make is a fixture
 
 from proxykeep import certs, config, runs, sshdeliver, sshpush, sshtargets
-from proxykeep.acme import rollout, worker
+from proxykeep.acme import orders, rollout, worker
 from proxykeep.certcheck import TrustStore
 from proxykeep.db.tables import acme_rollout, cert_action, run_lock
 from proxykeep.inventory import Inventory
@@ -347,6 +347,16 @@ def test_key_stays_for_targets_that_are_not_ticked(targets):
     i = go(t.site)
     assert roll(t.site, i).status == "done" and t.sent == []
     assert t.site.get(i).key_until > t.site.at + timedelta(days=6) and t.site.keys()
+
+
+def test_key_goes_if_nothing_can_be_pushed(site):
+    """A target nobody ticked and no SSH key: what would the certificate's key be kept for?"""
+    line = "ssh-ed25519 " + "A" * 68
+    box = sshtargets.Checked(name="box", host="192.0.2.20", port=22, username="deploy")
+    sshtargets.add(site.engine, box, line, False)
+    o = site.get(go(site))
+    assert o.status == "uploaded" and o.key_until - site.at < timedelta(hours=1)
+    assert site.settle(o.id).key_gone and site.keys() == []
 
 
 def test_hosts_without_a_probe_wait_for_the_probe(targets):
@@ -949,7 +959,14 @@ def test_discarded_while_it_waits(site):
     site.npm.upload_fail = 500
     i = go(site)
     site.end(i)
-    assert site.get(i).status == "discarded"
+    r = roll(site, i)
+    assert site.get(i).status == "discarded" and (r.status, r.error, r.next_at) == ("stopped", "discarded", None)
+
+
+def test_discarded_without_a_word_to_the_roll_out(site):
+    site.npm.upload_fail = 500
+    i = go(site)
+    orders.end(site.engine, site.get(i), site.at, orders.DISCARDED)
     r = again(site, i)
     assert (r.status, r.error) == ("stopped", "discarded")
 
@@ -998,6 +1015,94 @@ def test_no_host_can_take_it(site):
     i = go(site)
     r = roll(site, i)
     assert (r.status, r.error, r.params, all_runs(site)) == ("failed", "no_host", {"n": 2}, [])
+
+
+# --- over several renewals ----------------------------------------------------------------------
+
+def renew(site, days_later: float, life: float = 90) -> orders.Order | None:
+    """So much later: the next automatic order with its roll-out, if one is due."""
+    site.at += timedelta(days=days_later)
+    site.ca.days = (site.at - datetime.now(UTC)).total_seconds() / 86400 + life
+    with site.engine.connect() as conn:
+        last = orders.recent(conn, 1)
+    o = automatic(site)
+    if o is None or [o.id] == [x.id for x in last]:
+        return None
+    return site.drive(o.id, "fetched", "uploading", "uploaded")
+
+
+def stay_behind(site, *move: int) -> None:
+    """Of the hosts on the old certificate only these can be switched."""
+    for h in site.npm.hosts:
+        if h["certificate_id"] == 26 and h["id"] not in move:
+            h["domain_names"] = [f"h{h['id']}.example.net"]
+            h["meta"] = {"nginx_online": True}
+
+
+def test_most_hosts_stay_on_the_old_certificate(site):
+    """They have names the order lacks. The next renewal must look at the certificate that was
+    ordered last, not at the one with the most hosts."""
+    main_ends_in(site, 15, names=("*.example.org", "example.org", "*.example.net"))
+    stay_behind(site, 1, 2)
+    first = renew(site, 0)
+    assert roll(site, first.id).status == "done" and on(site, first.npm_cert_id) == {1, 2}
+    assert renew(site, 30) is None and renew(site, 39) is None           # the old one has expired, this one not
+    second = renew(site, 2)
+    r = roll(site, second.id)
+    assert (r.status, r.error, r.cert_from) == ("done", None, first.npm_cert_id)
+    assert on(site, second.npm_cert_id) == {1, 2} and len(on(site, 26)) > 2
+
+
+def test_host_left_behind_comes_along_with_the_next_one(site):
+    """An nginx error at the first renewal, mended since: no certificate of ours runs out with a
+    host on it that could have a newer one."""
+    first = go(site)
+    old, one = site.get(first), site.npm.find(7)
+    assert on(site, 26) == LEFT
+    one["meta"] = {"nginx_online": True}
+    second = renew(site, 75)
+    r = roll(site, second.id)
+    assert (r.status, r.params) == ("done", {"left": 1})
+    assert on(site, second.npm_cert_id) == GOOD | {7} and on(site, old.npm_cert_id) == set() and on(site, 26) == {8}
+    assert [(x.cert_from, x.hosts_done) for x in all_runs(site)] == [(26, 6), (old.npm_cert_id, 6), (26, 1)]
+
+
+def test_host_on_a_certificate_of_its_own_is_left_alone(site):
+    first = go(site)
+    site.npm.find(1)["certificate_id"] = 28                          # somebody's choice, never rolled out
+    second = renew(site, 75)
+    assert roll(site, second.id).status == "done" and on(site, second.npm_cert_id) == GOOD - {1}
+    assert site.npm.find(1)["certificate_id"] == 28 and on(site, site.get(first).npm_cert_id) == set()
+
+
+def test_old_majority_is_back_when_the_new_one_ends(make):  # noqa: F811
+    """Most hosts could not be switched at the time and can be now. The certificate with the few
+    others counts as the successor of the old one, but it ends soon itself."""
+    site = make(AUTO)
+    main_ends_in(site, 15)
+    broken = [h for h in site.npm.hosts if h["id"] in GOOD - {1, 2}]
+    for h in broken:
+        h["meta"] = {"nginx_online": False}
+    first = renew(site, 0)
+    assert on(site, first.npm_cert_id) == {1, 2}
+    for h in broken:
+        h["meta"] = {"nginx_online": True}
+    second = renew(site, 75)
+    assert roll(site, second.id).status == "done" and on(site, second.npm_cert_id) == GOOD
+    assert on(site, first.npm_cert_id) == set()
+
+
+def test_rolled_out_although_nothing_could_be_ordered(site):
+    """It takes neither the DNS provider nor the account."""
+    main_ends_in(site, 40)
+    i = site.start()
+    site.drive(i, "fetched")
+    site.settings = replace(site.settings, acme_dns_provider="none", ionos_api_key=None)
+    site.restart()
+    main_ends_in(site, 10)
+    site.worker._auto_at = None
+    site.worker.tick()
+    assert roll(site, i).status == "done" and on(site, site.get(i).npm_cert_id) == GOOD
 
 
 # --- two containers, pages ----------------------------------------------------------------------

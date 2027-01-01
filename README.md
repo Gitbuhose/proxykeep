@@ -391,7 +391,7 @@ them all with comments. Passwords can be given as files (`NPM_PASSWORD_FILE`,
 | `SSH_KEY_FILE` | – | Ed25519 private key without passphrase for [SSH targets](#ssh-targets), readable for user 10001; without it pushing over SSH is off |
 | `SSH_SOURCE` | – | address ProxyKeep connects from, as an SSH target sees it (behind Docker's NAT the Docker host's); several addresses or networks comma-separated; only for `from=` in the setup block |
 | `ACME_DIRECTORY` | – | directory URL of an ACME CA (`https://`), see [Order a certificate](#order-a-certificate-acme) |
-| `ACME_KEY_SECRET` | – | encrypts the ACME keys under `/data/acme` (at least 32 characters, not in the same backup as `/data`); without it ACME is off |
+| `ACME_KEY_SECRET` | – | encrypts the ACME keys under `/data/acme` (at least 32 random characters, e.g. `openssl rand -hex 32`; its file must not lie under `/data` nor in the same backup); without it ACME is off |
 | `ACME_EAB_KID`, `ACME_EAB_HMAC` | – | external account binding from the CA's customer account, only for the registration with `proxykeep acme-register` (the set-up page asks for them); both or neither |
 | `ACME_EMAIL` | – | contact address of the ACME account |
 | `ACME_DNS_PROVIDER` | `none` | who serves your public zone, for the TXT records that prove a domain to the CA: `ionos` or `none`. `proxykeep acme-dns-test example.org` adds two such records and deletes them again |

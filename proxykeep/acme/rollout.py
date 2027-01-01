@@ -292,6 +292,10 @@ class Roller:
         if r.cert_to != o.npm_cert_id:
             r = save(self._engine, r, self._now(), cert_to=o.npm_cert_id, tries=0, error=None, params={})
         trouble, left = self._hosts(r, o)
+        while trouble is None and (more := self._left_behind(r)) is not None:
+            r = save(self._engine, r, self._now(), cert_from=more)
+            trouble, others = self._hosts(r, o)
+            left += others
         served = trouble is None or trouble.key != "busy" and self._serves(r)    # busy: maybe an undo
         behind = self._targets(r, o) if served else None
         if trouble is not None:                            # the hosts matter more; both are tried again
@@ -322,7 +326,9 @@ class Roller:
         inv = self._live()
         checked = self._checked(o, inv)
         with self._engine.connect() as conn:
-            keep = bool(sshtargets.all_rows(conn))         # also for those a person sends it to later
+            rows = sshtargets.all_rows(conn)
+        # also for those a person sends it to later; without an SSH key only if the roll-out waits for one
+        keep = bool(rows) and (self._settings.ssh_key_file is not None or any(t.push_default for t in rows))
         self._beat()
         save(self._engine, r, self._now())                 # stopped while NPM was read: Gone, no upload
         o, _npm_id, result = into_npm(self._engine, o, checked, inv, open_npm=self._tools.open_npm, actor="",
@@ -443,6 +449,20 @@ class Roller:
         with self._engine.connect() as conn:
             done = runs.get(conn, run_id).hosts_done
         return Trouble("run", {"id": run_id}, progress=done > 0), left
+
+    def _left_behind(self, r: Rollout) -> int | None:
+        """Another certificate that earlier roll-outs switched hosts from or to, if it still has hosts
+        that can be switched now: they failed at the time, or a newer certificate came first."""
+        with self._engine.connect() as conn:
+            known = {i for row in conn.execute(select(acme_rollout.c.cert_from, acme_rollout.c.cert_to)) for i in row}
+        if not known - {None, r.cert_from, r.cert_to}:
+            return None
+        inv = self._live()
+        for i in sorted(known & inv.certs.keys() - {r.cert_from, r.cert_to}):
+            plan = switch.build(inv, i, r.cert_to, set(self._settings.allowed_hosts), self._trust)
+            if plan.ok and any(p.preselected for p in plan.hosts):
+                return i
+        return None
 
     def _steps(self, r: Rollout, plan: switch.Plan, chosen: list[switch.PlanHost], own: set[str]) -> list[switch.Step]:
         """In the order of every switch, but the hosts earlier tries stopped at come last, the one that

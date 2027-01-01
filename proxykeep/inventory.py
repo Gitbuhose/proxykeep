@@ -8,6 +8,7 @@ DNS parts still load and the other way round; the error kinds are collected for 
 from __future__ import annotations
 
 import math
+from collections import Counter
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 
@@ -141,6 +142,21 @@ def build(hosts: list[ProxyHost], npm_certs: list[NpmCertificate], now: datetime
         uncovered = tuple(d for d in h.domains if cv.covers(d) is False) if cv else ()
         host_views.append(HostView(h, cv, bool(h.certificate_id) and cv is None, uncovered))
     return host_views, views, main
+
+
+def to_renew(inv: Inventory, names: tuple[str, ...]) -> CertView | None:
+    """The certificate that an ordered one for `names` takes over from: among those in use that
+    share a name with it, the one with the most proxy hosts that can be switched. Most of the time
+    the main certificate; but hosts that can never move (a name the order lacks) must not keep an
+    old certificate in that place while the one that replaced it runs out."""
+    def can_move(v: HostView) -> bool:
+        return v.host.nginx_online is not False and bool(v.host.domains) and all(
+            any(certs.name_matches(n, d) for n in names) for d in v.host.domains)
+
+    movable = Counter(v.host.certificate_id for v in inv.hosts if can_move(v))
+    never = datetime.min.replace(tzinfo=UTC)
+    used = [c for c in inv.certs.values() if c.hosts and c.info is not None and set(c.info.names) & set(names)]
+    return max(used, key=lambda c: (movable[c.npm.id], c.hosts, c.not_after or never, c.npm.id), default=None)
 
 
 def load(settings: Settings, *, tokens: TokenCache | None = None, npm_transport: httpx.BaseTransport | None = None,

@@ -63,7 +63,7 @@ from proxykeep.acme import orders as acme_orders
 from proxykeep.acme.account import store as acme_store
 from proxykeep.acme.client import dns_name
 from proxykeep.acme.keystore import KeyStoreError
-from proxykeep.acme.worker import Worker, standstill
+from proxykeep.acme.worker import ABANDONED, Worker, ends_soon, standstill, successor_there
 from proxykeep.acme.worker import missing as acme_missing
 from proxykeep.config import EAB_KID_RE, USER_RE, ConfigError, Settings
 from proxykeep.db import migrate
@@ -450,7 +450,7 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
             return redirect("/login" if has_account() else "/setup")
         inv = load()
         cmp = cached_comparison(inv)
-        found = (run_findings() + action_findings() + order_findings() + inventory.findings(inv, cmp)
+        found = (run_findings() + action_findings() + order_findings(inv) + inventory.findings(inv, cmp)
                  + transport_findings())
         with engine.connect() as conn:
             targets = sshtargets.all_rows(conn)
@@ -1170,7 +1170,7 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
             rows = acme_orders.recent(conn)
         running = any(o.running for o in rows)
         inv = load(with_dns=False) if not running else None      # that page comes again every 15 s
-        main = inv.main_cert if inv is not None else None
+        main = (inventory.to_renew(inv, settings.acme_names) or inv.main_cert) if inv is not None else None
         ends = main.not_after if main is not None else None
         ours = main is not None and main.info is not None and bool(set(main.info.names) & set(settings.acme_names))
         due = ends - timedelta(days=settings.acme_renew_days) if ends and ours and settings.acme_renew_days else None
@@ -1372,7 +1372,7 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
             return redirect("/login")
         if not form_ok(request, sess, "/orders/setup/dns", csrf_token):
             return forbidden(request)
-        if settings.acme_dns_provider == "none" or place not in setup_names() or len(dns_name(place)) > 253:
+        if settings.acme_dns_provider == "none" or place not in setup_names():
             return acme_setup_view(request, sess, error=("dns", "acme.setup.err.place", {}), status=400)
         if not state.dns_trial.acquire(blocking=False):
             return acme_setup_view(request, sess, error=("dns", "acme.setup.err.trial", {}), status=409)
@@ -1415,12 +1415,13 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
             info = certs.read(order.certificate)
         if order.status == acme_orders.FETCHED:
             inv = load(with_dns=False)
-            if inv.main_cert is not None and inv.main_cert.not_after is not None:
-                main_ends = inv.main_cert.not_after
+            ours = inventory.to_renew(inv, settings.acme_names)
+            main = ours or inv.main_cert
+            if main is not None and main.not_after is not None:
+                main_ends = main.not_after
                 longer = acme_orders.is_successor(order.not_after, main_ends, datetime.now(UTC))
                 names = set(settings.acme_names)
-                if settings.acme_rollout and roll is None and not elsewhere and inv.main_cert.info is not None \
-                        and set(inv.main_cert.info.names) & names:
+                if settings.acme_rollout and roll is None and not elsewhere and ours is not None:
                     with engine.connect() as conn:       # the same choice as in the background job
                         first = rollout.newest(conn, order.store, names, main_ends, datetime.now(UTC))
                     rolls = first is not None and first.id == order.id
@@ -1443,8 +1444,9 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
             "targets": targets, "ssh_key": key, "ca": ca_name(order.directory),
             "name": name if name is not None else (upload.default_name(info) if info else ""),
             "wait": settings.acme_dns_wait, "can": order_can(order), "key_left": order.key_left(state.worker.now()),
-            "replaced": settings.acme_renew_days > 0, "roll": roll, "rolled": rolled,
-            "rolls": rolls, "renew_days": settings.acme_renew_days,
+            "replaced": settings.acme_renew_days > 0 and set(order.names) >= set(settings.acme_names),
+            "over": order.not_after is not None and order.not_after <= datetime.now(UTC),
+            "roll": roll, "rolled": rolled, "rolls": rolls, "renew_days": settings.acme_renew_days,
             "ticked": ticked if ticked is not None else {r.id for r in targets if r.push_default}},
             sess=sess, status=status)
 
@@ -1486,6 +1488,10 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
                     acme_orders.end(engine, order, at, acme_orders.STOPPED)
                 elif what == "discard":
                     acme_orders.end(engine, order, at, acme_orders.DISCARDED)
+                    with engine.connect() as conn:
+                        roll = rollout.get(conn, order.id)
+                    if roll is not None and roll.running:
+                        rollout.end(engine, roll, at, rollout.STOPPED, "discarded")
                 else:
                     acme_orders.save(engine, order, at, key_until=at, next_at=at)
             except acme_orders.Gone:
@@ -1584,19 +1590,29 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
         if targets:                                      # on to the SSH targets and to the switch
             launch_push(checked, targets, client, payload, sess[1].name, cert_action_id=action_id)
         state.worker.wake()
-        if inv.main_cert_id is not None:
-            return redirect(f"/switch?from={inv.main_cert_id}&to={npm_id}"
+        main = inventory.to_renew(inv, settings.acme_names) or inv.main_cert
+        if main is not None:
+            return redirect(f"/switch?from={main.npm.id}&to={npm_id}"
                             + (f"&upload={action_id}" if action_id is not None else ""))
         return redirect(f"/orders/{order.id}")
 
-    def order_findings() -> list[inventory.Finding]:
+    def order_findings(inv: inventory.Inventory) -> list[inventory.Finding]:
         if settings.acme_directory is None:
             return []
         with engine.connect() as conn:
             rows = acme_orders.recent(conn, 20)
             at = acme_orders.now(conn)
             roll = rollout.latest(conn)
+            fetched = [o for o in acme_orders.with_certificate(conn) if o.status == acme_orders.FETCHED]
+        try:
+            store = acme_store(settings).store_id() if settings.acme_configured else None
+        except KeyStoreError:
+            store = None
         found = rollout_findings(roll, at) if roll is not None else []
+        if settings.acme_names and settings.acme_renew_days and not any(o.running for o in rows):
+            main = ends_soon(settings, inv, at)
+            if main is not None and not successor_there(settings, inv, fetched, main, at) and acme_missing(settings):
+                found.append(inventory.Finding("warn", "order_blocked", {"until": main.not_after}, "/orders/setup"))
         for i, o in enumerate(rows):
             link, params = f"/orders/{o.id}", {"id": o.id}
             fresh = o.running or at - (o.finished_at or o.started_at) < timedelta(days=30)
@@ -1606,6 +1622,9 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
             elif o.running:
                 found.append(inventory.Finding("warn" if o.error else "info",
                                                "order_trouble" if o.error else "order_running", params, link))
+            elif o.status == acme_orders.FETCHED and store is not None and o.store != store \
+                    and at - (o.finished_at or o.started_at) > ABANDONED:
+                found.append(inventory.Finding("warn", "order_elsewhere", params, link))
             elif o.status == acme_orders.FETCHED and not (roll is not None and roll.running and roll.order_id == o.id):
                 found.append(inventory.Finding("info", "order_fetched", {**params, "until": o.not_after}, link))
             elif o.status == acme_orders.FAILED and i == 0:
