@@ -1022,7 +1022,8 @@ request with the token is there.
 **Limits of the port:** bodies up to 8 KiB within 5 s, 64 requests at a time, 32 of them with a slow
 body, 4 in the database, the connection limits of `web/connguard.py` with counters of their own. As on
 the main port, unfinished TLS handshakes are limited in time (10 s) and not in number, and both ports
-share the process's file descriptors: a flood from the local network can disturb both. No brake on failures: codes
+share the process's file descriptors: a flood from the local network (for the places above measured at
+some 200 slow requests a second) can keep agents waiting until it ends. Nothing is lost by that. No brake on failures: codes
 and tokens cannot be guessed, and a brake by address would hit every target behind one router.
 Refused requests, and what is no HTTP at all, make one log line a minute each at most.
 

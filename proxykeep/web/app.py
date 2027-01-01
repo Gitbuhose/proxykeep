@@ -229,9 +229,10 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
+        # before the worker starts: nobody may be writing a parcel then
+        await run_in_threadpool(lambda: deliver.sweep(engine, state.agents.vault, start=True))
         if settings.acme_configured:
             worker.start()
-        await run_in_threadpool(lambda: deliver.sweep(engine, state.agents.vault, start=True))
         await run_in_threadpool(state.agents.start_if_needed)
         yield
         await run_in_threadpool(state.agents.stop)

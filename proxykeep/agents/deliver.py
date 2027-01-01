@@ -19,6 +19,7 @@ removed, expired, lost (the parcel is gone or cannot be opened).
 
 from __future__ import annotations
 
+import contextlib
 import logging
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -252,14 +253,14 @@ def sweep(engine: Engine, vault: Vault, now: datetime | None = None, *, start: b
         here = vault.parcels()
     except OSError:
         here = []
-    try:
-        store = vault.store_id() if start else None
-    except KeyStoreError:
-        store = None
     with engine.connect() as conn:
         rows = conn.execute(select(agent_delivery.c.id, agent_delivery.c.status, agent_delivery.c.created_at,
                                    agent_delivery.c.not_after, agent_target.c.store)
                             .join(agent_target, agent_target.c.id == agent_delivery.c.target_id).where(OPEN)).all()
+    store = None
+    if start and any(r.status == NEW for r in rows):
+        with contextlib.suppress(KeyStoreError):
+            store = vault.store_id()
     still = set()
     for r in rows:
         if r.not_after <= now:

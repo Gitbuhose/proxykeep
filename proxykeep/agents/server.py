@@ -89,6 +89,8 @@ class AgentApi:
             address = scope["client"][0] if scope.get("client") else ""
             async with self._workers:
                 status, answer = await _in_thread(work, body, token.decode("ascii"), address)
+        except asyncio.CancelledError:                  # ProxyKeep stops: uvicorn would log a traceback
+            status, answer = 503, None
         except targets.Denied:
             self._note(scope)
             status, answer = 403, None
@@ -305,7 +307,8 @@ class AgentPort:
 
         from proxykeep.web import connguard
         config = uvicorn.Config(AgentApi(self._engine, self.vault), log_config=None, access_log=False,
-                                proxy_headers=False, server_header=False, http=_protocol(connguard.protocol()), ws="none", lifespan="off",
+                                proxy_headers=False, server_header=False,
+                                http=_protocol(connguard.protocol()), ws="none", lifespan="off",
                                 loop="proxykeep.web.connguard:new_loop", ssl_certfile=identity.path,
                                 timeout_graceful_shutdown=STOP_TIMEOUT - 2)
         server = self._server = uvicorn.Server(config)

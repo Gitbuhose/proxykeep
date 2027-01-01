@@ -81,7 +81,8 @@ class Vault(PrivateDir):
     def put(self, target_id: int, delivery_id: int, sha256: str, public_key: str, payload: Secret) -> None:
         public = x25519.X25519PublicKey.from_public_bytes(bytes.fromhex(public_key))
         data = SUITE.encrypt(payload.reveal().encode("utf-8"), public, _info(target_id, delivery_id, sha256))
-        self._write(self._parcel(delivery_id), data, f"parcel-{delivery_id}")
+        # the row is new, so a file of its name can only be left from a database since restored
+        self._write(self._parcel(delivery_id), data, f"parcel-{delivery_id}", replace=True)
 
     def open(self, target_id: int, delivery_id: int, sha256: str, public_key: str, wrapped_key: str,
              token: str) -> Secret:

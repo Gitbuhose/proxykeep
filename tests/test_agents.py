@@ -482,6 +482,15 @@ def test_deleting_twice_at_a_time_is_quiet(site, monkeypatch, caplog):
     assert site.vault.parcels() == [] and caplog.records == []
 
 
+def test_a_parcel_left_from_a_restored_database_is_no_obstacle(site):
+    _, token = site.add()
+    path = site.folder / "agents" / "parcel-1.bin"
+    path.parent.mkdir(exist_ok=True)
+    path.write_bytes(b"left over")
+    [delivery], payload, _ = site.offer()
+    assert delivery == 1 and site.fetch(token).payload.reveal() == payload.reveal()
+
+
 def test_two_requests_get_one_parcel(site):
     _, token = site.add()
     site.offer()
@@ -645,6 +654,20 @@ def test_a_slow_body_ends_and_leaves_room_for_others(port, monkeypatch):
     conn.close()
 
 
+def test_a_slow_body_gives_its_place_back(port, monkeypatch):
+    _, ask, _ = port
+    monkeypatch.setattr(server, "GRACE", 0.1)
+    monkeypatch.setattr(server, "BODY_TIMEOUT", 0.3)
+    monkeypatch.setattr(server, "MAX_SLOW", 1)
+    for _ in range(3):
+        conn = ask.connect()
+        conn.putrequest("POST", "/v1/pair")
+        conn.putheader("Content-Length", "50")
+        conn.endheaders(b"{")
+        assert conn.getresponse().status == 408
+        conn.close()
+
+
 def test_too_many_at_a_time(port, monkeypatch):
     _, ask, _ = port
     monkeypatch.setattr(server, "MAX_REQUESTS", 1)
@@ -694,7 +717,7 @@ def test_noise_does_not_fill_the_log(port, caplog):
     assert len([r for r in caplog.records if r.levelno >= logging.WARNING]) == 1
 
 
-def test_a_stuck_worker_does_not_hold_the_end(port, monkeypatch):
+def test_a_stuck_worker_does_not_hold_the_end(port, monkeypatch, caplog):
     site, ask, state = port
     token, gate = site.pair(site.target, now=targets.now_utc()), threading.Event()
     monkeypatch.setattr(deliver, "fetch", lambda *a, **kw: gate.wait(20))
@@ -708,6 +731,7 @@ def test_a_stuck_worker_does_not_hold_the_end(port, monkeypatch):
     assert left and all(t.daemon for t in left)                             # the process may end
     gate.set()
     conn.close()
+    assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
     assert state.agents.start()
 
 
@@ -752,6 +776,11 @@ def test_settings():
     assert config.load({"LISTEN_PORT": "8439"}).agent_port == 0
     with pytest.raises(ConfigError, match="AGENT_PORT"):
         config.load({"LISTEN_PORT": "9000", "AGENT_PORT": "9000"})
+
+
+def test_without_targets_nothing_is_written(settings_factory, tmp_path):
+    with make_client(settings_factory(AGENT_PORT=str(free_port()), LISTEN_HOST="127.0.0.1")):
+        assert not (tmp_path / "agents").exists()
 
 
 def test_switched_off(settings_factory):
