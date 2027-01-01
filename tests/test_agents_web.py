@@ -366,6 +366,16 @@ def test_withdrawn_before_the_target_asks(site):
     site.install(tok)
 
 
+def test_withdrawn_while_the_command_ran(site):
+    """The certificate is on the target all the same, so its page says so."""
+    target_id, tok = site.add()
+    send(site, [target_id])
+    _, got = site.ask("/v1/fetch", {}, tok)
+    site.post(f"/agents/{target_id}/withdraw", page=f"/agents/{target_id}")
+    site.report(tok, got, 0, answer_for(got["pem"].encode()).decode())
+    assert site.row().last_sha256 == got["sha256"] and site.log()[0].kind == "withdrawn"
+
+
 def test_another_machine_has_confirmed_nothing(site):
     target_id, tok = site.add()
     send(site, [target_id])

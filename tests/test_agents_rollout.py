@@ -83,6 +83,10 @@ def test_ready_for_the_agents_after_the_hosts(auto, caplog):
     assert "PRIVATE KEY" not in caplog.text
 
 
+def test_nothing_is_written_without_such_a_target(auto):
+    assert roll(auto, go(auto)).status == "done" and not (auto.folder.parent / "agents").exists()
+
+
 def test_not_before_a_host_serves_it(auto):
     auto.agents.add("svc")
     auto.kw["probe"].error = "timeout"

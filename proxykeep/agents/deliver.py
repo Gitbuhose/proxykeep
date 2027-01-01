@@ -234,8 +234,9 @@ def report(engine: Engine, vault: Vault, target: targets.Row, delivery_id: int, 
     with engine.connect() as conn:
         r = conn.execute(select(agent_delivery).where(agent_delivery.c.id == delivery_id,
                                                       agent_delivery.c.target_id == target.id)).first()
-    # replaced while the command ran: what it says about the target still counts
-    if r is None or not r.tries or not (r.status == WAITING or r.kind == REPLACED):
+    # replaced or withdrawn while the command ran: what it says about the target still counts
+    over = r is not None and r.kind in (REPLACED, WITHDRAWN)
+    if r is None or not r.tries or not (r.status == WAITING or over):
         return None
     outcome = sshpush.interpret(exit_status, line)
     if outcome.color == sshpush.GREEN and outcome.sha256 != r.sha256:
@@ -248,9 +249,9 @@ def report(engine: Engine, vault: Vault, target: targets.Row, delivery_id: int, 
     with engine.begin() as conn:
         booked = conn.execute(update(agent_delivery).where(
             agent_delivery.c.id == r.id, agent_delivery.c.status == WAITING).values(**values)).rowcount
-        if green and (booked or r.kind == REPLACED):
+        if green and (booked or over):
             targets.record_answer(conn, target.id, r.id, r.not_after, r.sha256, now)
-    if not booked and r.kind != REPLACED:
+    if not booked and not over:
         return None                                 # ended while this was looked at
     if green:
         _drop(vault, r.id)

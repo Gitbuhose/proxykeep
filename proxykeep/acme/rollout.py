@@ -531,16 +531,18 @@ class Roller:
         """Connected, ticked by default, and the certificate neither confirmed, waiting nor withdrawn. One that
         never was connected does not hold the roll-out up."""
         sha = _plain(o.sha256)
+        with self._engine.connect() as conn:
+            latest = deliver.latest(conn)
+            rows = [t for t in agent_targets.all_rows(conn) if t.push_default and t.paired and t.last_sha256 != sha
+                    and not (t.id in latest and latest[t.id].sha256 == sha
+                             and (latest[t.id].open or latest[t.id].kind == deliver.WITHDRAWN))]
+        if not rows:
+            return []                                      # and no folder made for nothing
         try:
             store = self._vault.store_id()
         except KeyStoreError:
-            store = None                                   # told when they are offered
-        with self._engine.connect() as conn:
-            latest = deliver.latest(conn)
-            return [t for t in agent_targets.all_rows(conn) if t.push_default and t.paired and t.last_sha256 != sha
-                    and store in (None, t.store)           # those of another container are its own matter
-                    and not (t.id in latest and latest[t.id].sha256 == sha
-                             and (latest[t.id].open or latest[t.id].kind == deliver.WITHDRAWN))]
+            return rows                                    # told when they are offered
+        return [t for t in rows if t.store == store]       # those of another container are its own matter
 
     def _open_targets(self, o: Order) -> list[sshtargets.Row]:
         """Ticked by default and not known to have this certificate."""
