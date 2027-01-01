@@ -16,6 +16,7 @@ import re
 import ssl
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from pathlib import Path
 from urllib.parse import urlsplit
 
 SECRET_NAMES = ("NPM_PASSWORD", "ADGUARD_PASSWORD", "DATABASE_PASSWORD", "APP_SECRET", "ADMIN_PASSWORD_HASH",
@@ -144,6 +145,8 @@ def _acme_names(env: Mapping[str, str]) -> tuple[str, ...]:
     for n in names:
         if not DOMAIN_RE.fullmatch(n.removeprefix("*.")):
             raise ConfigError(f"ACME_NAMES: {n!r} is not a domain name (a leading *. is allowed)")
+        if len("_acme-challenge." + n.removeprefix("*.")) > 253:
+            raise ConfigError(f"ACME_NAMES: {n!r} is too long for its TXT record")
     if len(set(names)) != len(names) or len(names) > 100:
         raise ConfigError("ACME_NAMES: at most 100 names, each once")
     return names
@@ -325,6 +328,10 @@ def load(env: Mapping[str, str] | None = None) -> Settings:
         raise ConfigError("ACME_KEY_SECRET must be at least 32 printable characters long")
     if acme_key_secret is not None and acme_key_secret == app_secret:
         raise ConfigError("ACME_KEY_SECRET must not be the same as APP_SECRET")
+    secret_file = env.get("ACME_KEY_SECRET_FILE")
+    if secret_file and Path(os.path.realpath(secret_file)).is_relative_to(os.path.realpath(data_dir)):
+        raise ConfigError("ACME_KEY_SECRET_FILE must not lie under DATA_DIR: whoever gets a copy of that folder "
+                          "would have the keys and what opens them")
     eab_kid, eab_hmac = _secret(env, "ACME_EAB_KID"), _secret(env, "ACME_EAB_HMAC")
     if bool(eab_kid) != bool(eab_hmac):
         raise ConfigError("set both ACME_EAB_KID and ACME_EAB_HMAC, or neither")

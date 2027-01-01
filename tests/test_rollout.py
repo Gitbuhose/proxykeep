@@ -6,14 +6,14 @@ word, and what the pages say."""
 import sqlite3
 from contextlib import closing
 from dataclasses import replace
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 
 import httpx
 import pytest
 from test_orders import automatic, main_ends_in, make  # noqa: F401 - make is a fixture
 
 from proxykeep import certs, config, runs, sshdeliver, sshpush, sshtargets
-from proxykeep.acme import rollout, worker
+from proxykeep.acme import orders, rollout, worker
 from proxykeep.certcheck import TrustStore
 from proxykeep.db.tables import acme_rollout, cert_action, run_lock
 from proxykeep.inventory import Inventory
@@ -349,6 +349,16 @@ def test_key_stays_for_targets_that_are_not_ticked(targets):
     assert t.site.get(i).key_until > t.site.at + timedelta(days=6) and t.site.keys()
 
 
+def test_key_goes_if_nothing_can_be_pushed(site):
+    """A target nobody ticked and no SSH key: what would the certificate's key be kept for?"""
+    line = "ssh-ed25519 " + "A" * 68
+    box = sshtargets.Checked(name="box", host="192.0.2.20", port=22, username="deploy")
+    sshtargets.add(site.engine, box, line, False)
+    o = site.get(go(site))
+    assert o.status == "uploaded" and o.key_until - site.at < timedelta(hours=1)
+    assert site.settle(o.id).key_gone and site.keys() == []
+
+
 def test_hosts_without_a_probe_wait_for_the_probe(targets):
     """No probe ever succeeds: the disabled host, which cannot be probed, stays where it is, too."""
     t = targets("box")
@@ -516,7 +526,10 @@ def killed_at(site, dies) -> int:
     (it may carry the request out first). With SQLite the file is put back as it was at that moment:
     a killed process releases no lock and tidies nothing up. Then a new process runs to the end."""
     main_ends_in(site, 15)
-    i = automatic(site).id
+    return killed(site, automatic(site).id, dies)
+
+
+def killed(site, i: int, dies) -> int:
     while site.get(i).status != "issuing":
         site.tick(i)
     real, dead, armed, saved = site.npm.transport().handle_request, [], [False], []
@@ -949,7 +962,14 @@ def test_discarded_while_it_waits(site):
     site.npm.upload_fail = 500
     i = go(site)
     site.end(i)
-    assert site.get(i).status == "discarded"
+    r = roll(site, i)
+    assert site.get(i).status == "discarded" and (r.status, r.error, r.next_at) == ("stopped", "discarded", None)
+
+
+def test_discarded_without_a_word_to_the_roll_out(site):
+    site.npm.upload_fail = 500
+    i = go(site)
+    orders.end(site.engine, site.get(i), site.at, orders.DISCARDED)
     r = again(site, i)
     assert (r.status, r.error) == ("stopped", "discarded")
 
@@ -998,6 +1018,279 @@ def test_no_host_can_take_it(site):
     i = go(site)
     r = roll(site, i)
     assert (r.status, r.error, r.params, all_runs(site)) == ("failed", "no_host", {"n": 2}, [])
+
+
+# --- over several renewals ----------------------------------------------------------------------
+
+def renew(site, days_later: float, life: float = 90) -> orders.Order | None:
+    """So much later: the next automatic order with its roll-out, if one is due."""
+    site.at += timedelta(days=days_later)
+    site.ca.days = (site.at - datetime.now(UTC)).total_seconds() / 86400 + life
+    with site.engine.connect() as conn:
+        last = orders.recent(conn, 1)
+    o = automatic(site)
+    if o is None or [o.id] == [x.id for x in last]:
+        return None
+    return site.drive(o.id, "fetched", "uploading", "uploaded")
+
+
+def stay_behind(site, *move: int) -> None:
+    """Of the hosts on the old certificate only these can be switched."""
+    for h in site.npm.hosts:
+        if h["certificate_id"] == 26 and h["id"] not in move:
+            h["domain_names"] = [f"h{h['id']}.example.net"]
+            h["meta"] = {"nginx_online": True}
+
+
+def test_most_hosts_stay_on_the_old_certificate(site):
+    """They have names the order lacks. The next renewal must look at the certificate that was
+    ordered last, not at the one with the most hosts."""
+    main_ends_in(site, 15, names=("*.example.org", "example.org", "*.example.net"))
+    stay_behind(site, 1, 2)
+    first = renew(site, 0)
+    assert roll(site, first.id).status == "done" and on(site, first.npm_cert_id) == {1, 2}
+    assert renew(site, 30) is None and renew(site, 39) is None           # the old one has expired, this one not
+    second = renew(site, 2)
+    r = roll(site, second.id)
+    assert (r.status, r.error, r.cert_from) == ("done", None, first.npm_cert_id)
+    assert on(site, second.npm_cert_id) == {1, 2} and len(on(site, 26)) > 2
+
+
+def test_host_left_behind_comes_along_with_the_next_one(site):
+    """An nginx error at the first renewal, mended since: no certificate of ours runs out with a
+    host on it that could have a newer one."""
+    first = go(site)
+    old, one = site.get(first), site.npm.find(7)
+    assert on(site, 26) == LEFT
+    one["meta"] = {"nginx_online": True}
+    second = renew(site, 75)
+    r = roll(site, second.id)
+    assert (r.status, r.params) == ("done", {"left": 1})
+    assert on(site, second.npm_cert_id) == GOOD | {7} and on(site, old.npm_cert_id) == set() and on(site, 26) == {8}
+    assert [(x.cert_from, x.hosts_done) for x in all_runs(site)] == [(26, 6), (old.npm_cert_id, 6), (26, 1)]
+
+
+def test_failing_host_does_not_hold_up_those_on_another_certificate(site):
+    """The first certificate has a host NPM cannot switch, at every look; the other ones get the new
+    certificate all the same, and the page shows both runs and how many are left."""
+    first = go(site)
+    site.npm.find(7)["meta"] = {"nginx_online": True}
+    site.npm.put_fail = {1: (500, False)}
+    second = renew(site, 75)
+    r = roll(site, second.id)
+    assert (r.status, r.error, r.cert_from) == ("running", "run", site.get(first).npm_cert_id)
+    assert 7 in on(site, second.npm_cert_id)
+    site.npm.put_fail = {}
+    r = again(site, second.id)
+    assert (r.status, r.params) == ("done", {"left": 1}) and on(site, second.npm_cert_id) == GOOD | {7}
+    html = site.c.get(f"/orders/{second.id}").text
+    assert [f"/runs/{x.id}" in html for x in all_runs(site)] == [False, True, True, True]
+
+
+@pytest.mark.parametrize("probe", [True, False])
+def test_others_wait_if_the_first_ones_failed(targets, probe):
+    """The new certificate is not served, or NPM does not take it for the host to probe: a host on
+    another certificate that cannot be probed must not get it either."""
+    site = targets().site
+    first = go(site)
+    one = site.npm.find(7)
+    one["meta"], one["domain_names"] = {"nginx_online": True}, ["*.example.org"]
+    if probe:
+        site.kw["probe"].error = "timeout"
+    else:
+        site.npm.put_fail = {h: (500, False) for h in GOOD}
+    second = renew(site, 75)
+    r = again(site, second.id)
+    assert (r.status, r.error) == ("running", "run") and on(site, second.npm_cert_id) == set()
+    assert 7 in on(site, 26) and on(site, site.get(first).npm_cert_id) == GOOD
+    site.kw["probe"].error, site.npm.put_fail = None, {}
+    assert again(site, second.id).status == "done" and on(site, second.npm_cert_id) == GOOD | {7}
+
+
+@pytest.mark.parametrize("after", [False, True])
+@pytest.mark.parametrize("n", range(8, 27, 3))
+def test_process_ends_during_a_renewal_with_hosts_left_behind(site, n, after):
+    first, count = go(site), [0]
+    site.npm.find(7)["meta"] = {"nginx_online": True}
+
+    def dies(request, real):
+        count[0] += 1
+        if count[0] == n and after:
+            real(request)
+        return count[0] == n
+    site.at += timedelta(days=75)
+    site.ca.days = (site.at - datetime.now(UTC)).total_seconds() / 86400 + 90
+    i = killed(site, automatic(site).id, dies)
+    r = roll(site, i)
+    assert (r.status, r.params) == ("done", {"left": 1})
+    assert on(site, site.get(i).npm_cert_id) == GOOD | {7} and on(site, site.get(first).npm_cert_id) == set()
+    with site.engine.connect() as conn:                       # every host by a run that was finished
+        last = {h.npm_host_id: h.status for x in all_runs(site)[1:] for h in runs.hosts_of(conn, x.id)}
+    assert last == dict.fromkeys(GOOD | {7}, "ok")
+
+
+def test_process_ends_at_a_host_from_another_certificate(site):
+    """NPM has taken the change, and nobody has probed or noted it: back, and a run of its own."""
+    go(site)
+    site.npm.find(7)["meta"] = {"nginx_online": True}
+
+    def dies(request, real):
+        if request.method == "PUT" and request.url.path.endswith("/proxy-hosts/7"):
+            real(request)
+            return True
+    site.at += timedelta(days=75)
+    site.ca.days = (site.at - datetime.now(UTC)).total_seconds() / 86400 + 90
+    i = killed(site, automatic(site).id, dies)
+    assert roll(site, i).status == "done" and on(site, site.get(i).npm_cert_id) == GOOD | {7}
+    assert [x.hosts_done for x in all_runs(site)[1:]] == [6, 0, 1]
+    if site.engine.dialect.name == "sqlite":                  # see killed_at
+        assert [x.status for x in all_runs(site)[1:]] == ["ok", "aborted", "ok"]
+
+
+def stick(site) -> None:
+    """Host 7 gets an nginx error with every new certificate, and NPM refuses to put it back."""
+    def on_put(hid, body):
+        if hid == 7 and body["certificate_id"] == 26:
+            site.npm.put_fail[7] = (500, False)
+        elif hid == 7:
+            site.npm.put_fail.pop(7, None)
+            site.npm.nginx_fail[(7, body["certificate_id"])] = "answer"
+    site.npm.on_put = on_put
+
+
+def mend(site) -> None:
+    site.npm.on_put = None
+    site.npm.put_fail.clear()
+    site.npm.nginx_fail.clear()
+
+
+@pytest.mark.parametrize("deleted", [False, True])
+def test_host_from_another_certificate_that_cannot_be_put_back_is_reported(site, deleted):
+    """It stands on the new certificate with an nginx error: no "done" over a host that is down."""
+    go(site)
+    site.npm.find(7)["meta"] = {"nginx_online": True}
+
+    stick(site)
+    i = renew(site, 75).id
+    new = site.get(i).npm_cert_id
+    assert roll(site, i).error == "run" and on(site, new) == GOOD | {7}
+    r = again(site, i)
+    assert (r.status, r.error, r.params) == ("running", "offline", {"n": 1})
+    mend(site)
+    if deleted:                                               # nothing to go back to: a person mends the host
+        site.npm.certs = [c for c in site.npm.certs if c["id"] != 26]
+        assert again(site, i).error == "offline"
+        site.npm.find(7)["meta"] = {"nginx_online": True}
+    assert again(site, i).status == "done" and on(site, new) == GOOD | {7}
+    assert len(all_runs(site)) == (3 if deleted else 4)
+
+
+def test_host_put_back_with_an_nginx_error_counts_as_left(site):
+    go(site)
+    site.npm.find(7)["meta"] = {"nginx_online": True}
+    stick(site)
+    i = renew(site, 75).id
+    assert roll(site, i).error == "run"
+    mend(site)
+    site.npm.nginx_fail[(7, 26)] = "answer"
+    r = again(site, i)
+    assert (r.status, r.params) == ("done", {"left": 2}) and on(site, 26) == LEFT
+
+
+def test_hosts_of_the_first_certificate_still_wait(site):
+    """Nothing to switch on the other certificate and no host on the new one yet: no end for that."""
+    old = site.get(go(site)).npm_cert_id
+    site.npm.find(7)["meta"] = {"nginx_online": True}
+    stick(site)
+    site.npm.put_fail = {h: (500, False) for h in GOOD}
+    i = renew(site, 75).id
+    new = site.get(i).npm_cert_id
+    assert roll(site, i).error == "run" and on(site, new) == {7}
+    site.npm.on_put = None
+    del site.npm.put_fail[7]
+    site.npm.nginx_fail = {(7, 26): "answer"}
+    r = again(site, i)
+    assert (r.status, r.error) == ("running", "run") and on(site, new) == set() and on(site, old) == GOOD
+    mend(site)
+    r = again(site, i)
+    assert (r.status, r.params) == ("done", {"left": 2}) and on(site, new) == GOOD
+
+
+def test_stuck_host_that_somebody_moved_is_not_put_back(site):
+    """Its last switch to the new certificate counts, whichever certificate it came from."""
+    old = site.get(go(site)).npm_cert_id
+    one = site.npm.find(7)
+    one["meta"] = {"nginx_online": True}
+    stick(site)
+    i = renew(site, 75).id
+    new = site.get(i).npm_cert_id
+    assert again(site, i).error == "offline"
+    mend(site)
+    one["certificate_id"], one["meta"] = old, {"nginx_online": True}
+    before = len(site.npm.puts)
+    assert again(site, i).status == "done"
+    assert [(h, b["certificate_id"]) for h, b in site.npm.puts[before:]] == [(7, new)]
+
+
+def test_probe_host_that_failed_from_two_certificates(targets):
+    """The only host to probe fails, a person moves it to another certificate, and it fails from there
+    too: the disabled host and the SSH target still wait for a probe."""
+    t = targets("box")
+    site = t.site
+    site.npm.hosts = [h for h in site.npm.hosts if h["id"] in (1, 5)]
+    site.npm.hosts[-1]["enabled"] = False
+    old = site.get(go(site)).npm_cert_id
+    t.sent.clear()
+    site.npm.on_put = lambda hid, body: site.npm.nginx_fail.update(
+        {(1, body["certificate_id"]): "answer"} if body["certificate_id"] not in (26, old) else {})
+    i = renew(site, 75).id
+    new = site.get(i).npm_cert_id
+    assert roll(site, i).error == "run"
+    site.npm.find(1).update(certificate_id=26, meta={"nginx_online": True})
+    for _ in range(3):
+        again(site, i)
+        assert on(site, new) == set() and t.sent == []
+    mend(site)
+    site.npm.find(1)["meta"] = {"nginx_online": True}
+    assert again(site, i, 2).status == "done" and on(site, new) == {1, 5} and t.sent == ["box"]
+
+
+def test_host_on_a_certificate_of_its_own_is_left_alone(site):
+    first = go(site)
+    site.npm.find(1)["certificate_id"] = 28                          # somebody's choice, never rolled out
+    second = renew(site, 75)
+    assert roll(site, second.id).status == "done" and on(site, second.npm_cert_id) == GOOD - {1}
+    assert site.npm.find(1)["certificate_id"] == 28 and on(site, site.get(first).npm_cert_id) == set()
+
+
+def test_old_majority_is_back_when_the_new_one_ends(make):  # noqa: F811
+    """Most hosts could not be switched at the time and can be now. The certificate with the few
+    others counts as the successor of the old one, but it ends soon itself."""
+    site = make(AUTO)
+    main_ends_in(site, 15)
+    broken = [h for h in site.npm.hosts if h["id"] in GOOD - {1, 2}]
+    for h in broken:
+        h["meta"] = {"nginx_online": False}
+    first = renew(site, 0)
+    assert on(site, first.npm_cert_id) == {1, 2}
+    for h in broken:
+        h["meta"] = {"nginx_online": True}
+    second = renew(site, 75)
+    assert roll(site, second.id).status == "done" and on(site, second.npm_cert_id) == GOOD
+    assert on(site, first.npm_cert_id) == set()
+
+
+def test_rolled_out_although_nothing_could_be_ordered(site):
+    """It takes neither the DNS provider nor the account."""
+    main_ends_in(site, 40)
+    i = site.start()
+    site.drive(i, "fetched")
+    site.settings = replace(site.settings, acme_dns_provider="none", ionos_api_key=None)
+    site.restart()
+    main_ends_in(site, 10)
+    site.worker._auto_at = None
+    site.worker.tick()
+    assert roll(site, i).status == "done" and on(site, site.get(i).npm_cert_id) == GOOD
 
 
 # --- two containers, pages ----------------------------------------------------------------------

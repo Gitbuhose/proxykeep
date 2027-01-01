@@ -67,10 +67,33 @@ def store(settings: Settings) -> KeyStore:
     return KeyStore(settings.data_dir, settings.acme_key_secret)
 
 
+def ready(settings: Settings) -> bool:
+    """Is there an account here? A key alone is none: a registration the CA refused leaves one.
+    Raises KeyStoreError if there is no key or it cannot be used. Looks at files only."""
+    keys = store(settings)
+    return keys.account_url(settings.acme_directory, keys.account(settings.acme_directory)) is not None
+
+
 def open_client(settings: Settings, key, account: str | None, *, timeout: httpx.Timeout = WRITE_TIMEOUT,
                 transport: httpx.BaseTransport | None = None) -> AcmeClient:
     return AcmeClient(settings.acme_directory, key, account, verify=verify_context(settings.extra_ca_file),
                       timeout=timeout, transport=transport)
+
+
+def recover(settings: Settings, transport: httpx.BaseTransport | None = None) -> bool:
+    """`ready`, and if only the account's address is missing (not saved, lost), ask the CA for it.
+    Raises KeyStoreError (no key either) or AcmeError."""
+    if ready(settings):
+        return True
+    keys = store(settings)
+    key = keys.account(settings.acme_directory)
+    with open_client(settings, key, None, timeout=READ_TIMEOUT, transport=transport) as client:
+        account = client.find_account()
+    if account is None or account.status != "valid":
+        return False
+    keys.save_account_url(settings.acme_directory, key, account.url)
+    log.info("address of the ACME account at %s saved again", urlsplit(settings.acme_directory).hostname)
+    return True
 
 
 def register(settings: Settings, *, accept_terms: bool, transport: httpx.BaseTransport | None = None):
@@ -98,7 +121,8 @@ def register(settings: Settings, *, accept_terms: bool, transport: httpx.BaseTra
             eab = (settings.acme_eab_kid, mac_key(settings.acme_eab_hmac)) if settings.acme_eab_kid else None
             account = client.register(email=settings.acme_email, eab=eab)
             log.info("ACME account registered at %s", urlsplit(directory).hostname)
-    keys.save_account_url(directory, key, account.url)
+    if account.status == "valid":                          # a closed one is none to order with
+        keys.save_account_url(directory, key, account.url)
     return account
 
 
@@ -139,7 +163,7 @@ def adopt(settings: Settings, key: AccountKey, *, replace: bool,
         try:
             keys.save_account_url(directory, key, account.url)
         except KeyStoreError:                              # the key is in place, and that decides;
-            pass                                           # logged there, the next order asks the CA
+            pass                                           # logged there, `recover` asks the CA
     return Adopted(account.status, kept)
 
 

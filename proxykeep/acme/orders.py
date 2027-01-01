@@ -22,7 +22,7 @@ from datetime import UTC, datetime, timedelta
 from sqlalchemy import Connection, Engine, and_, insert, select, update
 from sqlalchemy.exc import IntegrityError
 
-from proxykeep.db.tables import acme_order
+from proxykeep.db.tables import acme_order, acme_rollout
 from proxykeep.runs import _dump, _params, db_now
 
 NEW, DNS, CHECKING, READY, ISSUING = "new", "dns", "checking", "ready", "issuing"
@@ -37,6 +37,7 @@ KEEP_KEY = timedelta(days=7)           # after the upload, for pushing to SSH ta
 # how long an automatic order waits after one that brought no successor
 PAUSE = {FAILED: timedelta(days=1)}
 PAUSE_ELSE = timedelta(days=3)
+CLOCK_SLACK = timedelta(minutes=5)     # a row from so far in the future: the clock was set back
 MAX_CERTIFICATE = 60_000               # characters: what a MySQL TEXT column holds
 
 
@@ -201,6 +202,19 @@ def with_certificate(conn: Connection) -> list[Order]:
     """Orders whose certificate is there and was not thrown away, newest first."""
     return [_order(r) for r in conn.execute(select(acme_order).where(acme_order.c.status.in_(RESULT))
                                             .order_by(acme_order.c.id.desc()).limit(50))]
+
+
+def mend_clock(engine: Engine, at: datetime) -> None:
+    """Rows written while the clock was ahead: without this nothing would happen with them until
+    that time has come. What they wait for is looked at now; a pause begins now."""
+    at, late = _naive(at), _naive(at + CLOCK_SLACK)
+    with engine.begin() as conn:
+        for t, more in ((acme_order, ("records_at", "answered_at", "handed_in_at")), (acme_rollout, ())):
+            conn.execute(update(t).where(and_(t.c.updated_at > late, t.c.next_at > at)).values(next_at=at))
+            for name in ("started_at", "updated_at", "finished_at", *more):
+                conn.execute(update(t).where(t.c[name] > late).values({name: at}))
+        conn.execute(update(acme_order).where(acme_order.c.key_until > late + KEEP_KEY)
+                     .values(key_until=at + KEEP_KEY))
 
 
 # --- rules -------------------------------------------------------------------------------------

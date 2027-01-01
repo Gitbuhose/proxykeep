@@ -45,6 +45,7 @@ RUNNING, DONE, FAILED, STOPPED = "running", "done", "failed", "stopped"
 SOON = tuple(timedelta(minutes=m) for m in (1, 5, 15, 60))
 SLOW = (timedelta(minutes=5), timedelta(hours=1), timedelta(hours=6), timedelta(days=1))
 GIVE_UP = timedelta(days=30)              # longer than the time before the end the job starts at ...
+HOSTS_ONLY = ("run", "offline", "no_probe")     # troubles of single hosts: those on other certificates go on
 GIVE_UP_TRIES = 3                         # ... but not at the first look after a long sleep
 
 
@@ -292,6 +293,9 @@ class Roller:
         if r.cert_to != o.npm_cert_id:
             r = save(self._engine, r, self._now(), cert_to=o.npm_cert_id, tries=0, error=None, params={})
         trouble, left = self._hosts(r, o)
+        if trouble is None or trouble.key in HOSTS_ONLY:
+            trouble, others = self._others(r, o, trouble)
+            left += others
         served = trouble is None or trouble.key != "busy" and self._serves(r)    # busy: maybe an undo
         behind = self._targets(r, o) if served else None
         if trouble is not None:                            # the hosts matter more; both are tried again
@@ -322,7 +326,9 @@ class Roller:
         inv = self._live()
         checked = self._checked(o, inv)
         with self._engine.connect() as conn:
-            keep = bool(sshtargets.all_rows(conn))         # also for those a person sends it to later
+            rows = sshtargets.all_rows(conn)
+        # also for those a person sends it to later; without an SSH key only if the roll-out waits for one
+        keep = bool(rows) and (self._settings.ssh_key_file is not None or any(t.push_default for t in rows))
         self._beat()
         save(self._engine, r, self._now())                 # stopped while NPM was read: Gone, no upload
         o, _npm_id, result = into_npm(self._engine, o, checked, inv, open_npm=self._tools.open_npm, actor="",
@@ -345,14 +351,13 @@ class Roller:
                 run_host.c.cert_to == r.cert_to, run_host.c.status == runs.OK).limit(1)).first() is not None
 
     def _failed(self, r: Rollout) -> dict[int, tuple[int, bool]]:
-        """The hosts whose last switch from the old certificate to the new one did not end well, or
-        did not end: (the smaller, the longer ago; was it left on the new certificate?)."""
+        """The hosts whose last switch to the new certificate was one from the old one and did not end
+        well, or did not end: (the smaller, the longer ago; was it left on the new certificate?)."""
         with self._engine.connect() as conn:
             last = {x.npm_host_id: x for x in conn.execute(
-                select(run_host).where(run_host.c.cert_from == r.cert_from, run_host.c.cert_to == r.cert_to)
-                .order_by(run_host.c.id))}
+                select(run_host).where(run_host.c.cert_to == r.cert_to).order_by(run_host.c.id))}
         return {host: (x.id, x.status == runs.PENDING or json.loads(x.params or "{}").get("revert") == "failed")
-                for host, x in last.items() if x.status in (runs.PENDING, runs.ERROR)}
+                for host, x in last.items() if x.cert_from == r.cert_from and x.status in (runs.PENDING, runs.ERROR)}
 
     def _put_back(self, r: Rollout, holder: str, inv: Inventory) -> tuple[int, int]:
         """Hosts left on the new certificate by a process that ended before it could probe them or
@@ -384,8 +389,11 @@ class Roller:
             return
         raise Stop(Trouble("no_host", {"n": left}, final=FAILED) if left else Trouble("elsewhere", final=STOPPED))
 
-    def _hosts(self, r: Rollout, o: Order) -> tuple[Trouble | None, int]:
-        """Switch every host that is still on the old certificate; also how many cannot be."""
+    def _hosts(self, r: Rollout, o: Order, *, first: bool = True, troubled: bool = False,
+               ) -> tuple[Trouble | None, int]:
+        """Switch every host that is still on the old certificate; also how many cannot be. `first`:
+        it is the one the roll-out began with, whose hosts decide if there is anything to do at all.
+        `troubled`: hosts of another certificate failed in this look."""
         self._beat()
         holder = runs.acquire(self._engine)
         if holder is None:
@@ -403,7 +411,8 @@ class Roller:
                 inv = self._live()
             through = Trouble("offline", {"n": stuck}) if stuck else None      # the others go on
             if r.cert_from not in inv.certs:               # deleted, so no host has it
-                self._nothing_to_switch(r, inv, 0)
+                if first:
+                    self._nothing_to_switch(r, inv, 0)
                 runs.release(self._engine, holder)
                 return through, 0
             own = set(self._settings.allowed_hosts)        # ProxyKeep's own names, if they are set
@@ -413,12 +422,13 @@ class Roller:
             chosen = [p for p in plan.hosts if p.preselected]
             left = len(plan.hosts) - len(chosen)
             if not chosen:
-                self._nothing_to_switch(r, inv, left)
+                if first:
+                    self._nothing_to_switch(r, inv, left)
                 runs.release(self._engine, holder)
                 return through, left
             steps = self._steps(r, plan, chosen, own)
             if self._settings.probe_target is not None and not any(s.probe for s in steps) \
-                    and self._probe_lost(r, steps) and not self._serves(r):
+                    and (troubled or self._probe_lost(r, steps)) and not self._serves(r):
                 runs.release(self._engine, holder)
                 return through or Trouble("no_probe", {"n": len(steps)}), left
             runner = replace(self._tools.runner(), alive=self._alive)
@@ -444,6 +454,44 @@ class Roller:
             done = runs.get(conn, run_id).hosts_done
         return Trouble("run", {"id": run_id}, progress=done > 0), left
 
+    def _others(self, r: Rollout, o: Order, trouble: Trouble | None) -> tuple[Trouble | None, int]:
+        """The hosts on other certificates, whatever happened to single hosts of the first one; that
+        trouble stays the one to report. The row keeps the first certificate."""
+        left = 0
+        try:
+            more, left = self._left_behind(r)
+            for cert_from in more:
+                t, n = self._hosts(replace(r, cert_from=cert_from), o, first=False, troubled=trouble is not None)
+                left += n                                          # a host put back may be among them
+                if t is not None and t.key not in HOSTS_ONLY:      # the switch lock is taken: maybe an undo
+                    return t, left
+                trouble = t if trouble is None else replace(
+                    trouble, progress=trouble.progress or t is None or t.progress)
+        except Stop as exc:
+            if trouble is None or exc.trouble.final is not None:
+                raise
+        return trouble, left
+
+    def _left_behind(self, r: Rollout) -> tuple[list[int], int]:
+        """Other certificates that earlier roll-outs switched hosts from or to and that still have
+        hosts which can be switched now: they failed at the time, or a newer certificate came first.
+        Or that this roll-out switched a host from which it left on the new one by a failure: it must
+        go back first. Also how many hosts on the certificates that need no look cannot be switched."""
+        with self._engine.connect() as conn:
+            known = {i for row in conn.execute(select(acme_rollout.c.cert_from, acme_rollout.c.cert_to)) for i in row}
+        if not known - {None, r.cert_from, r.cert_to}:
+            return [], 0
+        inv, more, left = self._live(), [], 0
+        here = {v.host.id for v in inv.hosts if v.host.certificate_id == r.cert_to}
+        for i in sorted(known - {None, r.cert_from, r.cert_to}):
+            stuck = any(h in here and on_new for h, (_, on_new) in self._failed(replace(r, cert_from=i)).items())
+            plan = switch.build(inv, i, r.cert_to, set(self._settings.allowed_hosts), self._trust)
+            if stuck or plan.ok and any(p.preselected for p in plan.hosts):
+                more.append(i)
+            elif plan.ok:
+                left += len(plan.hosts)
+        return more, left
+
     def _steps(self, r: Rollout, plan: switch.Plan, chosen: list[switch.PlanHost], own: set[str]) -> list[switch.Step]:
         """In the order of every switch, but the hosts earlier tries stopped at come last, the one that
         was tried last at the very end. If only such a host can be probed, one of them still goes
@@ -459,13 +507,15 @@ class Roller:
     def _probe_lost(self, r: Rollout, steps: list[switch.Step]) -> bool:
         """Did a probe fail, or an earlier try at a host that cannot be tried again now (the one to
         probe, as a rule)? Then no host goes without a probe. A failure of hosts that never could be
-        probed says nothing about one: they are simply tried again."""
+        probed says nothing about one: they are simply tried again. Unlike in `_failed`, what happened
+        to a host on its way from another certificate since does not make up for it."""
         with self._engine.connect() as conn:
-            if conn.execute(select(run_host.c.id).where(
-                    run_host.c.cert_from == r.cert_from, run_host.c.cert_to == r.cert_to,
-                    run_host.c.message == "host.msg.probe_failed").limit(1)).first() is not None:
-                return True
-        return not self._failed(r).keys() <= {s.host_id for s in steps}
+            rows = conn.execute(select(run_host).where(
+                run_host.c.cert_from == r.cert_from, run_host.c.cert_to == r.cert_to).order_by(run_host.c.id)).all()
+        last = {x.npm_host_id: x.status for x in rows}
+        again = {s.host_id for s in steps}
+        return any(x.message == "host.msg.probe_failed" for x in rows) or any(
+            status in (runs.PENDING, runs.ERROR) and host not in again for host, status in last.items())
 
     # --- the SSH targets ------------------------------------------------------------------
 

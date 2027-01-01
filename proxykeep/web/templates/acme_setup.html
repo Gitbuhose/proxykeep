@@ -1,0 +1,161 @@
+{% extends "base.html" %}
+{% block title %}{{ t('acme.setup.title') }}{% endblock %}
+{% macro failed(card) %}{% if error and error[0] == card %}
+<div class="alert alert-danger py-2" role="alert" id="setup-error-{{ card }}">{{ t(error[1], **error[2]) }}{% if hint %} {{ t(hint) }}{% endif %}</div>
+{% endif %}{% endmacro %}
+{% macro row(name, value, ok, help) %}
+<tr>
+  <td class="font-monospace small text-nowrap">{{ name }}</td>
+  <td><span class="badge pk-state-{{ 'ok' if ok else 'warn' }}">{{ t('acme.setup.set' if ok else 'acme.setup.unset') }}</span></td>
+  <td class="small text-break">{% if value %}{{ value }}{% if not ok %} – {% endif %}{% endif %}{% if not value or not ok %}{{ t(help) }}{% endif %}</td>
+</tr>
+{% endmacro %}
+{% block content %}
+<p class="small mb-1"><a href="/orders">← {{ t('orders.title') }}</a></p>
+<h1 class="h3 mb-2">{{ t('acme.setup.title') }}</h1>
+<p class="text-body-secondary small mb-3">{{ t('acme.setup.intro') }}</p>
+{% if done %}<div class="alert alert-success py-2" role="status" id="setup-done">{{ t('acme.setup.done.' ~ done) }}</div>{% endif %}
+{% if not need and have == 'there' %}
+<div class="alert alert-success py-2" role="status" id="setup-ready">{{ t('acme.setup.ready') }} <a href="/orders">{{ t('orders.start') }}</a></div>
+{% endif %}
+
+<div class="card mb-3" id="setup-env">
+  <div class="card-header fw-semibold">{{ t('acme.setup.env') }}</div>
+  <div class="card-body">
+    <p class="small text-body-secondary">{{ t('acme.setup.env_help') }}</p>
+    <div class="table-responsive">
+    <table class="table table-sm align-middle mb-0"><tbody>
+      {{ row('ACME_DIRECTORY', ca, ca, 'acme.setup.help.directory') }}
+      {{ row('ACME_KEY_SECRET', none, secret, 'acme.setup.help.secret_set' if secret else 'acme.setup.help.secret') }}
+      {{ row('ACME_NAMES', names | join(', '), names, 'acme.setup.help.names') }}
+      {{ row('ACME_DNS_PROVIDER', dns if dns != 'none' else none, dns != 'none', 'acme.setup.help.dns') }}
+    </tbody></table>
+    </div>
+    <p class="small mb-0 mt-2">{{ t('acme.setup.auto', days=renew_days) if renew_days else t('acme.setup.auto_off') }} {{ t('acme.setup.rollout_auto' if rollout else 'acme.setup.rollout_click') }}</p>
+  </div>
+</div>
+
+<div class="card mb-3" id="setup-account">
+  <div class="card-header fw-semibold">{{ t('acme.setup.account') }}</div>
+  <div class="card-body">
+    {{ failed('account') }}
+    {% if have == 'off' %}
+    <p class="small mb-0">{{ t('acme.setup.account_off') }}</p>
+    {% elif have == 'there' %}
+    <p class="small mb-2">{{ t('acme.setup.account_there', ca=ca) }}</p>
+    {% elif have == 'unusable' %}
+    <p class="small text-danger mb-2">{{ t(broken[0], **broken[1]) }}</p>
+    {% else %}
+    <p class="small">{{ t('acme.setup.account_intro', ca=ca) }}</p>
+    {% if broken %}
+    <div class="alert alert-warning py-2" role="alert" id="setup-offline">{{ t('acme.setup.offline', ca=ca) }} {{ t(broken[0], **broken[1]) }}</div>
+    {% else %}
+    <form method="post" action="/orders/setup/account" autocomplete="off">
+      <input type="hidden" name="csrf_token" value="{{ csrf_for('/orders/setup/account') }}">
+      <p class="small mb-2">{{ t('acme.setup.eab_needed' if offer.binding_required else 'acme.setup.eab_optional') }}{% if eab %} {{ t('acme.setup.eab_env') }}{% endif %}</p>
+      <div class="mb-2">
+        <label class="form-label small mb-1" for="eab-kid">{{ t('acme.setup.kid') }}</label>
+        <input class="form-control form-control-sm font-monospace" id="eab-kid" name="kid" maxlength="255" autocomplete="off" spellcheck="false">
+      </div>
+      <div class="mb-2">
+        <label class="form-label small mb-1" for="eab-hmac">{{ t('acme.setup.hmac') }}</label>
+        <input class="form-control form-control-sm font-monospace" id="eab-hmac" name="hmac" type="password" maxlength="1000" autocomplete="off" spellcheck="false">
+        <div class="form-text">{{ t('acme.setup.eab_help') }}</div>
+      </div>
+      <p class="small mb-2">{{ t('acme.setup.email', email=email) if email else t('acme.setup.email_none') }}</p>
+      <div class="form-check mb-2">
+        <input class="form-check-input" type="checkbox" id="accept" name="accept" value="1" required>
+        <label class="form-check-label small" for="accept">{{ t('acme.setup.accept', ca=ca) }}{% if terms %} <a href="{{ terms }}" target="_blank" rel="noopener noreferrer">{{ t('acme.setup.terms') }}</a>{% elif offer.terms %} ({{ offer.terms }}){% endif %}</label>
+      </div>
+      <button class="btn btn-sm btn-primary" type="submit">{{ t('acme.setup.create') }}</button>
+    </form>
+    {% endif %}
+    {% endif %}
+    {% if have != 'off' %}
+    <form method="post" action="/orders/setup/check" class="mt-3" id="setup-check">
+      <input type="hidden" name="csrf_token" value="{{ csrf_for('/orders/setup/check') }}">
+      <button class="btn btn-sm btn-outline-secondary" type="submit">{{ t('acme.setup.check') }}</button>
+      <span class="form-text ms-2">{{ t('acme.setup.check_help') }}</span>
+    </form>
+    {% if checks is not none %}
+    <div class="table-responsive">
+    <table class="table table-sm align-middle mb-0 mt-2" id="setup-checks"><tbody>
+      {% for c in checks %}
+      <tr>
+        <td class="text-nowrap small">{{ t('check.' ~ c.name) }}</td>
+        <td><span class="badge pk-state-{{ c.state }}">{{ t('state.' ~ c.state) }}</span></td>
+        <td class="small text-break">{{ t(c.detail, **c.params) }}</td>
+      </tr>
+      {% endfor %}
+    </tbody></table>
+    </div>
+    {% endif %}
+    {% endif %}
+  </div>
+</div>
+
+{% if have != 'off' %}
+<details class="card mb-3" id="setup-adopt"{% if error and error[0] == 'adopt' %} open{% endif %}>
+  <summary class="card-header fw-semibold">{{ t('acme.setup.adopt') }}</summary>
+  <div class="card-body">
+    {{ failed('adopt') }}
+    <p class="small">{{ t('acme.setup.adopt_intro') }}</p>
+    <form method="post" action="/orders/setup/adopt" autocomplete="off">
+      <input type="hidden" name="csrf_token" value="{{ csrf_for('/orders/setup/adopt') }}">
+      <div class="mb-2">
+        <label class="form-label small mb-1" for="adopt-key">{{ t('acme.setup.key') }}</label>
+        <textarea class="form-control form-control-sm font-monospace" id="adopt-key" name="key" rows="4" spellcheck="false" autocomplete="off" required></textarea>
+        <div class="form-text">{{ t('acme.setup.key_help') }}</div>
+      </div>
+      {% if has_key %}
+      <div class="form-check mb-2">
+        <input class="form-check-input" type="checkbox" id="replace" name="replace" value="1">
+        <label class="form-check-label small" for="replace">{{ t('acme.setup.replace') }}</label>
+      </div>
+      {% endif %}
+      <button class="btn btn-sm btn-outline-primary" type="submit">{{ t('acme.setup.adopt_do') }}</button>
+    </form>
+  </div>
+</details>
+{% endif %}
+
+<div class="card mb-3" id="setup-dns">
+  <div class="card-header fw-semibold">{{ t('acme.setup.dns') }}</div>
+  <div class="card-body">
+    {{ failed('dns') }}
+    {% if dns == 'none' or not places %}
+    <p class="small mb-0">{{ t('acme.setup.dns_off') }}</p>
+    {% else %}
+    <p class="small">{{ t('acme.setup.dns_intro', provider=dns) }}</p>
+    <form method="post" action="/orders/setup/dns">
+      <input type="hidden" name="csrf_token" value="{{ csrf_for('/orders/setup/dns') }}">
+      <div class="d-flex flex-wrap gap-2 align-items-end">
+        <div>
+          <label class="form-label small mb-1" for="dns-place">{{ t('acme.setup.place') }}</label>
+          <select class="form-select form-select-sm" id="dns-place" name="place">
+            {% for p in places %}<option value="{{ p }}">{{ p }}</option>{% endfor %}
+          </select>
+        </div>
+        <button class="btn btn-sm btn-outline-primary" type="submit">{{ t('acme.setup.dns_do') }}</button>
+      </div>
+    </form>
+    {% if steps is not none %}
+    {% set ok = steps | rejectattr('ok') | list | length == 0 %}
+    <div class="alert alert-{{ 'success' if ok else 'danger' }} py-2 mt-3" role="status" id="setup-dns-result">{{ t('acme.setup.dns_ok' if ok else 'acme.setup.dns_failed', name=tried) }}</div>
+    <div class="table-responsive">
+    <table class="table table-sm align-middle mb-0"><tbody>
+      {% for s in steps %}
+      <tr>
+        <td class="small text-nowrap">{{ t('acme.setup.step.' ~ s.what | replace(' ', '_'), n=s.n) }}</td>
+        <td><span class="badge pk-state-{{ 'ok' if s.ok else 'fail' }}">{{ t('state.ok' if s.ok else 'state.fail') }}</span></td>
+        <td class="small text-break">{% if s.error %}{{ t('err.' ~ s.error.kind, status=s.error.status or '') }}{% if s.error.code %} ({{ s.error.code }}){% endif %}{% elif not s.ok %}{{ t('acme.setup.step_count', got=s.got, want=s.want) }}{% endif %}</td>
+        <td class="small text-nowrap text-end text-body-secondary">{{ s.ms }} ms</td>
+      </tr>
+      {% endfor %}
+    </tbody></table>
+    </div>
+    {% endif %}
+    {% endif %}
+  </div>
+</div>
+{% endblock %}

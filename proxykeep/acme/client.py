@@ -34,6 +34,7 @@ import httpx
 
 from proxykeep.acme import jws
 from proxykeep.certs import pem_blocks
+from proxykeep.config import DOMAIN_RE
 from proxykeep.providers import (
     HTTP,
     PROTOCOL,
@@ -367,7 +368,7 @@ class AcmeClient:
         name = ident.get("value") if isinstance(ident, dict) and ident.get("type") == "dns" else None
         status = _state(data, AUTHORISATION_STATES)
         challenges = data.get("challenges")
-        if not isinstance(name, str) or not name \
+        if not isinstance(name, str) or not DOMAIN_RE.fullmatch(name.lower().removeprefix("*.")) \
                 or not isinstance(challenges, list) and status == PENDING:
             raise AcmeError(PROTOCOL, resp.status_code)
         dns = None

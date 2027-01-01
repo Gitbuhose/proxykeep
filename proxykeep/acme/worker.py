@@ -39,7 +39,7 @@ from proxykeep.acme.client import AcmeClient, AcmeError
 from proxykeep.acme.keystore import KeyStoreError
 from proxykeep.acme.orders import Gone, LockLost, Order
 from proxykeep.config import Settings
-from proxykeep.inventory import Inventory
+from proxykeep.inventory import CertView, Inventory, to_renew
 from proxykeep.providers import RATE_LIMITED, txt
 from proxykeep.providers.txt import TxtError
 
@@ -88,7 +88,8 @@ def missing(settings: Settings) -> list[str]:
         need.append("secret")
     if settings.acme_configured:
         try:
-            account.store(settings).account(settings.acme_directory)
+            if not account.ready(settings):
+                need.append("account")
         except KeyStoreError as exc:
             need.append("account" if exc.code == keystore.MISSING else "account_key")
     if settings.acme_dns_provider == "none":
@@ -96,6 +97,22 @@ def missing(settings: Settings) -> list[str]:
     if not settings.acme_names:
         need.append("names")
     return need
+
+
+def ends_soon(s: Settings, inv: Inventory, at: datetime) -> CertView | None:
+    """The certificate to renew, if it ends within ACME_RENEW_DAYS."""
+    main = to_renew(inv, s.acme_names)
+    return main if main is not None and main.not_after - at <= timedelta(days=s.acme_renew_days) else None
+
+
+def successor_there(s: Settings, inv: Inventory, fetched: list[Order], main: CertView, at: datetime) -> bool:
+    """A successor waits for a click or, in NPM, for the switch. One that has proxy hosts already
+    and ends soon itself (the hosts on `main` were left behind) is none."""
+    there = [o.not_after for o in fetched if set(o.names) >= set(s.acme_names)]
+    there += [c.not_after for c in inv.certs.values()
+              if c.info is not None and set(c.info.names) >= set(s.acme_names)
+              and not (c.hosts and c.not_after - at <= timedelta(days=s.acme_renew_days))]
+    return any(orders.is_successor(end, main.not_after, at) for end in there)
 
 
 def _refused(exc: AcmeError) -> bool:
@@ -147,6 +164,7 @@ class Worker:
         self._wake, self._stop = threading.Event(), threading.Event()
         self._thread: threading.Thread | None = None
         self._auto_at: datetime | None = None
+        self._last: datetime | None = None        # the last look, to notice a clock that was set back
         self._holder: str | None = None
         self._store_id: str | None = None
         self._paused = False                      # this step is the first after a long sleep
@@ -192,13 +210,19 @@ class Worker:
             rolls = rollout.due(conn, at) if self._roller is not None else []
         ids = [order_id for order_id, store in due if store == self._store()]
         rolls = [order_id for order_id, store in rolls if store == self._store()]
-        auto = self._auto_at is None or at >= self._auto_at
+        back = self._last is not None and at < self._last - orders.CLOCK_SLACK       # the clock was set back
+        if not back:
+            self._last = at
+        auto = self._auto_at is None or at >= self._auto_at or back
         if not ids and not rolls and not auto:
             return
         self._holder = runs.acquire(self._engine, name=LOCK)
         if self._holder is None:                    # another container works
             return
         try:
+            if auto:                                # first: what is written below is newer than `at`
+                orders.mend_clock(self._engine, at)
+                self._last = at
             for order_id in ids:
                 self._handle(order_id)
             if auto or self._auto_at is None:       # None: a certificate arrived just now
@@ -575,28 +599,32 @@ class Worker:
         """When the main certificate ends soon: the roll-out of a successor that waits (stage 4d),
         or an order if none is there or on its way."""
         s = self._settings
-        if not s.acme_renew_days or missing(s):
+        if not (s.acme_renew_days and s.acme_names and s.acme_configured):
             return None
         with self._engine.connect() as conn:
             last = next(iter(orders.recent(conn, 1)), None)
-            waiting = [o for o in orders.with_certificate(conn) if o.status == orders.FETCHED]
+            waiting = [o for o in orders.with_certificate(conn)
+                       if o.status == orders.FETCHED and set(o.names) >= set(s.acme_names)]
         if last is not None and (last.running or last.status == orders.UPLOADING):
             return None
         self._beat()
         inv = self._load()
-        main = inv.main_cert
-        if main is None or main.info is None or not set(main.info.names) & set(s.acme_names):
-            return None                               # NPM is away, or its main certificate is another one
-        if main.not_after - at > timedelta(days=s.acme_renew_days):
+        main = ends_soon(s, inv, at)
+        if main is None:                              # not yet, NPM is away, or it has other certificates only
             return None
-        if self._roll_out(inv, at):
+        if self._roll_out(inv, main, at):             # needs neither the account nor the DNS provider
             return None
-        waiting = [o for o in waiting if set(o.names) >= set(s.acme_names)]
-        there = [o.not_after for o in waiting]
-        there += [c.not_after for c in inv.certs.values()
-                  if c.info is not None and set(c.info.names) >= set(s.acme_names)]
-        if any(orders.is_successor(end, main.not_after, at) for end in there):
-            return None                               # it waits for a click or, in NPM, for the switch
+        if successor_there(s, inv, [o for o in waiting if self._usable(o)], main, at):
+            return None
+        need = missing(s)
+        if need == ["account"]:                            # maybe only its address was lost: no silent end for that
+            self._beat()
+            try:
+                need = [] if account.recover(s, self._acme_transport) else need
+            except (KeyStoreError, AcmeError):
+                pass
+        if need:                                           # the overview says so
+            return None
         until = orders.pause_until(last)
         if until is not None and at < until:
             return None
@@ -612,14 +640,23 @@ class Worker:
                     pass
         return order_id
 
-    def _roll_out(self, inv: Inventory, at: datetime) -> bool:
+    def _usable(self, o: Order) -> bool:
+        """False if its key should be here and is lost: then nobody can use the certificate."""
+        if o.store != self._store():
+            return True                               # the other container may come back; the overview tells
+        try:
+            account.store(self._settings).order(str(o.id))
+        except KeyStoreError as exc:
+            return exc.code != keystore.MISSING
+        return True
+
+    def _roll_out(self, inv: Inventory, main: CertView, at: datetime) -> bool:
         """Start the roll-out of the newest successor, if it had none: whoever stopped that one does
         not get an older one instead. One that waits in NPM since a person put it there gets a day
         for the click that switches the hosts, and none if somebody switched (or undid) something
         with it."""
         if self._roller is None or not self._settings.acme_rollout:
             return False
-        main = inv.main_cert
         with self._engine.connect() as conn:
             o = rollout.newest(conn, self._store(), set(self._settings.acme_names), main.not_after, at)
             if o is None or rollout.get(conn, o.id) is not None or not (o.status == orders.FETCHED or (

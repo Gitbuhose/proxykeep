@@ -975,14 +975,30 @@ wildcard certificate._
 | b | DNS building block for the TXT records, IONOS first, `proxykeep acme-dns-test` | built |
 | c | the order as a background job with table, timer and page; the result waits for a click | built |
 | d | the roll-out without a person: upload, probe host, all hosts, SSH targets | built |
-| e | a page for the set-up: register the ACME account or take one over, try the DNS provider | |
+| e | a page for the set-up: register the ACME account or take one over, try the DNS provider | built |
 
 Part d waited for one order on a real installation; it went through on 2026-12-31 (within a
 quarter of an hour, a re-issue one day longer than the old certificate, through an account taken
 over from another client).
-Part e is decided (2026-12-31) and comes before the final 0.4.0: the EAB values are typed once
-and not stored; the CA's address, the names, the DNS provider's key and `ACME_KEY_SECRET` stay
-in the environment.
+
+**The set-up page (part e, built 2027-01-01), `/orders/setup`.** What the three commands do, for
+people without a shell in the container:
+
+- **What stays in the environment:** the CA's address, the names, the DNS provider's key and
+  `ACME_KEY_SECRET`. The secret has to lie outside `/data`, or a backup of `/data` would hold lock
+  and key; the DNS key can change every zone of its owner. The page says which of them are missing and
+  what they are for, never a value of a secret one.
+- **The EAB values** are typed once, go to the CA and are kept nowhere: not in the database, a log, a
+  file or the answer page after an error. The same for the key of an account taken over, which is
+  stored encrypted only. Both forms are read like an upload (URL-encoded only, in memory).
+- **An account counts as there** once its address was saved. A key alone does not: a refused
+  registration leaves one, the next try uses it, and an account taken over replaces it (with the
+  box ticked; the old file is kept as with `--replace`). If the address was lost, the page and the
+  hourly look ask the CA for it again, so that the renewal does not end without a word.
+- **The CA is asked** when the page opens without an account (its terms, and whether it wants a
+  binding), otherwise only on a click. The terms are a link only if they are a web address.
+- **The DNS trial** writes to the public zone, so it takes a click, only names from `ACME_NAMES`, and
+  one runs at a time.
 
 **Goal:** a certificate from a commercial CA's ACME server with external account binding is
 ordered, fetched and rolled out without a person – the same way as an upload today
@@ -1037,7 +1053,8 @@ click). It runs only with `ACME_DIRECTORY` and `ACME_KEY_SECRET` set. States:
   well. If the DNS provider refuses for a week, the page names what is left; a key
   that cannot be deleted is tried on and on, with a warning on the overview. The key goes when
   an order failed, was stopped or discarded; after the upload it stays for the SSH targets, at
-  most seven days, and only if there is a target and an SSH key. A result nobody takes keeps its
+  most seven days, and only if there is a target and an SSH key (or a target ticked by default
+  that waits for one). A result nobody takes keeps its
   key until a later automatic order replaces it (only a re-issue is ever replaced).
 - **The certificate is checked before it counts:** it must fit the key and carry every ordered
   name. A chain that ends nowhere does not end the order, the certificate is paid for: the page
@@ -1045,12 +1062,28 @@ click). It runs only with `ACME_DIRECTORY` and `ACME_KEY_SECRET` set. States:
   NPM's answer and the note about it, the next click finds the certificate in NPM by its
   fingerprint instead of uploading it twice.
 - The names are fixed in `ACME_NAMES`, not typed on the page: whoever takes over a session can
-  order again, but not for other names.
+  order again, but not for other names. Such a session could exchange the ACME account on the set-up
+  page, as it can send a certificate's key to an SSH target of its own: a session is as good as the
+  account, there is no second question for the password.
+- **A clock that was ahead** and is set back leaves rows and locks "in the future"; once an hour,
+  and at once when the clock jumps back, they are brought to the present (`orders.mend_clock`), and a
+  lock from the future counts as abandoned.
+- Not measured: whether the CA revokes the earlier certificate after a re-issue. Orders follow each
+  other every three days as long as the result is a re-issue, so this must be looked at before
+  `ACME_ROLLOUT=auto` is recommended.
 
 **When.** By itself from `ACME_RENEW_DAYS` (default 20, decided 2026-12-09; 0 = only by hand)
-before the main certificate expires, looked at once an hour, and only if the main certificate
-carries one of `ACME_NAMES`. Not while an order runs, and not while a successor waits: the
-result of an order, or a certificate in NPM with all names, however it got there. A result that
+before the main certificate expires, looked at once an hour. "Main certificate" means here the one
+an ordered certificate takes over from: of those in use that carry one of `ACME_NAMES`, the one
+with the most hosts that `ACME_NAMES` covers and nginx reports no error for
+(`inventory.to_renew`). Counting all hosts, as the overview does, was wrong: if more hosts stay on
+the old certificate than move (names the order lacks), the old one kept the title and the new one
+ran out without a successor (found 2027-01-01). Not while an order runs, and not while a successor waits: the
+result of an order, or a certificate in NPM with all names, however it got there (but not one that
+has hosts and ends soon itself), and not a result whose key is lost. If the certificate is due and
+the set-up is incomplete, the overview says that no order is possible; if a result has lain for a
+week in another container, it asks to discard it, since nobody here can know whether that one comes
+back. A result that
 lives no longer ("re-issue") can be taken by hand and is replaced by another order three days
 later; after a failure the next one starts a day later. Taking it into NPM and switching the
 hosts is a click each, or part d.
@@ -1071,7 +1104,12 @@ main certificate; in the last three days any gain counts.
 - **What:** the same parts as the clicks – `upload.check` and `upload.run`, `switch.build` and
   `switch.Runner` (probe host first, stop at the first error, the host put back, a run with undo
   in the log), `sshdeliver.run` for the targets ticked by default. Hosts the certificate does not
-  cover and hosts with an nginx error stay where they are; the page says how many.
+  cover and hosts with an nginx error stay where they are; the page says how many. They come along
+  next time: after the main certificate's hosts a roll-out takes those on other certificates that
+  earlier roll-outs switched from or to, also if single hosts of the first one fail. Any other
+  certificate is somebody's choice and stays.
+- **Needs** neither the account nor the DNS provider: a certificate that is here is rolled out even
+  if nothing could be ordered any more.
 - **Table `acme_rollout`, one row per order**, so an order is rolled out once at most. What to do
   next follows from the live state, not from the row: hosts still on the old certificate, targets
   whose last confirmed SHA-256 is another one. Tested by killing the process at each of its calls
@@ -1165,7 +1203,8 @@ key (RFC 8555 7.3.5), which works at Pebble but locks the other client out.
 Both are stored as files under `/data/acme/` (mode 600, PEM encrypted with a key derived from
 `ACME_KEY_SECRET` / `ACME_KEY_SECRET_FILE`, a Docker secret **outside** `/data`, so a copy of
 `/data` or of its backup holds no usable key; not derived from `APP_SECRET`, which without
-configuration lives in `/data` itself). The password of each file comes from the secret *and
+configuration lives in `/data` itself; a secret file under `/data` is refused). It should be random
+(`openssl rand -hex 32`): the encryption stretches a weak one only a little. The password of each file comes from the secret *and
 the file's name* (HMAC-SHA256), so a file put in the place of another does not open. A key
 file is never lost: written beside its place, synced, then linked to its name, which fails if
 the name is taken (the file system of `/data` must know hard links); only the import of an

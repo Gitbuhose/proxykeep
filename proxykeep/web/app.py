@@ -19,7 +19,7 @@ import threading
 import time
 from collections.abc import Callable
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from importlib import resources
 from pathlib import Path
@@ -57,16 +57,18 @@ from proxykeep import (
     transport,
     upload,
 )
-from proxykeep.acme import keystore, rollout
+from proxykeep.acme import account as acme_account
+from proxykeep.acme import jws, keystore, rollout
 from proxykeep.acme import orders as acme_orders
 from proxykeep.acme.account import store as acme_store
+from proxykeep.acme.client import dns_name
 from proxykeep.acme.keystore import KeyStoreError
-from proxykeep.acme.worker import Worker
+from proxykeep.acme.worker import ABANDONED, Worker, ends_soon, standstill, successor_there
 from proxykeep.acme.worker import missing as acme_missing
-from proxykeep.config import USER_RE, ConfigError, Settings
+from proxykeep.config import EAB_KID_RE, USER_RE, ConfigError, Settings
 from proxykeep.db import migrate
 from proxykeep.db.engine import make_engine
-from proxykeep.providers import READ_TIMEOUT, WRITE_TIMEOUT, Check, ProviderError
+from proxykeep.providers import READ_TIMEOUT, WRITE_TIMEOUT, Check, ProviderError, txt
 from proxykeep.providers import npm as npm_provider
 from proxykeep.providers.dns import adguard as adguard_provider
 from proxykeep.resolver import Resolver
@@ -86,6 +88,7 @@ REFRESH_AFTER = 300          # re-issue the session cookie at most every 5 minut
 # The upload form: four fields of at most 64 KiB, URL-encoded (a few characters grow to
 # three). Anything bigger is refused before it is read.
 UPLOAD_MAX_BODY = 512 * 1024
+TRIAL_TIMEOUT = httpx.Timeout(10.0, connect=5.0)     # about a dozen calls while the browser waits
 FORM_MAX_BODY = 64 * 1024        # every other form: a few short fields
 BODY_TIMEOUT = 15.0              # seconds for a whole request body (an upload in the LAN takes milliseconds)
 BODY_SLOTS = 64                  # bodies still incomplete after 1 s, read at the same time (no signed session)
@@ -115,6 +118,10 @@ class State:
     worker: Worker
     npm_transport: httpx.BaseTransport | None = None
     dns_transport: httpx.BaseTransport | None = None
+    acme_transport: httpx.BaseTransport | None = None
+    txt_transport: httpx.BaseTransport | None = None
+    dns_trial: threading.Lock = field(default_factory=threading.Lock)     # one at a time
+    account_work: threading.Lock = field(default_factory=threading.Lock)  # the same for the ACME account
     scan: Callable[[str, int], sshpush.Scanned | None] = sshpush.scan_host_key
     push: Callable[[sshpush.Target, sshpush.ClientKey, Secret], sshpush.Outcome] = sshpush.push
 
@@ -212,7 +219,8 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
         throttle=auth.Throttle(), translator=Translator(), setup_code=code,
         tokens=tokens, resolver=resolver or Resolver(),
         trust=trust, spawn=spawn or _spawn_thread, probe=probe or tlsprobe.served_sha256, sleep=sleep or time.sleep,
-        worker=worker, npm_transport=npm_transport, dns_transport=dns_transport, scan=scan or sshpush.scan_host_key,
+        worker=worker, npm_transport=npm_transport, dns_transport=dns_transport,
+        acme_transport=acme_transport, txt_transport=txt_transport, scan=scan or sshpush.scan_host_key,
         push=push or sshpush.push)
     zone = ZoneInfo(settings.tz)
 
@@ -400,6 +408,7 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
             "tls": settings.tls_enabled, "cookie_secure": settings.cookie_secure, "tls_info": tls_info,
             "transport": [h for h in [transport.certificate_hint(tls_info)] if h] + transport.hints(settings),
             "ssh_key_file": settings.ssh_key_file, "ssh": client_key(), "ssh_source": settings.ssh_source,
+            "acme": ca_name(settings.acme_directory) if settings.acme_directory else None,
         }
 
     def client_key() -> tuple[sshpush.ClientKey | None, str | None]:
@@ -441,7 +450,7 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
             return redirect("/login" if has_account() else "/setup")
         inv = load()
         cmp = cached_comparison(inv)
-        found = (run_findings() + action_findings() + order_findings() + inventory.findings(inv, cmp)
+        found = (run_findings() + action_findings() + order_findings(inv) + inventory.findings(inv, cmp)
                  + transport_findings())
         with engine.connect() as conn:
             targets = sshtargets.all_rows(conn)
@@ -1161,7 +1170,7 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
             rows = acme_orders.recent(conn)
         running = any(o.running for o in rows)
         inv = load(with_dns=False) if not running else None      # that page comes again every 15 s
-        main = inv.main_cert if inv is not None else None
+        main = (inventory.to_renew(inv, settings.acme_names) or inv.main_cert) if inv is not None else None
         ends = main.not_after if main is not None else None
         ours = main is not None and main.info is not None and bool(set(main.info.names) & set(settings.acme_names))
         due = ends - timedelta(days=settings.acme_renew_days) if ends and ours and settings.acme_renew_days else None
@@ -1199,6 +1208,183 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
         state.worker.wake()
         return redirect(f"/orders/{order_id}")
 
+    # --- the set-up for orders (stage 4e) ---------------------------------------------------
+
+    SETUP_DONE = ("created", "found", "adopted")
+
+    def provider_words(exc: Exception) -> tuple[str, dict]:
+        """A text for the page; of the CA's answer only its own problem text."""
+        if isinstance(exc, KeyStoreError):
+            return f"detail.acme.key_{exc.code}", {}
+        problem = getattr(exc, "problem", None)
+        if problem is not None:
+            return "detail.acme.refused", {"type": problem.type or "?", "detail": problem.detail}
+        return f"err.{exc.kind}", {"status": exc.status or ""}
+
+    def setup_names() -> list[str]:
+        """The names whose records an order would need, one per place in the DNS."""
+        return list(dict.fromkeys(n.removeprefix("*.") for n in settings.acme_names))
+
+    def web_link(url: str | None) -> str | None:
+        """An address from the CA, if it may become a link."""
+        try:
+            return url if url and urlsplit(url).scheme in ("https", "http") else None
+        except ValueError:
+            return None
+
+    def acme_setup_view(request: Request, sess, *, error: tuple[str, str, dict] | None = None, hint: str | None = None,
+                        checks: list[Check] | None = None, steps: list | None = None, tried: str | None = None,
+                        done: str | None = None, status: int = 200) -> HTMLResponse:
+        """`error`: the card it belongs to (account, adopt, dns), text and parameters."""
+        have, has_key, offer, broken, terms = "off", False, None, None, None
+        if settings.acme_configured:
+            try:
+                has_key = acme_store(settings).account(settings.acme_directory) is not None
+                have = "there" if acme_account.recover(settings, state.acme_transport) else "missing"
+            except ProviderError as exc:
+                have = "missing"                     # if the CA did answer, registering may still work
+                broken = provider_words(exc) if getattr(exc, "problem", None) is None else None
+            except KeyStoreError as exc:
+                has_key = exc.code != keystore.MISSING
+                have, broken = ("unusable", provider_words(exc)) if has_key else ("missing", None)
+            if have == "missing" and broken is None:
+                # the form needs the CA's terms and whether it wants an EAB
+                with acme_account.open_client(settings, None, None, timeout=READ_TIMEOUT,
+                                              transport=state.acme_transport) as client:
+                    try:
+                        offer = client.directory()
+                    except ProviderError as exc:
+                        broken = provider_words(exc)
+                terms = web_link(offer.terms) if offer is not None else None
+        return render(request, "acme_setup.html", {
+            "need": acme_missing(settings), "have": have, "has_key": has_key, "offer": offer, "broken": broken,
+            "terms": terms,
+            "ca": ca_name(settings.acme_directory or ""), "names": settings.acme_names, "places": setup_names(),
+            "dns": settings.acme_dns_provider, "secret": bool(settings.acme_key_secret), "email": settings.acme_email,
+            "eab": settings.acme_eab_kid is not None, "renew_days": settings.acme_renew_days,
+            "rollout": settings.acme_rollout, "error": error, "hint": hint, "checks": checks, "steps": steps,
+            "tried": tried, "done": done}, sess=sess, status=status)
+
+    @app.get("/orders/setup", response_class=HTMLResponse)
+    def acme_setup(request: Request, done: str = ""):
+        sess = current(request)
+        if sess is None:
+            return redirect("/login")
+        return acme_setup_view(request, sess, done=done if done in SETUP_DONE else None)
+
+    async def acme_setup_form(request: Request, action: str, fields: tuple[str, ...], work: Callable) -> Response:
+        """The forms of that page. They may hold a key, so they are read like an upload."""
+        sess = current(request)
+        if sess is None:
+            return redirect("/login")
+        if not same_origin(request):
+            return forbidden(request)
+        data = await read_upload_form(request, ("csrf_token", *fields))
+        if isinstance(data, Response):
+            return data
+        if not state.csrf.check(auth.session_binding(sess[0]), action, data.pop("csrf_token", "")):
+            return forbidden(request)
+        hidden = {k: Secret(data.pop(k, "")) for k in ("kid", "hmac", "key") if k in fields}
+        return await run_in_threadpool(work, request, sess, data, **hidden)
+
+    @app.post("/orders/setup/account", response_class=HTMLResponse)
+    async def acme_register(request: Request):
+        return await acme_setup_form(request, "/orders/setup/account", ("kid", "hmac", "accept"), acme_register_work)
+
+    def acme_register_work(request: Request, sess, data: dict[str, str], *, kid: Secret, hmac: Secret) -> Response:
+        def refuse(key: str, params: dict | None = None, *, status: int = 400, hint: str | None = None) -> Response:
+            return acme_setup_view(request, sess, error=("account", key, params or {}), hint=hint, status=status)
+        if not settings.acme_configured:
+            return refuse("order.err.not_ready", status=409)
+        used = settings                                  # with the values of the form, which are kept nowhere
+        kid_text, mac_text = kid.reveal().strip(), hmac.reveal().strip()
+        if kid_text or mac_text:
+            if not (kid_text and mac_text):
+                return refuse("acme.setup.err.both")
+            if not EAB_KID_RE.fullmatch(kid_text):
+                return refuse("acme.setup.err.kid")
+            if jws.mac_key(mac_text) is None:
+                return refuse("acme.setup.err.hmac")
+            used = replace(settings, acme_eab_kid=kid_text, acme_eab_hmac=mac_text)
+        try:
+            with state.account_work:                     # a second click finds what the first one made
+                account = acme_account.register(used, accept_terms=data.get("accept") == "1",
+                                                transport=state.acme_transport)
+        except acme_account.TermsNotAccepted:
+            return refuse("acme.setup.err.terms")
+        except acme_account.BindingMissing:
+            return refuse("acme.setup.err.binding")
+        except (KeyStoreError, ProviderError) as exc:
+            used_up = used.acme_eab_kid is not None and getattr(exc, "type", None) == "unauthorized"
+            return refuse(*provider_words(exc), status=502, hint="acme.setup.eab_once" if used_up else None)
+        if account.status != "valid":
+            return refuse("detail.acme.account_state", {"state": account.status}, status=502)
+        log.info("ACME account %s by %s", "created" if account.created else "found", sess[1].name)
+        return redirect(f"/orders/setup?done={'created' if account.created else 'found'}")
+
+    @app.post("/orders/setup/adopt", response_class=HTMLResponse)
+    async def acme_adopt(request: Request):
+        return await acme_setup_form(request, "/orders/setup/adopt", ("key", "replace"), acme_adopt_work)
+
+    def acme_adopt_work(request: Request, sess, data: dict[str, str], *, key: Secret) -> Response:
+        def refuse(text: str, params: dict | None = None, *, status: int = 409) -> Response:
+            return acme_setup_view(request, sess, error=("adopt", text, params or {}), status=status)
+        if not settings.acme_configured:
+            return refuse("order.err.not_ready")
+        try:
+            account_key = jws.read_key(key.reveal().encode("utf-8", "replace"))
+        except jws.KeyTextError as exc:
+            return refuse(f"acme.setup.err.key_{exc.code}", status=400)
+        try:
+            with state.account_work:
+                result = acme_account.adopt(settings, account_key, replace=data.get("replace") == "1",
+                                            standstill=lambda: standstill(engine), transport=state.acme_transport)
+        except acme_account.OtherKey:
+            return refuse("acme.setup.err.other")
+        except acme_account.NoSuchAccount:
+            return refuse("acme.setup.err.unknown")
+        except acme_account.OrderRunning:
+            return refuse("acme.setup.err.order")
+        except acme_account.JobBusy:
+            return refuse("acme.setup.err.busy")
+        except (KeyStoreError, ProviderError) as exc:
+            return refuse(*provider_words(exc), status=502)
+        if result.status != "valid":
+            return refuse("detail.acme.account_state", {"state": result.status})
+        log.info("ACME account taken over by %s", sess[1].name)
+        return redirect("/orders/setup?done=adopted")
+
+    @app.post("/orders/setup/check", response_class=HTMLResponse)
+    def acme_check(request: Request, csrf_token: str = Form("")):
+        sess = current(request)
+        if sess is None:
+            return redirect("/login")
+        if not form_ok(request, sess, "/orders/setup/check", csrf_token):
+            return forbidden(request)
+        checks = acme_account.check(settings, state.acme_transport) if settings.acme_configured else []
+        return acme_setup_view(request, sess, checks=checks + txt.check(settings, state.txt_transport))
+
+    @app.post("/orders/setup/dns", response_class=HTMLResponse)
+    def acme_dns_trial(request: Request, csrf_token: str = Form(""), place: str = Form("")):
+        """Writes to the public zone: only at the names of the certificate, and only on a click."""
+        sess = current(request)
+        if sess is None:
+            return redirect("/login")
+        if not form_ok(request, sess, "/orders/setup/dns", csrf_token):
+            return forbidden(request)
+        if settings.acme_dns_provider == "none" or place not in setup_names():
+            return acme_setup_view(request, sess, error=("dns", "acme.setup.err.place", {}), status=400)
+        if not state.dns_trial.acquire(blocking=False):
+            return acme_setup_view(request, sess, error=("dns", "acme.setup.err.trial", {}), status=409)
+        steps: list[txt.Step] = []
+        try:
+            with txt.open_provider(settings, timeout=TRIAL_TIMEOUT, transport=state.txt_transport) as provider:
+                ok = txt.trial(provider, dns_name(place), steps.append)
+        finally:
+            state.dns_trial.release()
+        log.info("DNS provider tried at %s by %s: %s", place, sess[1].name, "ok" if ok else "failed")
+        return acme_setup_view(request, sess, steps=steps, tried=dns_name(place))
+
     def find_order(order_id: str) -> acme_orders.Order | None:
         if not id_text(order_id):
             return None
@@ -1224,17 +1410,18 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
         targets, key = ssh_form_state()
         with engine.connect() as conn:
             roll = rollout.get(conn, order.id)
-            rolled = runs.get(conn, roll.run_id) if roll is not None and roll.run_id is not None else None
+            rolled = runs.rolled_out(conn, roll.cert_to) if roll is not None and roll.cert_to else []
         if order.certificate:
             info = certs.read(order.certificate)
         if order.status == acme_orders.FETCHED:
             inv = load(with_dns=False)
-            if inv.main_cert is not None and inv.main_cert.not_after is not None:
-                main_ends = inv.main_cert.not_after
+            ours = inventory.to_renew(inv, settings.acme_names)
+            main = ours or inv.main_cert
+            if main is not None and main.not_after is not None:
+                main_ends = main.not_after
                 longer = acme_orders.is_successor(order.not_after, main_ends, datetime.now(UTC))
                 names = set(settings.acme_names)
-                if settings.acme_rollout and roll is None and not elsewhere and inv.main_cert.info is not None \
-                        and set(inv.main_cert.info.names) & names:
+                if settings.acme_rollout and roll is None and not elsewhere and ours is not None:
                     with engine.connect() as conn:       # the same choice as in the background job
                         first = rollout.newest(conn, order.store, names, main_ends, datetime.now(UTC))
                     rolls = first is not None and first.id == order.id
@@ -1257,8 +1444,9 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
             "targets": targets, "ssh_key": key, "ca": ca_name(order.directory),
             "name": name if name is not None else (upload.default_name(info) if info else ""),
             "wait": settings.acme_dns_wait, "can": order_can(order), "key_left": order.key_left(state.worker.now()),
-            "replaced": settings.acme_renew_days > 0, "roll": roll, "rolled": rolled,
-            "rolls": rolls, "renew_days": settings.acme_renew_days,
+            "replaced": settings.acme_renew_days > 0 and set(order.names) >= set(settings.acme_names),
+            "over": order.not_after is not None and order.not_after <= datetime.now(UTC),
+            "roll": roll, "rolled": rolled, "rolls": rolls, "renew_days": settings.acme_renew_days,
             "ticked": ticked if ticked is not None else {r.id for r in targets if r.push_default}},
             sess=sess, status=status)
 
@@ -1300,6 +1488,10 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
                     acme_orders.end(engine, order, at, acme_orders.STOPPED)
                 elif what == "discard":
                     acme_orders.end(engine, order, at, acme_orders.DISCARDED)
+                    with engine.connect() as conn:
+                        roll = rollout.get(conn, order.id)
+                    if roll is not None and roll.running:
+                        rollout.end(engine, roll, at, rollout.STOPPED, "discarded")
                 else:
                     acme_orders.save(engine, order, at, key_until=at, next_at=at)
             except acme_orders.Gone:
@@ -1398,19 +1590,29 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
         if targets:                                      # on to the SSH targets and to the switch
             launch_push(checked, targets, client, payload, sess[1].name, cert_action_id=action_id)
         state.worker.wake()
-        if inv.main_cert_id is not None:
-            return redirect(f"/switch?from={inv.main_cert_id}&to={npm_id}"
+        main = inventory.to_renew(inv, settings.acme_names) or inv.main_cert
+        if main is not None:
+            return redirect(f"/switch?from={main.npm.id}&to={npm_id}"
                             + (f"&upload={action_id}" if action_id is not None else ""))
         return redirect(f"/orders/{order.id}")
 
-    def order_findings() -> list[inventory.Finding]:
+    def order_findings(inv: inventory.Inventory) -> list[inventory.Finding]:
         if settings.acme_directory is None:
             return []
         with engine.connect() as conn:
             rows = acme_orders.recent(conn, 20)
             at = acme_orders.now(conn)
             roll = rollout.latest(conn)
+            fetched = [o for o in acme_orders.with_certificate(conn) if o.status == acme_orders.FETCHED]
+        try:
+            store = acme_store(settings).store_id() if settings.acme_configured else None
+        except KeyStoreError:
+            store = None
         found = rollout_findings(roll, at) if roll is not None else []
+        if settings.acme_names and settings.acme_renew_days and not any(o.running for o in rows):
+            main = ends_soon(settings, inv, at)
+            if main is not None and not successor_there(settings, inv, fetched, main, at) and acme_missing(settings):
+                found.append(inventory.Finding("warn", "order_blocked", {"until": main.not_after}, "/orders/setup"))
         for i, o in enumerate(rows):
             link, params = f"/orders/{o.id}", {"id": o.id}
             fresh = o.running or at - (o.finished_at or o.started_at) < timedelta(days=30)
@@ -1420,6 +1622,9 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
             elif o.running:
                 found.append(inventory.Finding("warn" if o.error else "info",
                                                "order_trouble" if o.error else "order_running", params, link))
+            elif o.status == acme_orders.FETCHED and store is not None and o.store != store \
+                    and at - (o.finished_at or o.started_at) > ABANDONED:
+                found.append(inventory.Finding("warn", "order_elsewhere", params, link))
             elif o.status == acme_orders.FETCHED and not (roll is not None and roll.running and roll.order_id == o.id):
                 found.append(inventory.Finding("info", "order_fetched", {**params, "until": o.not_after}, link))
             elif o.status == acme_orders.FAILED and i == 0:
