@@ -24,6 +24,7 @@ import base64
 import hashlib
 import os
 import re
+import time
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -103,6 +104,13 @@ class Vault(PrivateDir):
             return sorted(int(m.group(1)) for n in os.listdir(self._dir) if (m := PARCEL_RE.fullmatch(n)))
         except FileNotFoundError:
             return []
+
+    def age(self, delivery_id: int) -> timedelta:
+        """Since the parcel was written; none at all if it is gone."""
+        try:
+            return timedelta(seconds=time.time() - self._parcel(delivery_id).lstat().st_mtime)
+        except OSError:
+            return timedelta(0)
 
     def identity(self) -> Identity:
         """Made on first use. If it is lost, every agent refuses ProxyKeep and has to be set up

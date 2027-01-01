@@ -24,10 +24,10 @@ from datetime import UTC, datetime, timedelta
 from sqlalchemy import Connection, Engine, func, insert, select, update
 from sqlalchemy.exc import IntegrityError
 
-from proxykeep import sshtargets
+from proxykeep import sshpush, sshtargets
 from proxykeep.agents import vault as vaults
 from proxykeep.certcheck import Problem
-from proxykeep.db.tables import agent_target
+from proxykeep.db.tables import agent_delivery, agent_target
 
 MAX_TARGETS = 50
 CODE_HOURS = 1
@@ -153,8 +153,14 @@ def remove(engine: Engine, target_id: int) -> bool:
             wrapped_key=None)).rowcount)
 
 
-def record_answer(conn: Connection, target_id: int, not_after: datetime, sha256: str, now: datetime) -> None:
-    conn.execute(update(agent_target).where(agent_target.c.id == target_id).values(
+def record_answer(conn: Connection, target_id: int, delivery_id: int, not_after: datetime, sha256: str,
+                  now: datetime) -> None:
+    """The last confirmed certificate. An answer that comes late, after a newer delivery was
+    confirmed, does not turn it back."""
+    newer = select(agent_delivery.c.id).where(agent_delivery.c.target_id == target_id,
+                                              agent_delivery.c.id > delivery_id,
+                                              agent_delivery.c.color == sshpush.GREEN).exists()
+    conn.execute(update(agent_target).where(agent_target.c.id == target_id, ~newer).values(
         last_not_after=not_after, last_sha256=sha256, last_at=now))
 
 

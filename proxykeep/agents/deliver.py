@@ -10,7 +10,7 @@ that was off, or a receiver that was broken, needs nobody to send again. It ends
 with the certificate itself.
 
 States: `new` (the parcel is being written), `waiting`, `done`. A `new` one left by a process
-that ended is closed by `sweep`. Every step is an UPDATE that names the state it expects, so
+that ended is closed by `sweep` at the next start. Every step is an UPDATE that names the state it expects, so
 two requests, or a request and the page, cannot both take it.
 
 Kinds besides those of sshpush: not_paired, unwritable (never waited), replaced, reconnected,
@@ -42,6 +42,7 @@ NOT_PAIRED, UNWRITABLE, REPLACED, RECONNECTED, REMOVED, EXPIRED, LOST = (
 # after the first, second, ... time it was handed out: not again before
 AGAIN = (timedelta(minutes=10), timedelta(hours=1), timedelta(hours=6), timedelta(hours=24))
 STALE_NEW = timedelta(minutes=10)
+UNKNOWN_KEPT = timedelta(days=400)          # longer than a certificate lives
 
 
 @dataclass(frozen=True)
@@ -107,6 +108,12 @@ def _drop(vault: Vault, delivery_id: int) -> None:
         log.warning("the parcel of delivery %d could not be deleted", delivery_id)
 
 
+def _same(target: targets.Row):
+    """Condition: the target is still there and has the keys it had."""
+    return select(agent_target.c.id).where(agent_target.c.id == target.id, targets.ACTIVE,
+                                           agent_target.c.public_key == target.public_key).exists()
+
+
 def _close(engine: Engine, vault: Vault, delivery_id: int, kind: str, now: datetime) -> bool:
     with engine.begin() as conn:
         done = conn.execute(update(agent_delivery).where(agent_delivery.c.id == delivery_id, OPEN).values(
@@ -157,10 +164,8 @@ def offer(engine: Engine, vault: Vault, rows: list[targets.Row], payload: Secret
             continue
         with engine.begin() as conn:
             # the target as it is now: removed or paired anew meanwhile, nobody can open the parcel
-            there = select(agent_target.c.id).where(agent_target.c.id == t.id, targets.ACTIVE,
-                                                    agent_target.c.public_key == t.public_key).exists()
             waits = conn.execute(update(agent_delivery).where(agent_delivery.c.id == delivery_id,
-                                                              agent_delivery.c.status == NEW, there)
+                                                              agent_delivery.c.status == NEW, _same(t))
                                  .values(status=WAITING, next_at=now)).rowcount
         if waits:
             close_open(engine, vault, t.id, REPLACED, before=delivery_id, now=now)
@@ -197,8 +202,10 @@ def fetch(engine: Engine, vault: Vault, target: targets.Row, token: str, *, at_o
             _close(engine, vault, r.id, LOST, now)
         return None                                 # unreadable right now: the next request tries again
     with engine.begin() as conn:
+        # the target as it is now: not removed or paired anew since it signed in
         taken = conn.execute(update(agent_delivery).where(
-            agent_delivery.c.id == r.id, agent_delivery.c.status == WAITING, agent_delivery.c.tries == r.tries)
+            agent_delivery.c.id == r.id, agent_delivery.c.status == WAITING, agent_delivery.c.tries == r.tries,
+            _same(target))
             .values(tries=r.tries + 1, fetched_at=now, next_at=now + AGAIN[min(r.tries, len(AGAIN) - 1)])).rowcount
     return Parcel(r.id, r.sha256, payload) if taken else None
 
@@ -223,31 +230,42 @@ def report(engine: Engine, vault: Vault, target: targets.Row, delivery_id: int, 
     if green:
         values |= {"status": DONE, "finished_at": now}
     with engine.begin() as conn:
-        conn.execute(update(agent_delivery).where(agent_delivery.c.id == r.id, agent_delivery.c.status == WAITING)
-                     .values(**values))
-        if green:
-            targets.record_answer(conn, target.id, r.not_after, r.sha256, now)
+        booked = conn.execute(update(agent_delivery).where(
+            agent_delivery.c.id == r.id, agent_delivery.c.status == WAITING).values(**values)).rowcount
+        if green and (booked or r.kind == REPLACED):
+            targets.record_answer(conn, target.id, r.id, r.not_after, r.sha256, now)
+    if not booked and r.kind != REPLACED:
+        return None                                 # ended while this was looked at
     if green:
         _drop(vault, r.id)
     return outcome
 
 
-def sweep(engine: Engine, vault: Vault, now: datetime | None = None) -> None:
-    """Close what a stopped process left `new`, what has expired, and delete parcels without an
-    open row. At the start and with every `offer`."""
+def sweep(engine: Engine, vault: Vault, now: datetime | None = None, *, start: bool = False) -> None:
+    """Close what a stopped process left `new`, what has expired, and delete the parcels of
+    deliveries that are over. At the start and with every `offer`. At the `start` nobody writes
+    a parcel into this folder, so a `new` one for a target of this folder is closed whatever
+    its age. A parcel without any row stays: ProxyKeep may have been started once with another
+    database."""
     now = now or targets.now_utc()
     try:
         here = vault.parcels()
     except OSError:
         here = []
+    try:
+        store = vault.store_id() if start else None
+    except KeyStoreError:
+        store = None
     with engine.connect() as conn:
         rows = conn.execute(select(agent_delivery.c.id, agent_delivery.c.status, agent_delivery.c.created_at,
-                                   agent_delivery.c.not_after).where(OPEN)).all()
+                                   agent_delivery.c.not_after, agent_target.c.store)
+                            .join(agent_target, agent_target.c.id == agent_delivery.c.target_id).where(OPEN)).all()
     still = set()
     for r in rows:
         if r.not_after <= now:
             _close(engine, vault, r.id, EXPIRED, now)
-        elif r.status == NEW and abs(now - r.created_at) > STALE_NEW:      # also one from "the future"
+        elif r.status == NEW and (abs(now - r.created_at) > STALE_NEW      # also one from "the future"
+                                  or start and r.store == store):
             _close(engine, vault, r.id, LOST, now)
         else:
             still.add(r.id)
@@ -257,5 +275,5 @@ def sweep(engine: Engine, vault: Vault, now: datetime | None = None) -> None:
         with engine.connect() as conn:              # read again: it may have come after the look above
             status = conn.execute(select(agent_delivery.c.status)
                                   .where(agent_delivery.c.id == delivery_id)).scalar()
-        if status in (None, DONE):
+        if status == DONE or status is None and vault.age(delivery_id) > UNKNOWN_KEPT:
             _drop(vault, delivery_id)

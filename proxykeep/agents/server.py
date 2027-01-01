@@ -12,7 +12,8 @@ wait for an agent nor the other way round, and only while there are agent target
 
 - a body of at most MAX_BODY bytes within BODY_TIMEOUT seconds;
 - at most MAX_REQUESTS requests at a time (then 503; the agent comes back by itself) and
-  WORKERS of them in the database;
+  WORKERS of them in the database. A body comes with its head, so one that is not complete
+  after GRACE seconds needs one of MAX_SLOW places: slow bodies cannot take all the room;
 - idle connections, slow request heads and answers nobody takes as on the main port
   (web/connguard.py), counted separately.
 """
@@ -20,13 +21,13 @@ wait for an agent nor the other way round, and only while there are agent target
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import re
 import socket
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
 
 from sqlalchemy import Engine
 
@@ -39,7 +40,9 @@ log = logging.getLogger("proxykeep.agents")
 
 MAX_BODY = 8 * 1024
 BODY_TIMEOUT = 5.0
+GRACE = 0.5
 MAX_REQUESTS = 64
+MAX_SLOW = 32
 WORKERS = 4
 START_TIMEOUT = 10.0
 STOP_TIMEOUT = 5
@@ -58,13 +61,10 @@ class AgentApi:
 
     def __init__(self, engine: Engine, vault: Vault):
         self._engine, self._vault = engine, vault
-        self._pool = ThreadPoolExecutor(WORKERS, thread_name_prefix="proxykeep-agent")
-        self._running = 0
+        self._workers = asyncio.Semaphore(WORKERS)
+        self._running = self._slow = 0
         self._refused, self._refused_at = 0, float("-inf")
         self._lock = threading.Lock()
-
-    def close(self) -> None:
-        self._pool.shutdown(wait=False, cancel_futures=True)
 
     async def __call__(self, scope, receive, send) -> None:
         if scope["type"] != "http":
@@ -85,10 +85,10 @@ class AgentApi:
                 if match is None:
                     raise targets.Denied
                 token = match.group(1)
-            body = await _body(receive)
+            body = await self._body(receive)
             address = scope["client"][0] if scope.get("client") else ""
-            status, answer = await asyncio.get_running_loop().run_in_executor(
-                self._pool, work, body, token.decode("ascii"), address)
+            async with self._workers:
+                status, answer = await _in_thread(work, body, token.decode("ascii"), address)
         except targets.Denied:
             self._note(scope)
             status, answer = 403, None
@@ -112,6 +112,31 @@ class AgentApi:
             more, self._refused, self._refused_at = self._refused, 0, now
         log.warning("agent refused from=%s: unknown code or token%s", address,
                     f" ({more} more since the last message)" if more else "")
+
+    async def _body(self, receive) -> dict:
+        data, slow = bytearray(), False
+        try:
+            async with asyncio.timeout(BODY_TIMEOUT):
+                reading = asyncio.ensure_future(_read(receive, data))
+                try:
+                    done, _ = await asyncio.wait({reading}, timeout=GRACE)
+                    if not done:
+                        if self._slow >= MAX_SLOW:
+                            raise _Bad(503)
+                        self._slow, slow = self._slow + 1, True
+                    await reading
+                finally:
+                    reading.cancel()
+                    self._slow -= slow
+        except TimeoutError:
+            raise _Bad(408) from None
+        try:
+            body = json.loads(data)
+        except (ValueError, RecursionError):
+            raise _Bad(400) from None
+        if not isinstance(body, dict):
+            raise _Bad(400)
+        return body
 
     # --- in a worker thread
 
@@ -154,28 +179,39 @@ def _agent(body: dict, address: str) -> targets.Agent:
     return targets.Agent(address, said("hostname"), said("version"))
 
 
-async def _body(receive) -> dict:
-    data = bytearray()
-    try:
-        async with asyncio.timeout(BODY_TIMEOUT):
-            while True:
-                message = await receive()
-                if message["type"] == "http.disconnect":
-                    raise _Bad(400)
-                data += message.get("body", b"")
-                if len(data) > MAX_BODY:
-                    raise _Bad(413)
-                if not message.get("more_body", False):
-                    break
-    except TimeoutError:
-        raise _Bad(408) from None
-    try:
-        body = json.loads(data)
-    except (ValueError, RecursionError):
-        raise _Bad(400) from None
-    if not isinstance(body, dict):
-        raise _Bad(400)
-    return body
+async def _read(receive, data: bytearray) -> None:
+    while True:
+        message = await receive()
+        if message["type"] == "http.disconnect":
+            raise _Bad(400)
+        data += message.get("body", b"")
+        if len(data) > MAX_BODY:
+            raise _Bad(413)
+        if not message.get("more_body", False):
+            return
+
+
+async def _in_thread(work, *args):
+    """In a daemon thread of its own: one of a pool that waits for a silent database would keep
+    the process from ending (measured), and requests are rare."""
+    loop = asyncio.get_running_loop()
+    future = loop.create_future()
+
+    def settle(result, exc) -> None:
+        if not future.done():
+            future.set_exception(exc) if exc is not None else future.set_result(result)
+
+    def run() -> None:
+        result = exc = None
+        try:
+            result = work(*args)
+        except Exception as e:  # noqa: BLE001 - handed on
+            exc = e
+        with contextlib.suppress(RuntimeError):             # the loop has ended meanwhile
+            loop.call_soon_threadsafe(settle, result, exc)
+
+    threading.Thread(target=run, name="proxykeep-agent", daemon=True).start()
+    return await future
 
 
 async def _answer(send, status: int, body: dict | None = None) -> None:
@@ -187,6 +223,37 @@ async def _answer(send, status: int, body: dict | None = None) -> None:
     await send({"type": "http.response.body", "body": data})
 
 
+class _OncePerMinute(logging.Filter):
+    """The first line and then one a minute: what uvicorn says about requests that are no HTTP
+    would otherwise let anybody fill the log."""
+
+    def __init__(self):
+        super().__init__()
+        self._at = float("-inf")
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if record.levelno >= logging.ERROR:
+            return True
+        now = time.monotonic()
+        if now - self._at < REFUSED_EVERY:
+            return False
+        self._at = now
+        return True
+
+
+def _protocol(base: type) -> type:
+    quiet = logging.Logger("proxykeep.agents.http")         # not registered: one per listener, one filter
+    quiet.parent = log
+    quiet.addFilter(_OncePerMinute())
+
+    class AgentProtocol(base):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.logger = quiet
+
+    return AgentProtocol
+
+
 class AgentPort:
     """Starts and stops the listener. `error`: why it is not running although it should."""
 
@@ -195,7 +262,7 @@ class AgentPort:
         self.error: str | None = None
         self._settings, self._engine = settings, engine
         self._lock = threading.Lock()
-        self._server = self._thread = self._api = None
+        self._server = self._thread = None
 
     @property
     def running(self) -> bool:
@@ -237,9 +304,8 @@ class AgentPort:
         import uvicorn
 
         from proxykeep.web import connguard
-        self._api = AgentApi(self._engine, self.vault)
-        config = uvicorn.Config(self._api, log_config=None, access_log=False, proxy_headers=False,
-                                server_header=False, http=connguard.protocol(), ws="none", lifespan="off",
+        config = uvicorn.Config(AgentApi(self._engine, self.vault), log_config=None, access_log=False,
+                                proxy_headers=False, server_header=False, http=_protocol(connguard.protocol()), ws="none", lifespan="off",
                                 loop="proxykeep.web.connguard:new_loop", ssl_certfile=identity.path,
                                 timeout_graceful_shutdown=STOP_TIMEOUT - 2)
         server = self._server = uvicorn.Server(config)
@@ -266,8 +332,7 @@ class AgentPort:
             if self._server is not None:
                 self._server.should_exit = True
                 self._thread.join(STOP_TIMEOUT)
-                self._api.close()
-            self._server = self._thread = self._api = None
+            self._server = self._thread = None
 
 
 def _listen(host: str, port: int) -> socket.socket:
@@ -276,6 +341,8 @@ def _listen(host: str, port: int) -> socket.socket:
     sock = socket.socket(family, socket.SOCK_STREAM)
     try:
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        if family == socket.AF_INET6:
+            sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)     # as asyncio does for the main port
         sock.bind((host, port))
         sock.listen(128)
     except BaseException:

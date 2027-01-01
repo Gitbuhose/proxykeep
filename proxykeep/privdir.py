@@ -8,6 +8,7 @@ reading or swapping them.
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 import re
@@ -144,7 +145,8 @@ class PrivateDir:
         try:
             for left in os.listdir(fd):
                 if left == file or left.startswith(f".{file}."):
-                    os.unlink(left, dir_fd=fd)
+                    with contextlib.suppress(FileNotFoundError):       # somebody else was quicker
+                        os.unlink(left, dir_fd=fd)
             os.fsync(fd)
         except OSError as exc:
             log.error("cannot delete the key %s (%s)", name, exc.strerror)

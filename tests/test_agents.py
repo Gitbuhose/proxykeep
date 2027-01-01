@@ -410,11 +410,76 @@ def test_sweep(site):
             conn.execute(insert(agent_delivery).values(
                 target_id=1, target_name="svc", name="n", sha256="0" * 64, not_after=NOW + timedelta(days=30), actor="",
                 status="new", tries=0, created_at=NOW - timedelta(minutes=minutes)))
+    with site.engine.begin() as conn:
+        conn.execute(insert(agent_delivery).values(
+            id=90, target_id=1, target_name="svc", name="n", sha256="0" * 64, not_after=NOW + timedelta(days=30),
+            actor="", status="done", tries=0, created_at=NOW))
+    (site.folder / "agents" / "parcel-90.bin").write_bytes(b"over")
+    deliver.sweep(site.engine, site.vault, NOW)
+    assert site.vault.parcels() == [waits, 77]                             # 77: perhaps of another database
+    os.utime(site.folder / "agents" / "parcel-77.bin", (0, 0))
     deliver.sweep(site.engine, site.vault, NOW)
     assert site.vault.parcels() == [waits]
     assert [site.log(waits + n).status for n in range(5)] == ["waiting", "new", "new", "done", "done"]
     deliver.sweep(site.engine, site.vault, NOW + timedelta(days=300))
     assert site.vault.parcels() == [] and site.log(waits).kind == "expired"
+
+
+def test_half_a_delivery_is_closed_at_the_next_start(site, monkeypatch):
+    site.add()
+
+    def killed(*args):
+        raise KeyboardInterrupt
+    monkeypatch.setattr(Vault, "put", killed)
+    with pytest.raises(KeyboardInterrupt):
+        site.offer()
+    deliver.sweep(site.engine, site.vault, NOW + timedelta(seconds=5))
+    assert site.log(1).status == "new"                                      # another container may be at it
+    with site.engine.begin() as conn:
+        conn.execute(text("UPDATE agent_target SET store = :s"), {"s": "0" * 32})
+    deliver.sweep(site.engine, site.vault, NOW + timedelta(seconds=5), start=True)
+    assert site.log(1).status == "new"
+    with site.engine.begin() as conn:
+        conn.execute(text("UPDATE agent_target SET store = :s"), {"s": site.store})
+    deliver.sweep(site.engine, site.vault, NOW + timedelta(seconds=5), start=True)
+    assert (site.log(1).status, site.log(1).kind) == ("done", "lost")
+
+
+def test_a_late_answer_does_not_turn_the_target_back(site):
+    _, token = site.add()
+    [old], first, _ = site.offer(days_left=60)
+    site.fetch(token)
+    [new], second, sha = site.offer(days_left=120)
+    site.fetch(token)
+    assert site.report(token, new, 0, answer_for(second.reveal().encode())).color == "green"
+    site.report(token, old, 0, answer_for(first.reveal().encode()), NOW + timedelta(hours=1))
+    row = site.rows()[0]
+    assert row.last_sha256 == sha and row.last_at.replace(tzinfo=None) == NOW
+
+
+@pytest.mark.parametrize("change", ["removed", "paired"])
+def test_nothing_is_handed_out_once_the_target_has_changed(site, change):
+    target_id, token = site.add()
+    site.offer()
+    row = targets.sign_in(site.engine, site.store, token, SAID, NOW)
+    if change == "removed":
+        targets.remove(site.engine, target_id)
+    else:
+        site.pair(target_id)
+    assert deliver.fetch(site.engine, site.vault, row, token, now=NOW) is None
+
+
+def test_deleting_twice_at_a_time_is_quiet(site, monkeypatch, caplog):
+    site.add()
+    [delivery], _, _ = site.offer()
+    path, unlink = site.folder / "agents" / f"parcel-{delivery}.bin", os.unlink
+
+    def quicker(name, **kw):
+        unlink(path)
+        return unlink(name, **kw)
+    monkeypatch.setattr(os, "unlink", quicker)
+    site.vault.drop(delivery)
+    assert site.vault.parcels() == [] and caplog.records == []
 
 
 def test_two_requests_get_one_parcel(site):
@@ -594,6 +659,56 @@ def test_too_many_at_a_time(port, monkeypatch):
     while (status := ask("/v1/pair", {"code": "x" * 22, "token": "y" * 43})[0]) == 503 and time.monotonic() < end:
         time.sleep(0.05)
     assert status == 403                                                    # its place is free again
+
+
+def test_slow_bodies_leave_room(port, monkeypatch):
+    """As many slow bodies as there are places in all: a complete request still gets one."""
+    site, ask, _ = port
+    token = site.pair(site.target, now=targets.now_utc())
+    monkeypatch.setattr(server, "MAX_REQUESTS", 8)
+    monkeypatch.setattr(server, "MAX_SLOW", 4)
+    conns = []
+    for _ in range(8):
+        conns.append(ask.connect())
+        conns[-1].putrequest("POST", "/v1/pair")
+        conns[-1].putheader("Content-Length", "50")
+        conns[-1].endheaders(b"{")
+    time.sleep(server.GRACE + 0.5)
+    assert ask("/v1/fetch", {}, token)[0] == 204
+    assert sorted(c.getresponse().status for c in conns) == [408] * 4 + [503] * 4
+    for c in conns:
+        c.close()
+
+
+def test_noise_does_not_fill_the_log(port, caplog):
+    _, ask, _ = port
+    for _ in range(10):
+        conn = ask.connect()
+        conn.sock.sendall(b"\x00\x01 no http\r\n\r\n")
+        conn.sock.recv(1000)
+        conn.close()
+        with socket.create_connection(("127.0.0.1", ask.port), 5) as plain:
+            plain.sendall(b"GET / HTTP/1.1\r\n\r\n")
+            plain.recv(1000)
+    assert ask("/")[0] == 404
+    assert len([r for r in caplog.records if r.levelno >= logging.WARNING]) == 1
+
+
+def test_a_stuck_worker_does_not_hold_the_end(port, monkeypatch):
+    site, ask, state = port
+    token, gate = site.pair(site.target, now=targets.now_utc()), threading.Event()
+    monkeypatch.setattr(deliver, "fetch", lambda *a, **kw: gate.wait(20))
+    conn = ask.connect()
+    conn.request("POST", "/v1/fetch", "{}", {"Authorization": f"Bearer {token}"})
+    time.sleep(0.3)
+    began = time.monotonic()
+    state.agents.stop()
+    assert time.monotonic() - began < 6 and not state.agents.running
+    left = [t for t in threading.enumerate() if t.name.startswith("proxykeep-agent")]
+    assert left and all(t.daemon for t in left)                             # the process may end
+    gate.set()
+    conn.close()
+    assert state.agents.start()
 
 
 def test_the_port_opens_only_with_a_target(settings_factory):

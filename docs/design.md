@@ -1014,14 +1014,17 @@ request with the token is there.
   key is gone after the push. It ends with the certificate's expiry at the latest. An agent started by
   hand does not wait.
 - The parcel file is written before the row says `waiting`; each step is an `UPDATE` that names the
-  state it expects. What a stopped process left is closed at the next start.
+  state it expects. What a stopped process left is closed at the next start. A parcel without a row stays
+  for 400 days: one start with a wrong `DATABASE_URL` must not delete what waits.
 - Targets belong to the `/data` folder they were paired with (`store`): a second container on the
   same database serves its own targets only.
 
-**Limits of the port:** bodies up to 8 KiB within 5 s, 64 requests at a time, 4 in the database, the
-connection limits of `web/connguard.py` with counters of their own. No brake on failures: codes
+**Limits of the port:** bodies up to 8 KiB within 5 s, 64 requests at a time, 32 of them with a slow
+body, 4 in the database, the connection limits of `web/connguard.py` with counters of their own. As on
+the main port, unfinished TLS handshakes are limited in time (10 s) and not in number, and both ports
+share the process's file descriptors: a flood from the local network can disturb both. No brake on failures: codes
 and tokens cannot be guessed, and a brake by address would hit every target behind one router.
-Refused requests make one log line a minute at most.
+Refused requests, and what is no HTTP at all, make one log line a minute each at most.
 
 **Decided 2027-01-01:**
 

@@ -231,7 +231,7 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
     async def lifespan(_app: FastAPI):
         if settings.acme_configured:
             worker.start()
-        await run_in_threadpool(deliver.sweep, engine, state.agents.vault)
+        await run_in_threadpool(lambda: deliver.sweep(engine, state.agents.vault, start=True))
         await run_in_threadpool(state.agents.start_if_needed)
         yield
         await run_in_threadpool(state.agents.stop)
