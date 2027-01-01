@@ -1005,7 +1005,8 @@ curl takes the script only from the server whose key is in the line. The script 
 everybody and holds both programs, ProxyKeep's address (the one the line used) and certificate
 checksum, no secret. It sits in a function that its last line calls, so nothing of a script cut off on
 its way runs. The code is no part of the address and so in no log, and no argument of a command: every
-user of the target could read it in the process list, pair first and get the key (found in review). What the target shall do with a
+user of the target could read it in the process list, pair first and get the key (found in review). With
+`sudo` in front of the line it would be one again, so the line belongs in a root shell; the page has to say so. What the target shall do with a
 certificate (`agent_target.setup`) comes with the answer to the code: a command, or settings for the
 receiver. So a command must hold no secret. Pasted again, the line updates the program and takes over the form's settings; the settings file before
 stays as `receive.conf.prev`. Without settings in ProxyKeep those on the target stay.

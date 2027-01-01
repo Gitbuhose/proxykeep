@@ -34,7 +34,7 @@ new=
 trap '[ -z "$new" ] || rm -rf "$new"' EXIT
 stop() { echo "$1" >&2; exit 1; }
 [ "$(id -u)" = 0 ] || stop 'Paste this line as root.'
-[ "${PROXYKEEP_CODE:-}" ] || stop 'The set-up line is not complete; copy it once more.'
+[ "${PROXYKEEP_CODE:-}" ] || stop 'The set-up line is not complete: paste all of it, in a root shell (sudo -i) and not with sudo in front.'
 /usr/bin/python3 -c 'import sys; sys.exit(sys.version_info < (3, 9))' 2> /dev/null ||
   stop 'Python 3.9 or newer is needed (/usr/bin/python3).'
 umask 077
