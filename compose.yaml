@@ -26,8 +26,8 @@ services:
       # SSH targets (README "SSH targets"): the key in secrets/ssh_key, then uncomment this
       # line, the one under "secrets:" of the service and the two at the end of the file.
       #SSH_KEY_FILE: /run/secrets/ssh_key
-      # ACME (in the making): the secret that encrypts its keys, and for the registration the
-      # HMAC key of the external account binding; uncomment as above.
+      # ACME (in the making): the secret that encrypts its keys, and, only for "proxykeep
+      # acme-register", the HMAC key of the external account binding; uncomment as above.
       #ACME_KEY_SECRET_FILE: /run/secrets/acme_key_secret
       #ACME_EAB_HMAC_FILE: /run/secrets/acme_eab_hmac
       # API key of the DNS provider for the TXT records of an order (ACME_DNS_PROVIDER in .env)

@@ -975,14 +975,29 @@ wildcard certificate._
 | b | DNS building block for the TXT records, IONOS first, `proxykeep acme-dns-test` | built |
 | c | the order as a background job with table, timer and page; the result waits for a click | built |
 | d | the roll-out without a person: upload, probe host, all hosts, SSH targets | built |
-| e | a page for the set-up: register the ACME account or take one over, try the DNS provider | |
+| e | a page for the set-up: register the ACME account or take one over, try the DNS provider | built |
 
 Part d waited for one order on a real installation; it went through on 2026-12-31 (within a
 quarter of an hour, a re-issue one day longer than the old certificate, through an account taken
 over from another client).
-Part e is decided (2026-12-31) and comes before the final 0.4.0: the EAB values are typed once
-and not stored; the CA's address, the names, the DNS provider's key and `ACME_KEY_SECRET` stay
-in the environment.
+
+**The set-up page (part e, built 2027-01-01), `/orders/setup`.** What the three commands do, for
+people without a shell in the container:
+
+- **What stays in the environment:** the CA's address, the names, the DNS provider's key and
+  `ACME_KEY_SECRET`. The secret has to lie outside `/data`, or a backup of `/data` would hold lock
+  and key; the DNS key can change every zone of its owner. The page says which of them are missing and
+  what they are for, never a value of a secret one.
+- **The EAB values** are typed once, go to the CA and are kept nowhere: not in the database, a log, a
+  file or the answer page after an error. The same for the key of an account taken over, which is
+  stored encrypted only. Both forms are read like an upload (URL-encoded only, in memory).
+- **An account counts as there** once its address was saved. A key alone does not: a refused
+  registration leaves one, the next try uses it, and an account taken over replaces it (with the
+  box ticked; the old file is kept as with `--replace`).
+- **The CA is asked** when the page opens without an account (its terms, and whether it wants a
+  binding), otherwise only on a click. The terms are a link only if they are a web address.
+- **The DNS trial** writes to the public zone, so it takes a click, only names from `ACME_NAMES`, and
+  one runs at a time.
 
 **Goal:** a certificate from a commercial CA's ACME server with external account binding is
 ordered, fetched and rolled out without a person – the same way as an upload today

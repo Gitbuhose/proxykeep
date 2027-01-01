@@ -178,12 +178,14 @@ New: tried against a test CA and, once, a commercial one. ProxyKeep orders a cer
 ACME with external account binding, proves the domain with TXT records in your public zone
 (DNS provider so far: IONOS) and fetches the result, also if the CA needs hours for it.
 
-1. Set `ACME_DIRECTORY`, the secret `ACME_KEY_SECRET_FILE`, the two EAB values, `ACME_DNS_PROVIDER`
-   with its API key, and `ACME_NAMES` (see [Configuration](#configuration); `.env.example` and
-   `compose.yaml` have the lines).
-2. Register once, which accepts the CA's terms: `proxykeep acme-register --accept-terms`. Try the
-   DNS provider: `proxykeep acme-dns-test example.org`. `proxykeep check` shows both. If another
-   ACME client got the certificate before, see below instead of registering.
+1. Set `ACME_DIRECTORY`, the secret `ACME_KEY_SECRET_FILE`, `ACME_DNS_PROVIDER` with its API key,
+   and `ACME_NAMES` (see [Configuration](#configuration); `.env.example` and `compose.yaml` have
+   the lines), and start the container again.
+2. **Orders → Set up** shows what is still missing. Create the account at the CA there: enter the
+   two EAB values from your customer account (used once, not stored) and accept the CA's terms. Then
+   try the DNS provider. If another ACME client got the certificate before, see below instead. The
+   same on the command line: `proxykeep acme-register --accept-terms` (EAB values from
+   `ACME_EAB_KID` and `ACME_EAB_HMAC`), `proxykeep acme-dns-test example.org`, `proxykeep check`.
 3. **Orders → Order now.** The page shows each step; the order goes on in the background, also
    after a restart. From 20 days before the main certificate ends one starts by itself.
 4. **Put into NPM**, with a click, and to the ticked SSH targets; then switch the hosts as after an
@@ -199,14 +201,15 @@ NPM at the same time.
 **Another ACME client had the certificate before (certbot, for example).** Some CAs take each
 EAB value for one registration only ("EAB signed with invalid or wrong key"), and give a bought
 certificate only to the account that ordered it first ("No available certificate found for the
-requested domain(s)"). Then let ProxyKeep use that account. It takes the key from stdin,
-certbot's is `accounts/<CA>/directory/<id>/private_key.json` below its configuration folder:
+requested domain(s)"). Then let ProxyKeep use that account: paste its key under **Orders → Set
+up**, or hand it over on stdin. certbot's is `accounts/<CA>/directory/<id>/private_key.json` below
+its configuration folder:
 
 ```sh
 docker compose exec -T proxykeep proxykeep acme-import-account < private_key.json
 ```
 
-If ProxyKeep has an account at this CA already, add `--replace`; the old key is kept beside the
+If ProxyKeep has an account key for this CA already, tick the box or add `--replace`; the old key is kept beside the
 new one. The other client goes on working, but do not let both order the same certificate. Whoever
 has the key can order certificates in your name, so do not leave copies of it around.
 
@@ -389,7 +392,7 @@ them all with comments. Passwords can be given as files (`NPM_PASSWORD_FILE`,
 | `SSH_SOURCE` | – | address ProxyKeep connects from, as an SSH target sees it (behind Docker's NAT the Docker host's); several addresses or networks comma-separated; only for `from=` in the setup block |
 | `ACME_DIRECTORY` | – | directory URL of an ACME CA (`https://`), see [Order a certificate](#order-a-certificate-acme) |
 | `ACME_KEY_SECRET` | – | encrypts the ACME keys under `/data/acme` (at least 32 characters, not in the same backup as `/data`); without it ACME is off |
-| `ACME_EAB_KID`, `ACME_EAB_HMAC` | – | external account binding from the CA's customer account, only for the registration; both or neither |
+| `ACME_EAB_KID`, `ACME_EAB_HMAC` | – | external account binding from the CA's customer account, only for the registration with `proxykeep acme-register` (the set-up page asks for them); both or neither |
 | `ACME_EMAIL` | – | contact address of the ACME account |
 | `ACME_DNS_PROVIDER` | `none` | who serves your public zone, for the TXT records that prove a domain to the CA: `ionos` or `none`. `proxykeep acme-dns-test example.org` adds two such records and deletes them again |
 | `IONOS_API_KEY` | – | API key for `ACME_DNS_PROVIDER=ionos`, as `<public prefix>.<secret>`; it can change every zone of the account |

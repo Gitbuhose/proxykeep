@@ -19,7 +19,7 @@ import threading
 import time
 from collections.abc import Callable
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from importlib import resources
 from pathlib import Path
@@ -57,16 +57,18 @@ from proxykeep import (
     transport,
     upload,
 )
-from proxykeep.acme import keystore, rollout
+from proxykeep.acme import account as acme_account
+from proxykeep.acme import jws, keystore, rollout
 from proxykeep.acme import orders as acme_orders
 from proxykeep.acme.account import store as acme_store
+from proxykeep.acme.client import dns_name
 from proxykeep.acme.keystore import KeyStoreError
-from proxykeep.acme.worker import Worker
+from proxykeep.acme.worker import Worker, standstill
 from proxykeep.acme.worker import missing as acme_missing
-from proxykeep.config import USER_RE, ConfigError, Settings
+from proxykeep.config import EAB_KID_RE, USER_RE, ConfigError, Settings
 from proxykeep.db import migrate
 from proxykeep.db.engine import make_engine
-from proxykeep.providers import READ_TIMEOUT, WRITE_TIMEOUT, Check, ProviderError
+from proxykeep.providers import READ_TIMEOUT, WRITE_TIMEOUT, Check, ProviderError, txt
 from proxykeep.providers import npm as npm_provider
 from proxykeep.providers.dns import adguard as adguard_provider
 from proxykeep.resolver import Resolver
@@ -115,6 +117,9 @@ class State:
     worker: Worker
     npm_transport: httpx.BaseTransport | None = None
     dns_transport: httpx.BaseTransport | None = None
+    acme_transport: httpx.BaseTransport | None = None
+    txt_transport: httpx.BaseTransport | None = None
+    dns_trial: threading.Lock = field(default_factory=threading.Lock)     # one at a time
     scan: Callable[[str, int], sshpush.Scanned | None] = sshpush.scan_host_key
     push: Callable[[sshpush.Target, sshpush.ClientKey, Secret], sshpush.Outcome] = sshpush.push
 
@@ -212,7 +217,8 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
         throttle=auth.Throttle(), translator=Translator(), setup_code=code,
         tokens=tokens, resolver=resolver or Resolver(),
         trust=trust, spawn=spawn or _spawn_thread, probe=probe or tlsprobe.served_sha256, sleep=sleep or time.sleep,
-        worker=worker, npm_transport=npm_transport, dns_transport=dns_transport, scan=scan or sshpush.scan_host_key,
+        worker=worker, npm_transport=npm_transport, dns_transport=dns_transport,
+        acme_transport=acme_transport, txt_transport=txt_transport, scan=scan or sshpush.scan_host_key,
         push=push or sshpush.push)
     zone = ZoneInfo(settings.tz)
 
@@ -400,6 +406,7 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
             "tls": settings.tls_enabled, "cookie_secure": settings.cookie_secure, "tls_info": tls_info,
             "transport": [h for h in [transport.certificate_hint(tls_info)] if h] + transport.hints(settings),
             "ssh_key_file": settings.ssh_key_file, "ssh": client_key(), "ssh_source": settings.ssh_source,
+            "acme": ca_name(settings.acme_directory) if settings.acme_directory else None,
         }
 
     def client_key() -> tuple[sshpush.ClientKey | None, str | None]:
@@ -1198,6 +1205,174 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
         log.info("ACME order %d started by %s", order_id, sess[1].name)
         state.worker.wake()
         return redirect(f"/orders/{order_id}")
+
+    # --- the set-up for orders (stage 4e) ---------------------------------------------------
+
+    SETUP_DONE = ("created", "found", "adopted")
+
+    def provider_words(exc: Exception) -> tuple[str, dict]:
+        """A text for the page; of the CA's answer only its own problem text."""
+        if isinstance(exc, KeyStoreError):
+            return f"detail.acme.key_{exc.code}", {}
+        problem = getattr(exc, "problem", None)
+        if problem is not None:
+            return "detail.acme.refused", {"type": problem.type or "?", "detail": problem.detail}
+        return f"err.{exc.kind}", {"status": exc.status or ""}
+
+    def setup_names() -> list[str]:
+        """The names whose records an order would need, one per place in the DNS."""
+        return list(dict.fromkeys(n.removeprefix("*.") for n in settings.acme_names))
+
+    def acme_setup_view(request: Request, sess, *, error: tuple[str, str, dict] | None = None, hint: str | None = None,
+                        checks: list[Check] | None = None, steps: list | None = None, tried: str | None = None,
+                        done: str | None = None, status: int = 200) -> HTMLResponse:
+        """`error`: the card it belongs to (account, adopt, dns), text and parameters."""
+        have, has_key, offer, broken, terms = "off", False, None, None, None
+        if settings.acme_configured:
+            keys = acme_store(settings)
+            try:
+                key = keys.account(settings.acme_directory)
+                has_key = True                       # alone it says little: a refused registration leaves one
+                have = "there" if keys.account_url(settings.acme_directory, key) else "missing"
+            except KeyStoreError as exc:
+                has_key = exc.code != keystore.MISSING
+                have, broken = ("unusable", provider_words(exc)) if has_key else ("missing", None)
+            if have == "missing":                    # the form needs the CA's terms and whether it wants an EAB
+                with acme_account.open_client(settings, None, None, timeout=READ_TIMEOUT,
+                                              transport=state.acme_transport) as client:
+                    try:
+                        offer = client.directory()
+                    except ProviderError as exc:
+                        broken = provider_words(exc)
+                if offer is not None and offer.terms and urlsplit(offer.terms).scheme in ("https", "http"):
+                    terms = offer.terms              # a link only to a web page
+        return render(request, "acme_setup.html", {
+            "need": acme_missing(settings), "have": have, "has_key": has_key, "offer": offer, "broken": broken,
+            "terms": terms,
+            "ca": ca_name(settings.acme_directory or ""), "names": settings.acme_names, "places": setup_names(),
+            "dns": settings.acme_dns_provider, "secret": bool(settings.acme_key_secret), "email": settings.acme_email,
+            "eab": settings.acme_eab_kid is not None, "renew_days": settings.acme_renew_days,
+            "rollout": settings.acme_rollout, "error": error, "hint": hint, "checks": checks, "steps": steps,
+            "tried": tried, "done": done}, sess=sess, status=status)
+
+    @app.get("/orders/setup", response_class=HTMLResponse)
+    def acme_setup(request: Request, done: str = ""):
+        sess = current(request)
+        if sess is None:
+            return redirect("/login")
+        return acme_setup_view(request, sess, done=done if done in SETUP_DONE else None)
+
+    async def acme_setup_form(request: Request, action: str, fields: tuple[str, ...], work: Callable) -> Response:
+        """The forms of that page. They may hold a key, so they are read like an upload."""
+        sess = current(request)
+        if sess is None:
+            return redirect("/login")
+        if not same_origin(request):
+            return forbidden(request)
+        data = await read_upload_form(request, ("csrf_token", *fields))
+        if isinstance(data, Response):
+            return data
+        if not state.csrf.check(auth.session_binding(sess[0]), action, data.pop("csrf_token", "")):
+            return forbidden(request)
+        hidden = {k: Secret(data.pop(k, "")) for k in ("kid", "hmac", "key") if k in fields}
+        return await run_in_threadpool(work, request, sess, data, **hidden)
+
+    @app.post("/orders/setup/account", response_class=HTMLResponse)
+    async def acme_register(request: Request):
+        return await acme_setup_form(request, "/orders/setup/account", ("kid", "hmac", "accept"), acme_register_work)
+
+    def acme_register_work(request: Request, sess, data: dict[str, str], *, kid: Secret, hmac: Secret) -> Response:
+        def refuse(key: str, params: dict | None = None, *, status: int = 400, hint: str | None = None) -> Response:
+            return acme_setup_view(request, sess, error=("account", key, params or {}), hint=hint, status=status)
+        if not settings.acme_configured:
+            return refuse("order.err.not_ready", status=409)
+        used = settings                                  # with the values of the form, which are kept nowhere
+        kid_text, mac_text = kid.reveal().strip(), hmac.reveal().strip()
+        if kid_text or mac_text:
+            if not (kid_text and mac_text):
+                return refuse("acme.setup.err.both")
+            if not EAB_KID_RE.fullmatch(kid_text):
+                return refuse("acme.setup.err.kid")
+            if jws.mac_key(mac_text) is None:
+                return refuse("acme.setup.err.hmac")
+            used = replace(settings, acme_eab_kid=kid_text, acme_eab_hmac=mac_text)
+        try:
+            account = acme_account.register(used, accept_terms=data.get("accept") == "1",
+                                            transport=state.acme_transport)
+        except acme_account.TermsNotAccepted:
+            return refuse("acme.setup.err.terms")
+        except acme_account.BindingMissing:
+            return refuse("acme.setup.err.binding")
+        except (KeyStoreError, ProviderError) as exc:
+            used_up = used.acme_eab_kid is not None and getattr(exc, "type", None) == "unauthorized"
+            return refuse(*provider_words(exc), status=502, hint="acme.setup.eab_once" if used_up else None)
+        if account.status != "valid":
+            return refuse("detail.acme.account_state", {"state": account.status}, status=502)
+        log.info("ACME account %s by %s", "created" if account.created else "found", sess[1].name)
+        return redirect(f"/orders/setup?done={'created' if account.created else 'found'}")
+
+    @app.post("/orders/setup/adopt", response_class=HTMLResponse)
+    async def acme_adopt(request: Request):
+        return await acme_setup_form(request, "/orders/setup/adopt", ("key", "replace"), acme_adopt_work)
+
+    def acme_adopt_work(request: Request, sess, data: dict[str, str], *, key: Secret) -> Response:
+        def refuse(text: str, params: dict | None = None, *, status: int = 409) -> Response:
+            return acme_setup_view(request, sess, error=("adopt", text, params or {}), status=status)
+        if not settings.acme_configured:
+            return refuse("order.err.not_ready")
+        try:
+            account_key = jws.read_key(key.reveal().encode("utf-8", "replace"))
+        except jws.KeyTextError as exc:
+            return refuse(f"acme.setup.err.key_{exc.code}", status=400)
+        try:
+            result = acme_account.adopt(settings, account_key, replace=data.get("replace") == "1",
+                                        standstill=lambda: standstill(engine), transport=state.acme_transport)
+        except acme_account.OtherKey:
+            return refuse("acme.setup.err.other")
+        except acme_account.NoSuchAccount:
+            return refuse("acme.setup.err.unknown")
+        except acme_account.OrderRunning:
+            return refuse("acme.setup.err.order")
+        except acme_account.JobBusy:
+            return refuse("acme.setup.err.busy")
+        except (KeyStoreError, ProviderError) as exc:
+            return refuse(*provider_words(exc), status=502)
+        if result.status != "valid":
+            return refuse("detail.acme.account_state", {"state": result.status})
+        log.info("ACME account taken over by %s", sess[1].name)
+        return redirect("/orders/setup?done=adopted")
+
+    @app.post("/orders/setup/check", response_class=HTMLResponse)
+    def acme_check(request: Request, csrf_token: str = Form("")):
+        sess = current(request)
+        if sess is None:
+            return redirect("/login")
+        if not form_ok(request, sess, "/orders/setup/check", csrf_token):
+            return forbidden(request)
+        checks = acme_account.check(settings, state.acme_transport) if settings.acme_configured else []
+        return acme_setup_view(request, sess, checks=checks + txt.check(settings, state.txt_transport))
+
+    @app.post("/orders/setup/dns", response_class=HTMLResponse)
+    def acme_dns_trial(request: Request, csrf_token: str = Form(""), place: str = Form("")):
+        """Writes to the public zone: only at the names of the certificate, and only on a click."""
+        sess = current(request)
+        if sess is None:
+            return redirect("/login")
+        if not form_ok(request, sess, "/orders/setup/dns", csrf_token):
+            return forbidden(request)
+        provider = txt.open_provider(settings, transport=state.txt_transport)
+        if provider is None or place not in setup_names():
+            return acme_setup_view(request, sess, error=("dns", "acme.setup.err.place", {}), status=400)
+        if not state.dns_trial.acquire(blocking=False):
+            return acme_setup_view(request, sess, error=("dns", "acme.setup.err.trial", {}), status=409)
+        steps: list[txt.Step] = []
+        try:
+            with provider:
+                ok = txt.trial(provider, dns_name(place), steps.append)
+        finally:
+            state.dns_trial.release()
+        log.info("DNS provider tried at %s by %s: %s", place, sess[1].name, "ok" if ok else "failed")
+        return acme_setup_view(request, sess, steps=steps, tried=dns_name(place))
 
     def find_order(order_id: str) -> acme_orders.Order | None:
         if not id_text(order_id):

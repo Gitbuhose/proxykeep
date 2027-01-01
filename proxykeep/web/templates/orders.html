@@ -4,12 +4,13 @@
 {% block title %}{{ t('orders.title') }}{% endblock %}
 {% block content %}
 <h1 class="h3 mb-2">{{ t('orders.title') }}</h1>
-<p class="text-body-secondary small mb-3">{{ t('orders.intro') }}</p>
+<p class="text-body-secondary small mb-3">{{ t('orders.intro') }}{% if not need %} <a href="/orders/setup" id="order-setup">{{ t('orders.setup') }}</a>{% endif %}</p>
 {% if error %}<div class="alert alert-danger py-2" role="alert" id="order-error">{{ t(error) }}</div>{% endif %}
 {% if need %}
 <div class="alert alert-warning py-2" role="status" id="order-need">
   <div class="fw-semibold">{{ t('orders.need') }}</div>
   <ul class="mb-0">{% for key in need %}<li>{{ t('order.need.' ~ key) }}</li>{% endfor %}</ul>
+  <a class="btn btn-sm btn-primary mt-2" href="/orders/setup">{{ t('orders.setup') }}</a>
 </div>
 {% else %}
 <div class="card mb-3">
