@@ -573,7 +573,7 @@ def test_from_the_line_to_green_over_https(port, caplog):
     caplog.set_level(logging.DEBUG)
     code, token = targets.new_code(site.engine, site.target), secrets.token_urlsafe(32)
     who = {"hostname": "svc<b>", "version": "0.5.0"}
-    assert ask("/v1/pair", {"code": code, "token": token, **who}) == (200, {"name": "svc"})
+    assert ask("/v1/pair", {"code": code, "token": token, **who}) == (200, {"name": "svc", "setup": None})
     assert site.rows()[0].hostname == "svc?b?" and site.rows()[0].address == "127.0.0.1"
     assert ask("/v1/fetch", who, token) == (204, None)
     [delivery], payload, sha = site.offer(now=targets.now_utc())
@@ -608,7 +608,7 @@ def test_who_has_no_token_gets_nothing(port, caplog):
     assert len(refused) == 1 and "from=127.0.0.1" in refused[0].getMessage()
 
 
-def test_only_three_addresses(port):
+def test_only_these_addresses(port):
     _, ask, _ = port
     for path, method in (("/", "GET"), ("/login", "GET"), ("/v1/pair", "GET"), ("/v1/pair/", "POST"),
                          ("/static/proxykeep.css", "GET"), ("/v1/pair", "HEAD"), ("/healthz", "GET")):

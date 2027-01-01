@@ -41,6 +41,7 @@ version = { attr = "proxykeep.__version__" }
 include = ["proxykeep*"]
 
 [tool.setuptools.package-data]
+"proxykeep" = ["target/*"]
 "proxykeep.db" = ["migrations/sqlite/*.sql", "migrations/mysql/*.sql"]
 "proxykeep.web" = ["templates/*.html", "locales/*.json", "static/*.css", "static/*.js", "static/*.svg",
                    "static/fonts/*", "static/vendor/*"]
@@ -51,7 +52,7 @@ testpaths = ["tests"]
 [tool.ruff]
 line-length = 120
 target-version = "py312"
-extend-include = ["receiver/proxykeep-receive"]   # a script without .py
+extend-include = ["proxykeep/target/proxykeep-*"]   # scripts without .py
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "B", "UP", "S"]
@@ -61,10 +62,10 @@ ignore = ["S101"]   # assert is fine in tests
 "tests/*" = ["S"]
 "tools/private.py" = ["S603", "S607"]   # runs git, by design
 "tools/lock.py" = ["S603"]              # runs uv, by design
-"receiver/*" = ["S603"]                 # runs the reload command of its settings, by design
+"proxykeep/target/*" = ["S603"]         # run the commands of their settings, by design
 
 [tool.ruff.per-file-target-version]
-"receiver/*" = "py39"                   # the oldest Python on a target
+"proxykeep/target/*" = "py39"           # the oldest Python on a target
 
 [tool.ruff.lint.isort]
 known-first-party = ["proxykeep"]

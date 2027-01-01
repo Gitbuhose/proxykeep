@@ -1,0 +1,628 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""proxykeep-agent: fetch certificates from ProxyKeep and hand them to a command on this machine.
+
+A timer starts it every five minutes. It asks ProxyKeep over HTTPS, and only the one whose
+certificate has the checksum of the set-up line, whether a certificate waits. If so it gives
+chain and key to the receiving command on stdin and reports the command's line and exit code.
+Between two starts nothing runs, and no port is open on this machine.
+
+As root:
+
+    proxykeep-agent run                 ask now
+    proxykeep-agent status              what is set up, and whether ProxyKeep can be reached
+    proxykeep-agent remove TARGET       forget one target (the name `status` shows in brackets)
+    proxykeep-agent uninstall           remove the agent with all its settings; certificates stay
+
+Files:
+
+    /usr/local/sbin/proxykeep-agent                     this program
+    /usr/local/lib/proxykeep-agent/proxykeep-receive    the receiver for targets without a command of their own
+    /etc/proxykeep-agent/TARGET/agent.json              ProxyKeep's address and checksum, the token, the command
+    /etc/proxykeep-agent/TARGET/receive.conf            settings of the receiver
+    proxykeep-agent.timer, .service                     or, without systemd, a line for cron
+
+The set-up line installs and updates all of it; the program never updates itself. Needs Linux
+and Python 3.9 or newer, nothing else. The private key is held in memory only and passed on
+through a pipe. Part of ProxyKeep, https://github.com/Gitbuhose/proxykeep (docs/design.md,
+stage 3d).
+"""
+
+import contextlib
+import fcntl
+import hashlib
+import hmac
+import http.client
+import json
+import os
+import re
+import resource
+import secrets
+import shutil
+import signal
+import socket
+import ssl
+import subprocess
+import sys
+import tempfile
+import time
+
+VERSION = "1"                       # one more with every change here or in proxykeep-receive
+NAME = "proxykeep-agent"
+PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+NET_TIMEOUT = 20                    # seconds for connecting and for each wait for ProxyKeep
+COMMAND_TIMEOUT = 120               # a receiver takes up to 30 s each for input, checks and reload
+LOCK_TIMEOUT = 180                  # started by hand or by the set-up line: another run may be busy
+RUN_TIMEOUT = 1800                  # the whole run of the timer, as in the unit
+REPORT_AGAIN = (2, 10)              # seconds before the result is sent again
+MAX_ANSWER = 256 * 1024
+MAX_LINE = 1000
+ADDRESS_RE = re.compile(r"(?:([A-Za-z0-9._-]{1,253})|\[([0-9A-Fa-f:.]{2,45})\]):([0-9]{1,5})")
+SHA_RE = re.compile(r"[0-9a-f]{64}")
+CODE_RE = re.compile(r"([1-9][0-9]{0,9})\.([A-Za-z0-9_-]{22})")
+TARGET_RE = re.compile(r"[1-9][0-9]{0,9}-[0-9a-f]{8}")
+RECEIVE_KEYS = ("fullchain", "key", "cert", "chain", "owner", "group", "key_mode", "cert_mode", "names", "reload")
+SERVICE = """\
+[Unit]
+Description=Ask ProxyKeep for a new certificate
+Documentation=https://github.com/Gitbuhose/proxykeep
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart={program} run --timer
+TimeoutStartSec=30min
+# what a reload command leaves running (a service that starts itself anew) stays
+KillMode=process
+"""
+TIMER = """\
+[Unit]
+Description=Ask ProxyKeep for a new certificate every five minutes
+
+[Timer]
+OnCalendar=*:0/5
+RandomizedDelaySec=60
+
+[Install]
+WantedBy=timers.target
+"""
+CRON = "*/5 * * * * {user}{program} run --timer 2>&1 | logger -t proxykeep-agent"
+CONF_HEAD = """\
+# Settings of proxykeep-receive for the target "{name}", from the form in ProxyKeep. Pasting the
+# set-up line again writes this file anew (the one before is kept as receive.conf.prev).
+[receive]
+"""
+
+
+class Failed(Exception):
+    """The reason, for a person."""
+
+
+class Denied(Failed):
+    """ProxyKeep knows neither the code nor the token."""
+
+
+class Places:
+    """Where everything lies. `root` is another folder than / only in tests."""
+
+    def __init__(self, root=""):
+        self.root = root
+        self.program = f"{root}/usr/local/sbin/{NAME}"
+        self.lib = f"{root}/usr/local/lib/{NAME}"
+        self.receiver = f"{self.lib}/proxykeep-receive"
+        self.etc = f"{root}/etc/{NAME}"
+        self.systemd = f"{root}/etc/systemd/system"
+        self.cron = f"{root}/etc/cron.d"
+        self.path = f"{root}/bin:{PATH}" if root else PATH
+
+    def has_systemd(self):
+        return os.path.isdir(f"{self.root}/run/systemd/system")
+
+    def targets(self):
+        try:
+            return sorted((n for n in os.listdir(self.etc) if TARGET_RE.fullmatch(n)),
+                          key=lambda n: (int(n.split("-")[0]), n))
+        except FileNotFoundError:
+            return []
+
+
+# --- files ---------------------------------------------------------------------------------------
+
+def write(path, text, mode):
+    """Beside its place, then renamed: a full disk or a stop leaves the old file."""
+    fd, new = tempfile.mkstemp(dir=os.path.dirname(path), prefix=f".{os.path.basename(path)}.")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            os.fchmod(fd, mode)
+            fh.write(text)
+            fh.flush()
+            os.fsync(fd)
+        os.replace(new, path)
+    except BaseException:
+        os.unlink(new)
+        raise
+
+
+def read(path):
+    """The text of a file; None if there is none."""
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return fh.read()
+    except FileNotFoundError:
+        return None
+
+
+def load(places, target):
+    path = f"{places.etc}/{target}/agent.json"
+    try:
+        state = json.loads(read(path) or "")
+        if not isinstance(state, dict) or not all(isinstance(state.get(k), str) for k in
+                                                  ("address", "sha256", "token", "name")):
+            raise ValueError
+        return state
+    except ValueError:
+        raise Failed(f"{path} is damaged or missing; paste a new set-up line from ProxyKeep") from None
+
+
+def save(places, target, state):
+    write(f"{places.etc}/{target}/agent.json", json.dumps(state, indent=2) + "\n", 0o600)
+
+
+@contextlib.contextmanager
+def locked(places, wait):
+    """One run at a time; yields False if another is busy for longer than `wait` seconds."""
+    try:
+        fd = os.open(places.etc, os.O_RDONLY | os.O_DIRECTORY)
+    except FileNotFoundError:
+        raise Failed("nothing is set up; paste the set-up line from ProxyKeep") from None
+    try:
+        end = time.monotonic() + wait
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= end:
+                    yield False
+                    return
+                time.sleep(0.2)
+        yield True
+    finally:
+        os.close(fd)
+
+
+def need_lock(free):
+    if not free:
+        raise Failed(f"another run is still busy after {LOCK_TIMEOUT} s")
+
+
+# --- ProxyKeep -----------------------------------------------------------------------------------
+
+def connect(address, sha256):
+    """A connection to the one ProxyKeep of the set-up line; nothing is sent to anybody else."""
+    match = ADDRESS_RE.fullmatch(address)
+    if not match:
+        raise Failed(f"{address} is no address")
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.check_hostname, context.verify_mode = False, ssl.CERT_NONE      # the checksum says who it is
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    conn = http.client.HTTPSConnection(match.group(1) or match.group(2), int(match.group(3)), context=context,
+                                       timeout=NET_TIMEOUT)
+    conn.auto_open = 0                                      # never a second connection that nobody checked
+    try:
+        conn.connect()
+        seen = hashlib.sha256(conn.sock.getpeercert(True) or b"").hexdigest()
+    except (OSError, OverflowError, UnicodeError) as exc:
+        conn.close()
+        raise Failed(f"ProxyKeep at {address} cannot be reached ({reason(exc)})") from None
+    if not hmac.compare_digest(seen, sha256):
+        conn.close()
+        raise Failed(f"{address} is not the ProxyKeep of the set-up line (another certificate); nothing was sent")
+    return conn
+
+
+def reason(exc):
+    return getattr(exc, "strerror", None) or str(exc) or type(exc).__name__
+
+
+def ask(address, sha256, path, body, token=None):
+    """(status, answer). Statuses other than 200 and 204 are errors."""
+    conn = connect(address, sha256)
+    try:
+        headers = {"Content-Type": "application/json"}
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        said = {"hostname": socket.gethostname(), "version": VERSION}
+        conn.request("POST", path, json.dumps({**said, **body}), headers)
+        response = conn.getresponse()
+        status, data = response.status, response.read(MAX_ANSWER + 1)
+    except (OSError, http.client.HTTPException) as exc:
+        raise Failed(f"ProxyKeep at {address} did not answer ({reason(exc)})") from None
+    finally:
+        conn.close()
+    if status == 403:
+        raise Denied("ProxyKeep refused")
+    if status == 204:
+        return status, {}
+    try:
+        answer = json.loads(data)
+    except ValueError:
+        answer = None
+    if status != 200 or not isinstance(answer, dict):
+        raise Failed(f"ProxyKeep at {address} cannot answer now (HTTP {status})")
+    return status, answer
+
+
+# --- a delivery ----------------------------------------------------------------------------------
+
+def command_of(places, target, state):
+    """(arguments, text to show)."""
+    if state.get("command"):
+        return ["/bin/sh", "-c", state["command"]], state["command"]
+    conf = f"{places.etc}/{target}/receive.conf"
+    if not os.path.exists(conf):
+        raise Failed("ProxyKeep has no settings for this target; fill in its form and paste a new set-up line")
+    return [sys.executable, "-I", places.receiver, "--config", conf], f"files as set in {conf}"
+
+
+def call(places, args, data=b"", timeout=COMMAND_TIMEOUT):
+    """(exit code, output) of a command; -1 if it had to be stopped. Its output goes to a file,
+    so a child that stays in the background cannot hold this program."""
+    env = {"PATH": places.path, "HOME": "/root", "LC_ALL": "C"}
+    with tempfile.TemporaryFile() as out:
+        try:
+            process = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=out, env=env, cwd="/",
+                                       start_new_session=True)
+        except OSError as exc:
+            return 127, f"error: {args[0]}: {reason(exc)}"
+        try:
+            process.communicate(data, timeout)
+        except subprocess.TimeoutExpired:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(process.pid, signal.SIGKILL)
+            process.wait()
+            return -1, f"error: the receiving command did not end within {timeout} s"
+        out.seek(0)
+        text = out.read(4 * MAX_LINE).decode("utf-8", "replace").rstrip("\r\n")
+    # one line is the contract. Of more only the first goes on, marked: a command that prints what it
+    # reads must not put the key into a log
+    first, more, _rest = text.partition("\n")
+    return process.returncode, "".join(c if " " <= c <= "~" else "?" for c in first)[:MAX_LINE] + (more and "\n...")
+
+
+def look(places, target, by_hand):
+    """Ask for one target and deliver what waits. (went well, line to show or None)."""
+    state = load(places, target)
+    try:
+        status, answer = ask(state["address"], state["sha256"], "/v1/fetch", {"now": by_hand}, state["token"])
+    except Denied:
+        raise Failed("ProxyKeep does not know this target any more; paste a new set-up line, or run: "
+                     f"{NAME} remove {target}") from None
+    if status == 204:
+        return True, "nothing waits" if by_hand else None
+    delivery, pem = answer.get("delivery"), answer.get("pem")
+    if type(delivery) is not int or not isinstance(pem, str):
+        raise Failed("ProxyKeep's answer makes no sense to this version; paste a new set-up line to update")
+    try:
+        code, line = call(places, command_of(places, target, state)[0], pem.encode("utf-8"))
+    except Failed as exc:
+        code, line = 2, f"error: {exc}"
+    for wait in (*REPORT_AGAIN, None):
+        try:
+            ask(state["address"], state["sha256"], "/v1/report",
+                {"delivery": delivery, "exit": code, "line": line}, state["token"])
+            break
+        except Failed as exc:
+            if wait is None or isinstance(exc, Denied):     # handed out again later, then "unchanged"
+                return False, f"{line or 'no answer'} (exit {code}); not reported: {exc}"
+            time.sleep(wait)
+    return code == 0, f"{line or 'no answer'}" + (f" (exit {code})" if code else "")
+
+
+def title(places, target):
+    try:
+        return f"{load(places, target)['name']} [{target}]"
+    except Failed:
+        return f"[{target}]"
+
+
+def run(places, by_hand):
+    good, targets = True, places.targets()
+    if not targets:
+        raise Failed("nothing is set up; paste the set-up line from ProxyKeep")
+    for target in targets:
+        try:
+            well, line = look(places, target, by_hand)
+        except Failed as exc:
+            well, line = False, str(exc)
+        except OSError as exc:
+            well, line = False, f"{reason(exc)}: {exc.filename or ''}"
+        good = good and well
+        if line is not None:
+            with contextlib.suppress(OSError):              # nobody reads it: the next target counts more
+                print(f"{title(places, target)}: {line}", file=sys.stdout if well else sys.stderr, flush=True)
+    return good
+
+
+# --- set-up --------------------------------------------------------------------------------------
+
+def conf_text(name, values):
+    """receive.conf from what the form holds; the receiver itself checks it."""
+    if not isinstance(values, dict) or not set(values) <= set(RECEIVE_KEYS):
+        raise Failed("ProxyKeep's settings make no sense to this version; paste a new set-up line to update")
+    lines = []
+    for key in RECEIVE_KEYS:
+        value = values.get(key)
+        if value in (None, ""):
+            continue
+        if not isinstance(value, str) or not value.isprintable() or value != value.strip() or "#" in value:
+            raise Failed(f"ProxyKeep's settings hold something that is not allowed in {key}")
+        lines.append(f"{key} = {value}\n")
+    return CONF_HEAD.format(name=name) + "".join(lines)
+
+
+def settle(places, target, state, setup):
+    """Write what ProxyKeep's form says about this target: its command, or settings for the receiver."""
+    conf = f"{places.etc}/{target}/receive.conf"
+    if not isinstance(setup, dict) or not setup.keys() & {"command", "receive"}:     # none there: these stay
+        return
+    command, values, text = setup.get("command"), setup.get("receive"), None
+    if command is not None:
+        if not isinstance(command, str) or not command.isprintable() or not command.strip():
+            raise Failed("ProxyKeep's settings hold a command that is not allowed")
+    elif values is not None:
+        text = conf_text(state["name"], values)
+    before = read(conf)
+    if before is not None and before != text:
+        os.replace(conf, f"{conf}.prev")
+    if text is not None and before != text:
+        write(conf, text, 0o600)
+    state["command"] = command
+    save(places, target, state)
+
+
+def install(places, folder, address, sha256):
+    """What the set-up line does. Pairing first: a wrong code leaves the machine as it was."""
+    match = CODE_RE.fullmatch(os.environ.pop("PROXYKEEP_CODE", ""))      # not an argument: everybody sees those
+    if not match or not SHA_RE.fullmatch(sha256) or not ADDRESS_RE.fullmatch(address):
+        raise Failed("the set-up line is not complete; copy it once more")
+    target, code = f"{match.group(1)}-{sha256[:8]}", match.group(2)
+    made_etc = not os.path.isdir(places.etc)
+    os.makedirs(places.etc, mode=0o700, exist_ok=True)
+    with locked(places, LOCK_TIMEOUT) as free:
+        need_lock(free)
+        known = target in places.targets()
+        if known:                                           # pasted again: the token stays
+            try:
+                state = load(places, target)
+            except Failed:
+                known = False
+        if not known:
+            state = {"token": secrets.token_urlsafe(32), "name": target, "command": None}
+            made = not os.path.isdir(f"{places.etc}/{target}")
+            os.makedirs(f"{places.etc}/{target}", mode=0o700, exist_ok=True)
+        try:
+            # saved before it is sent: if the answer is lost, the same line works again
+            if not known:
+                save(places, target, {**state, "address": address, "sha256": sha256})
+            _status, answer = ask(address, sha256, "/v1/pair", {"code": code, "token": state["token"]})
+        except Denied:
+            if not known and made:
+                shutil.rmtree(f"{places.etc}/{target}")
+                if made_etc:
+                    os.rmdir(places.etc)
+            raise Failed("ProxyKeep does not accept the code: it is used up or older than an hour. Open the target "
+                         "in ProxyKeep for a new line") from None
+        name = answer.get("name")
+        state.update(address=address, sha256=sha256,
+                     name=name if isinstance(name, str) and name.isprintable() else target)
+        save(places, target, state)
+        print(f"Connected with ProxyKeep as \"{state['name']}\".", flush=True)
+        os.makedirs(places.lib, mode=0o755, exist_ok=True)
+        os.chmod(places.lib, 0o755)                         # noqa: S103 - programs anybody may read
+        os.makedirs(os.path.dirname(places.program), mode=0o755, exist_ok=True)
+        for source, path in ((NAME, places.program), ("proxykeep-receive", places.receiver)):
+            write(path, read(f"{folder}/{source}"), 0o755)
+        when = schedule(places)
+        settle(places, target, state, answer.get("setup"))
+        good, line = ready(places, target, state)
+        print(line, flush=True)
+        if good:
+            try:
+                good, line = look(places, target, True)
+            except Failed as exc:
+                good, line = False, str(exc)
+            print(f"First look: {line}", flush=True)
+    print(when)
+    print(f"{'Done' if good else 'Installed, but see above'}. By hand: {NAME} run | status | uninstall")
+    return good
+
+
+def ready(places, target, state):
+    """(fine, line): whether the receiving side could take a certificate now."""
+    try:
+        args, text = command_of(places, target, state)
+    except Failed as exc:
+        return False, str(exc)
+    if state.get("command"):
+        return True, f"Certificates go to: {text}"
+    code, line = call(places, [*args, "--check"])
+    return code == 0, f"Certificates go to {text}: {line}"
+
+
+def tool(places, *args, data=None):
+    """Run a tool of the system: (exit code, stdout, stderr); None if it is not there."""
+    path = shutil.which(args[0], path=places.path)
+    if path is None:
+        return None
+    r = subprocess.run([path, *args[1:]], input=data, stdin=subprocess.DEVNULL if data is None else None,
+                       capture_output=True, text=True, timeout=60, check=False,
+                       env={"PATH": places.path, "HOME": "/root", "LC_ALL": "C"})
+    return r.returncode, r.stdout, r.stderr
+
+
+def systemctl(places, *args):
+    result = tool(places, "systemctl", *args)
+    if result is None or result[0]:
+        raise Failed(f"systemctl {' '.join(args)} failed: {result[2].strip() if result else 'not found'}")
+
+
+def schedule(places):
+    """Start every five minutes: systemd, else a file for cron, else root's crontab."""
+    program = f"/usr/local/sbin/{NAME}"
+    if places.has_systemd():
+        write(f"{places.systemd}/{NAME}.service", SERVICE.format(program=program), 0o644)
+        write(f"{places.systemd}/{NAME}.timer", TIMER, 0o644)
+        systemctl(places, "daemon-reload")
+        systemctl(places, "enable", f"{NAME}.timer")
+        systemctl(places, "restart", f"{NAME}.timer")       # also takes up a changed one
+        remove_file(f"{places.cron}/{NAME}")                # from before, if the machine was changed
+        clear_crontab(places)
+        return "systemd starts it every five minutes."
+    if os.path.isdir(places.cron):
+        write(f"{places.cron}/{NAME}", CRON.format(user="root ", program=program) + "\n", 0o644)
+        clear_crontab(places)
+        return f"cron, if it runs here, starts it every five minutes ({places.cron}/{NAME})."
+    lines = crontab(places)
+    if lines is None:
+        return ("This machine has neither systemd nor cron: see to it yourself that "
+                f"\"{program} run --timer\" runs every few minutes.")
+    set_crontab(places, [*lines, CRON.format(user="", program=program)])
+    return "cron, if it runs here, starts it every five minutes (root's crontab)."
+
+
+def crontab(places):
+    """The lines of root's crontab without ours; None if there is no cron."""
+    result = tool(places, "crontab", "-l")
+    if result is None:
+        return None
+    code, out, err = result
+    if code and not re.search("no crontab|No such file", err):       # never write over one that was not read
+        raise Failed(f"root's crontab cannot be read: {err.strip()}")
+    return [line for line in (out.splitlines() if not code else []) if f"/{NAME} run" not in line]
+
+
+def set_crontab(places, lines):
+    code, _out, err = tool(places, "crontab", "-", data="".join(f"{line}\n" for line in lines))
+    if code:
+        raise Failed(f"root's crontab cannot be written: {err.strip()}")
+
+
+def clear_crontab(places):
+    result = tool(places, "crontab", "-l")
+    if result and not result[0] and f"/{NAME} run" in result[1]:
+        set_crontab(places, crontab(places))
+
+
+def unschedule(places):
+    units = [f"{places.systemd}/{NAME}.{kind}" for kind in ("timer", "service")]
+    if any(map(os.path.exists, units)):
+        if places.has_systemd():
+            systemctl(places, "disable", "--now", f"{NAME}.timer")
+        for path in units:
+            remove_file(path)
+        if places.has_systemd():
+            systemctl(places, "daemon-reload")
+            tool(places, "systemctl", "reset-failed", f"{NAME}.service")
+    remove_file(f"{places.cron}/{NAME}")
+    clear_crontab(places)
+
+
+def remove_file(path):
+    with contextlib.suppress(FileNotFoundError):
+        os.unlink(path)
+
+
+def uninstall(places):
+    if not os.path.isdir(places.etc) and os.path.exists(places.program):
+        os.makedirs(places.etc, mode=0o700)                 # deleted by hand; the rest goes all the same
+    with locked(places, LOCK_TIMEOUT) as free:
+        need_lock(free)
+        unschedule(places)
+        remove_file(places.program)
+        shutil.rmtree(places.lib, ignore_errors=True)
+        shutil.rmtree(places.etc)
+    print("The agent is gone; installed certificates stay. Remove the target in ProxyKeep as well.")
+    return True
+
+
+def remove(places, target):
+    with locked(places, LOCK_TIMEOUT) as free:
+        need_lock(free)
+        if target not in places.targets():
+            raise Failed(f"there is no target {target}; see: {NAME} status")
+        shutil.rmtree(f"{places.etc}/{target}")
+        left = len(places.targets())
+    print(f"{target} is forgotten; remove it in ProxyKeep as well." +
+          ("" if left else f" No target is left; to remove the agent too: {NAME} uninstall"))
+    return True
+
+
+def status(places):
+    good, targets = True, places.targets()
+    for target in targets:
+        print(f"{title(places, target)}:")
+        try:
+            state = load(places, target)
+            well, line = ready(places, target, state)
+            print(f"  {line}")
+            good = good and well
+            connect(state["address"], state["sha256"]).close()
+            print(f"  ProxyKeep at {state['address']}: reachable, the right one")
+        except Failed as exc:
+            print(f"  {exc}")
+            good = False
+    if not targets:
+        print("No target is set up.")
+    print(f"Version {VERSION}")
+    return good and bool(targets)
+
+
+def main(argv):
+    args, places = list(argv), Places()
+    if args[:1] == ["--root"] and len(args) > 1:            # for tests
+        places, args = Places(args[1].rstrip("/")), args[2:]
+    os.umask(0o077)
+    for stream in (sys.stdout, sys.stderr):                 # a name this terminal cannot show is no reason to stop
+        stream.reconfigure(errors="replace")
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))        # a crash must not write the key to the disk
+    try:
+        if args == ["--version"]:
+            print(VERSION)
+            return 0
+        if args[:1] in (["-h"], ["--help"]) or not args:
+            print(__doc__.strip())
+            return 0
+        if os.geteuid() != 0 and not places.root:
+            raise Failed("run this as root")
+        if args == ["run"] or args == ["run", "--timer"]:
+            by_hand = len(args) == 1
+            if not by_hand:
+                signal.alarm(RUN_TIMEOUT)                   # cron has no limit of its own
+            with locked(places, LOCK_TIMEOUT if by_hand else 0) as free:
+                if not free and not by_hand:
+                    return 0                                # the run before still works
+                need_lock(free)
+                good = run(places, by_hand)
+        elif args == ["status"]:
+            good = status(places)
+        elif args == ["uninstall"]:
+            good = uninstall(places)
+        elif args[:1] == ["remove"] and len(args) == 2:
+            good = remove(places, args[1])
+        elif args[:1] == ["install"] and len(args) == 4:    # only from the set-up line
+            good = install(places, *args[1:])
+        else:
+            raise Failed(f"usage: {NAME} run | status | remove TARGET | uninstall")
+    except Failed as exc:
+        print(f"{NAME}: {exc}", file=sys.stderr)
+        return 1
+    except (OSError, subprocess.SubprocessError) as exc:
+        print(f"{NAME}: {reason(exc)}: {getattr(exc, 'filename', None) or ''}", file=sys.stderr)
+        return 1
+    return 0 if good else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

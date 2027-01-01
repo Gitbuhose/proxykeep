@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""The HTTPS port agents talk to: three requests, no pages, no sign-in, no cookies.
+"""The HTTPS port agents talk to: four requests, no pages, no sign-in, no cookies.
 
-    POST /v1/pair     {"code", "token", "hostname", "version"}      200 {"name"}
+    GET  /agent       the script of the set-up line (agents/setup.py), the same for everybody
+    POST /v1/pair     {"code", "token", "hostname", "version"}      200 {"name", "setup"}
     POST /v1/fetch    {"now", "hostname", "version"}                200 {"delivery", "sha256", "pem"} or 204
     POST /v1/report   {"delivery", "exit", "line", ...}             204
-                      (the last two with "Authorization: Bearer <token>")
+                      (fetch and report with "Authorization: Bearer <token>")
 
 Everything else is 404, everything without a valid code or token 403 with the same text. It
 runs beside the web application in a thread with an event loop of its own, so a page does not
@@ -31,7 +32,7 @@ import time
 
 from sqlalchemy import Engine
 
-from proxykeep.agents import deliver, targets
+from proxykeep.agents import deliver, setup, targets
 from proxykeep.agents.vault import Identity, Vault
 from proxykeep.config import Settings
 from proxykeep.privdir import KeyStoreError
@@ -59,8 +60,9 @@ class _Bad(Exception):
 class AgentApi:
     """The ASGI application."""
 
-    def __init__(self, engine: Engine, vault: Vault):
-        self._engine, self._vault = engine, vault
+    def __init__(self, engine: Engine, vault: Vault, sha256: str):
+        self._engine, self._vault, self._sha256 = engine, vault, sha256
+        self._script = setup.Script()
         self._workers = asyncio.Semaphore(WORKERS)
         self._running = self._slow = 0
         self._refused, self._refused_at = 0, float("-inf")
@@ -68,6 +70,9 @@ class AgentApi:
 
     async def __call__(self, scope, receive, send) -> None:
         if scope["type"] != "http":
+            return
+        if scope["path"] == "/agent" and scope["method"] in ("GET", "HEAD"):
+            await self._send_script(scope, send)
             return
         work = {"/v1/pair": self._pair, "/v1/fetch": self._fetch, "/v1/report": self._report}.get(scope["path"])
         if work is None or scope["method"] != "POST":
@@ -102,6 +107,14 @@ class AgentApi:
         finally:
             self._running -= 1
         await _answer(send, status, answer)
+
+    async def _send_script(self, scope, send) -> None:
+        sent = [v for k, v in scope["headers"] if k == b"host"]
+        text = self._script.text(sent[0].decode("latin-1"), self._sha256) if len(sent) == 1 else None
+        if text is None:
+            await _answer(send, 400)
+            return
+        await _reply(send, 200, b"text/x-shellscript; charset=utf-8", text.encode("utf-8"))
 
     def _note(self, scope) -> None:
         """One line for the first refused request and then at most one a minute."""
@@ -151,7 +164,7 @@ class AgentApi:
             deliver.close_open(self._engine, self._vault, row.id, deliver.RECONNECTED)
         log.info("agent of target %r connected from %s (%s)", row.name, address,
                  "new pairing" if fresh else "pairing kept")
-        return 200, {"name": row.name}
+        return 200, {"name": row.name, "setup": setup.decode(row.setup)}
 
     def _fetch(self, body: dict, token: str, address: str):
         target = targets.sign_in(self._engine, self._vault.store_id(), token, _agent(body, address))
@@ -217,10 +230,13 @@ async def _in_thread(work, *args):
 
 
 async def _answer(send, status: int, body: dict | None = None) -> None:
-    data = b"" if body is None else json.dumps(body).encode("ascii")
+    await _reply(send, status, b"application/json", b"" if body is None else json.dumps(body).encode("ascii"))
+
+
+async def _reply(send, status: int, kind: bytes, data: bytes) -> None:
     headers = [(b"cache-control", b"no-store"), (b"connection", b"close")]
     if status != 204:
-        headers += [(b"content-type", b"application/json"), (b"content-length", str(len(data)).encode())]
+        headers += [(b"content-type", kind), (b"content-length", str(len(data)).encode())]
     await send({"type": "http.response.start", "status": status, "headers": headers})
     await send({"type": "http.response.body", "body": data})
 
@@ -306,7 +322,7 @@ class AgentPort:
         import uvicorn
 
         from proxykeep.web import connguard
-        config = uvicorn.Config(AgentApi(self._engine, self.vault), log_config=None, access_log=False,
+        config = uvicorn.Config(AgentApi(self._engine, self.vault, identity.sha256), log_config=None, access_log=False,
                                 proxy_headers=False, server_header=False,
                                 http=_protocol(connguard.protocol()), ws="none", lifespan="off",
                                 loop="proxykeep.web.connguard:new_loop", ssl_certfile=identity.path,

@@ -54,7 +54,7 @@ jobs:
         run: pip install -e ".[web,mysql,dev]"
       - run: pytest -q
 
-  receiver:          # receiver/proxykeep-receive runs on the targets: the oldest Python supported there
+  receiver:          # proxykeep/target/ runs on the targets: the oldest Python supported there
     runs-on: ubuntu-24.04          # setup-python has no 3.9 for newer runners (measured 2026-12-15)
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -71,13 +71,17 @@ jobs:
         run: |
           pip install --require-hashes --only-binary=:all: -r requirements-dev.txt -r requirements-build.txt
           pip install --no-deps --no-build-isolation -e .
-      - name: Receiver tests with Python 3.9 as the target's Python
+      - name: Receiver and agent tests with Python 3.9 as the target's Python
         env:
           PROXYKEEP_TEST_RECEIVER_PYTHON: ${{ steps.target.outputs.python-path }}
         run: |
           "$PROXYKEEP_TEST_RECEIVER_PYTHON" --version
-          pytest -q -rs tests/test_receiver.py
+          pytest -q -rs tests/test_receiver.py tests/test_agent_program.py
           sudo -E "$(command -v python)" -m pytest -q -rs -p no:cacheprovider tests/test_receiver.py -k owner
+      - name: The set-up line of an agent, with the real systemd and the system's Python
+        run: |
+          sudo PROXYKEEP_TEST_SYSTEMD=1 "$(command -v python)" -m pytest -q -rs -p no:cacheprovider \
+            tests/test_agent_systemd.py
 
   test-mysql:
     runs-on: ubuntu-latest

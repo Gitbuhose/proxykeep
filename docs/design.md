@@ -854,7 +854,7 @@ once the job ends.
 ## Stage 3c: easier SSH targets (decided 2026-12-15)
 
 _Decided with the maintainer on 2026-12-15. Built: part a) in
-`proxykeep/sshsetup.py` (migration 0007), part b) in `receiver/proxykeep-receive`._ With stage
+`proxykeep/sshsetup.py` (migration 0007), part b) in `proxykeep/target/proxykeep-receive`._ With stage
 3b a second target means writing the `authorized_keys` line by hand and having a receiver
 on the target; only the first target brings its own receiver. Stage 3c makes both easy. No
 particular next target is planned yet (most services sit behind NPM), so the receiver is
@@ -901,7 +901,7 @@ general.
 
 **b) A generic receiver `proxykeep-receive`.**
 
-- One file in the repository (`receiver/proxykeep-receive`), Python 3.9+ standard library
+- One file in the repository (`proxykeep/target/proxykeep-receive`), Python 3.9+ standard library
   only. It runs on the target, not in the image. Installed from the release tag with
   `curl`; the target page shows the block, with the file's SHA-256 for that version
   (`RECEIVER_SHA256`, compared by a test). A build between two releases shows the tag of the
@@ -967,7 +967,7 @@ general.
 ## Stage 3d: agent targets (decided 2027-01-01)
 
 _Decided with the maintainer on 2027-01-01, for 0.5.0. Three parts, a pull request each: a) ProxyKeep's side
-(`proxykeep/agents/`, migration 0010), built; b) the agent for the target; c) pages, upload and
+(`proxykeep/agents/`, migration 0010), built; b) the agent for the target (`proxykeep/target/`), built; c) pages, upload and
 roll-out. Until c) nothing creates a target, so the port stays closed._
 
 An SSH target needs a client key as a secret file, `SSH_SOURCE`, an SSH server on the target, a host
@@ -982,8 +982,8 @@ which ProxyKeep reads as it reads them over SSH.
 **A port of its own** (`AGENT_PORT`, default 8439, 0 = off; `agents/server.py`), HTTPS with a
 self-signed certificate ProxyKeep makes itself and keeps under `/data/agents/`. The set-up line
 carries its fingerprint, and the agent talks to nobody else. So it needs no certificate of a CA and no
-HTTPS on the web interface. It knows three requests (`/v1/pair`, `/v1/fetch`, `/v1/report`), no pages and no
-sign-in. It is open only while there are agent targets. If the port is taken, ProxyKeep runs without it and says so.
+HTTPS on the web interface. It knows four requests (`/agent`, the script of
+the set-up line; `/v1/pair`, `/v1/fetch`, `/v1/report`), no pages and no sign-in. It is open only while there are agent targets. If the port is taken, ProxyKeep runs without it and says so.
 
 **Pairing** (`agents/targets.py`). The line has a one-time code (128 random bits, valid for an hour).
 The agent makes a token (256 random bits), saves it, and sends both; the code binds the token to
@@ -997,13 +997,45 @@ RFC 9180, from `cryptography`) bound to target, delivery and certificate; the pr
 only encrypted with a key derived from the token. ProxyKeep can open a parcel only while the target's
 request with the token is there.
 
+**The set-up line** (`agents/setup.py`):
+
+    PROXYKEEP_CODE=<id>.<code> sh -c "$(curl -fsSk --pinnedpubkey 'sha256//<key>' https://<host>:8439/agent)"
+
+curl takes the script only from the server whose key is in the line. The script is the same for
+everybody and holds both programs, ProxyKeep's address (the one the line used) and certificate
+checksum, no secret. It sits in a function that its last line calls, so nothing of a script cut off on
+its way runs. The code is no part of the address and so in no log, and no argument of a command: every
+user of the target could read it in the process list, pair first and get the key (found in review). With
+`sudo` in front of the line it would be one again, so the line belongs in a root shell; the page has to say so. What the target shall do with a
+certificate (`agent_target.setup`) comes with the answer to the code: a command, or settings for the
+receiver. So a command must hold no secret. Pasted again, the line updates the program and takes over the form's settings; the settings file before
+stays as `receive.conf.prev`. Without settings in ProxyKeep those on the target stay.
+
+**On the target** (`target/proxykeep-agent`, Python 3.9+ standard library only, root):
+
+- `/usr/local/sbin/proxykeep-agent` and the receiver of stage 3c beside it in
+  `/usr/local/lib/proxykeep-agent/`, apart from one installed for SSH and its settings.
+- A folder per target in `/etc/proxykeep-agent/` (`<id>-<start of the checksum>`): several services on one
+  machine, or several ProxyKeeps, do not get in each other's way.
+- Pairing comes first, so a wrong code leaves the machine as it was. The token is saved before it is sent.
+- A systemd timer every five minutes with up to a minute of random delay; without systemd a file in
+  `/etc/cron.d`, else root's crontab (one that cannot be read is never written over), else a hint.
+- One run at a time (a lock). The command runs without the key touching a disk: stdin is a pipe, core
+  dumps are off. It has 120 s, then it is stopped with its children, and that is reported. Only the first line
+  of its output goes on. What a reload leaves running stays (`KillMode=process`).
+- A result that cannot be reported costs nothing: the delivery comes again and the receiver says
+  `unchanged`.
+- `run`, `status`, `remove`, `uninstall` by hand. Installed certificates always stay.
+- `VERSION` is a number of its own, so a target counts as outdated only if its programs differ; a test
+  holds the checksum for it.
+
 | Who | gets |
 |---|---|
 | listens on the network | nothing (TLS) |
 | poses as ProxyKeep | nothing: wrong fingerprint, the agent sends nothing |
 | has a copy of `/data` and the database | no key: parcels do not open |
 | has that copy **and** sits between ProxyKeep and a target | can pose as ProxyKeep and gets the token, hence the certificate of that target. The identity's key lies in `/data` like a TLS key file; encrypting it with a secret would bring back the set-up step this stage removes |
-| takes over ProxyKeep | the keys of the next certificates, as today; no command on a target: the receiving command is set there and never part of a delivery |
+| takes over ProxyKeep | the keys of the next certificates, as today; and the settings of targets whose line is pasted from then on. Command and reload come from the form, and the program itself from ProxyKeep, so at that moment it decides what runs there as root, as with the setup block of an SSH target. No delivery carries a command or changes one |
 | takes over a target | that target's certificate, as over SSH |
 
 **What waits** (`agents/deliver.py`), one certificate per target:
