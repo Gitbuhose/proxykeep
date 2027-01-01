@@ -999,14 +999,15 @@ request with the token is there.
 
 **The set-up line** (`agents/setup.py`):
 
-    sh -c "$(curl -fsSk --pinnedpubkey 'sha256//<key>' https://<host>:8439/agent)" - <id>.<code>
+    PROXYKEEP_CODE=<id>.<code> sh -c "$(curl -fsSk --pinnedpubkey 'sha256//<key>' https://<host>:8439/agent)"
 
 curl takes the script only from the server whose key is in the line. The script is the same for
 everybody and holds both programs, ProxyKeep's address (the one the line used) and certificate
 checksum, no secret. It sits in a function that its last line calls, so nothing of a script cut off on
-its way runs. The code is no part of the address and so in no log. What the target shall do with a
+its way runs. The code is no part of the address and so in no log, and no argument of a command: every
+user of the target could read it in the process list, pair first and get the key (found in review). What the target shall do with a
 certificate (`agent_target.setup`) comes with the answer to the code: a command, or settings for the
-receiver. Pasted again, the line updates the program and takes over the form's settings; the settings file before
+receiver. So a command must hold no secret. Pasted again, the line updates the program and takes over the form's settings; the settings file before
 stays as `receive.conf.prev`. Without settings in ProxyKeep those on the target stay.
 
 **On the target** (`target/proxykeep-agent`, Python 3.9+ standard library only, root):
@@ -1019,7 +1020,8 @@ stays as `receive.conf.prev`. Without settings in ProxyKeep those on the target 
 - A systemd timer every five minutes with up to a minute of random delay; without systemd a file in
   `/etc/cron.d`, else root's crontab (one that cannot be read is never written over), else a hint.
 - One run at a time (a lock). The command runs without the key touching a disk: stdin is a pipe, core
-  dumps are off. It has 120 s, then it is stopped with its children, and that is reported.
+  dumps are off. It has 120 s, then it is stopped with its children, and that is reported. Only the first line
+  of its output goes on. What a reload leaves running stays (`KillMode=process`).
 - A result that cannot be reported costs nothing: the delivery comes again and the receiver says
   `unchanged`.
 - `run`, `status`, `remove`, `uninstall` by hand. Installed certificates always stay.
@@ -1032,7 +1034,7 @@ stays as `receive.conf.prev`. Without settings in ProxyKeep those on the target 
 | poses as ProxyKeep | nothing: wrong fingerprint, the agent sends nothing |
 | has a copy of `/data` and the database | no key: parcels do not open |
 | has that copy **and** sits between ProxyKeep and a target | can pose as ProxyKeep and gets the token, hence the certificate of that target. The identity's key lies in `/data` like a TLS key file; encrypting it with a secret would bring back the set-up step this stage removes |
-| takes over ProxyKeep | the keys of the next certificates, as today; no command on a target: the receiving command is set there and never part of a delivery |
+| takes over ProxyKeep | the keys of the next certificates, as today; and the settings of targets whose line is pasted from then on. Command and reload come from the form, and the program itself from ProxyKeep, so at that moment it decides what runs there as root, as with the setup block of an SSH target. No delivery carries a command or changes one |
 | takes over a target | that target's certificate, as over SSH |
 
 **What waits** (`agents/deliver.py`), one certificate per target:

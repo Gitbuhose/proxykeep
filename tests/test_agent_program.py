@@ -40,6 +40,7 @@ class Box:
         for name in ("tls", "bin", "etc/systemd/system", "run/systemd/system"):
             (folder / name).mkdir(parents=True)
         self.tool("systemctl", "exit 0")
+        self.tool("crontab", "echo 'no crontab for root' >&2; exit 1")          # never the one of this machine
 
     def tool(self, name, text):
         path = self.root / "bin" / name
@@ -47,7 +48,8 @@ class Box:
         path.chmod(0o755)
 
     def tools(self):
-        return self.log.read_text().splitlines() if self.log.exists() else []
+        """What was called; asking for the crontab does not count."""
+        return [x for x in (self.log.read_text().splitlines() if self.log.exists() else []) if x != "crontab -l"]
 
     def form(self, target_id=None, **value):
         """What part c of the stage enters in a form."""
@@ -67,7 +69,7 @@ class Box:
 
     def install(self, code=None, address=None, sha256=None):
         return self.run("install", str(PROGRAMS), address or self.address, sha256 or self.identity.sha256,
-                        code or self.code())
+                        env={**os.environ, "PROXYKEEP_CODE": code or self.code()})
 
     def etc(self, target_id=None):
         return self.root / "etc/proxykeep-agent" / f"{target_id or self.site.target}-{self.identity.sha256[:8]}"
@@ -182,9 +184,10 @@ def test_a_result_that_does_not_arrive(box, monkeypatch):
 @pytest.mark.parametrize("text, code, line", [
     ("cat > /dev/null; echo 'refused: no'; exit 1", 1, "refused: no"),
     ("exit 0", 0, ""),                                                      # does not even read its input
-    ("echo one; echo two", 0, "one\ntwo"),
+    ("echo one; echo two", 0, "one\n..."),
+    ("cat", 0, "x" * 1000),
     ("printf 'a\\033b\\351\\n'", 0, "a?b?"),
-    ("yes | head -c 100000", 0, ("y\n" * 2000)[:2000]),
+    ("yes | head -c 100000", 0, "y\n..."),
     ("kill -9 $$", -9, ""),
     ("echo there; (sleep 20) & exit 0", 0, "there"),                        # a child stays in the background
     ("/no/such/command", 127, ""),
@@ -197,7 +200,7 @@ def test_whatever_a_command_does(tmp_path, text, code, line):
 
 def test_a_command_without_an_end_is_stopped_with_its_children(tmp_path):
     mark = tmp_path / "late"
-    code, line = AGENT["call"](AGENT["Places"](), ["/bin/sh", "-c", f"sleep 2; touch {mark}"], b"", 0.5)
+    code, line = AGENT["call"](AGENT["Places"](), ["/bin/sh", "-c", f"(sleep 2; touch {mark}) & wait"], b"", 0.5)
     assert code == -1 and line.startswith("error: the receiving command did not end")
     time.sleep(2)
     assert not mark.exists()
@@ -279,8 +282,9 @@ def test_the_same_line_repairs_a_lost_answer(box, monkeypatch):
     assert box.install(line)[0] == 0 and box.run("run")[0] == 0
 
 
-def test_without_settings_in_proxykeep(box):
-    targets.edit(box.site.engine, box.site.target, "svc", True, None)
+@pytest.mark.parametrize("nothing", [None, "{}", "[", "[1]"])
+def test_without_settings_in_proxykeep(box, nothing):
+    targets.edit(box.site.engine, box.site.target, "svc", True, nothing)
     code, out, _ = box.install()
     assert code == 1 and "has no settings for this target" in out and "Installed, but see above" in out
     (box.etc() / "receive.conf").write_text(f"[receive]\nfullchain = {box.tls}/a.pem\nkey = {box.tls}/k.pem\n")
@@ -318,7 +322,7 @@ def test_two_targets_on_one_machine(box, tmp_path):
 def test_a_busy_run(box):
     box.install()
     fd = os.open(box.etc().parent, os.O_RDONLY)
-    fcntl.flock(fd, fcntl.LOCK_EX)
+    fcntl.flock(fd, fcntl.LOCK_SH)
     box.offer()
     began = time.monotonic()
     assert box.run("run", "--timer") == (0, "", "") and time.monotonic() - began < 5
@@ -326,10 +330,36 @@ def test_a_busy_run(box):
     assert "ok" in box.run("run", "--timer")[1]
 
 
+def test_nobody_reads_the_output(box):
+    """The first target has something to say, and its reader is gone: the second one still gets its turn."""
+    other, _ = box.site.add("other", paired=False)
+    box.form(other, receive={"fullchain": str(box.tls / "o.pem"), "key": str(box.tls / "ok.pem")})
+    box.install()
+    box.install(code=box.code(other))
+    targets.remove(box.site.engine, box.site.target)
+    delivery, _, _ = box.offer()
+    out, into = os.pipe()
+    os.close(out)
+    subprocess.run([PYTHON, "-I", str(PROGRAMS / "proxykeep-agent"), "--root", str(box.root), "run", "--timer"],
+                   stdout=into, stderr=into, timeout=60)
+    os.close(into)
+    assert box.site.log(delivery).color == "green"
+
+
+def test_a_command_that_prints_what_it_reads(box):
+    box.form(command="cat")
+    box.install()
+    delivery, _, _ = box.offer()
+    _, out, err = box.run("run")
+    assert "BEGIN CERTIFICATE" in out + err and not any(x in out + err for x in KEY.splitlines())
+    assert box.site.log(delivery).kind == "unparsed"
+
+
 def test_damaged_state(box):
     box.install()
     (box.etc() / "agent.json").write_text("{")
     assert "damaged or missing" in box.run("run")[2] and box.run("status")[0] == 1
+    assert box.install(code=f"{box.site.target}.{'x' * 22}")[0] == 1 and (box.etc() / "receive.conf").exists()
     assert box.install()[0] == 0 and box.run("run")[0] == 0                 # the line repairs it
 
 
@@ -359,7 +389,7 @@ def test_a_systemctl_that_fails(box):
 def test_cron_folder(box):
     shutil.rmtree(box.root / "run/systemd")
     (box.root / "etc/cron.d").mkdir()
-    assert "cron starts it" in box.install()[1]
+    assert "cron, if it runs here, starts it" in box.install()[1]
     path = box.root / "etc/cron.d/proxykeep-agent"
     assert path.read_text() == ("*/5 * * * * root /usr/local/sbin/proxykeep-agent run --timer 2>&1 | "
                                 "logger -t proxykeep-agent\n") and mode(path) == 0o644
@@ -394,6 +424,25 @@ def test_a_crontab_that_cannot_be_read_is_not_replaced(box):
     assert code == 1 and "cannot be read: permission denied" in err and not (box.root / "gone").exists()
 
 
+def test_moved_from_the_crontab_to_the_cron_folder(box):
+    shutil.rmtree(box.root / "run/systemd")
+    tab = box.root / "tab"
+    box.tool("crontab", CRONTAB.format(tab=tab, none="no crontab for root"))
+    box.install()
+    (box.root / "etc/cron.d").mkdir()
+    box.install()
+    assert tab.read_text() == "" and (box.root / "etc/cron.d/proxykeep-agent").exists()
+    (box.root / "run/systemd/system").mkdir(parents=True)
+    box.install()
+    assert not (box.root / "etc/cron.d/proxykeep-agent").exists()
+
+
+def test_uninstall_after_the_settings_were_deleted_by_hand(box):
+    box.install()
+    shutil.rmtree(box.etc().parent)
+    assert box.run("uninstall")[0] == 0 and box.files() == []
+
+
 def test_no_timer_of_any_kind(box, monkeypatch):
     places = AGENT["Places"](str(box.root / "empty"))
     places.path = "/nonexistent"
@@ -401,6 +450,23 @@ def test_no_timer_of_any_kind(box, monkeypatch):
 
 
 # --- the set-up line ---------------------------------------------------------------------------------------
+
+def test_the_code_is_in_no_list_of_processes(box, tmp_path):
+    """Every user of a machine sees the arguments of all commands. The line waits here for a run that is
+    busy, and its code must not be among them."""
+    box.install()
+    fd = os.open(box.etc().parent, os.O_RDONLY)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    whole, code = line_for(box), box.code()
+    assert whole.startswith("PROXYKEEP_CODE=") and whole.count(whole.split()[0].split("=")[1]) == 1
+    process = subprocess.Popen([PYTHON, "-I", str(PROGRAMS / "proxykeep-agent"), "--root", str(box.root), "install",
+                                str(PROGRAMS), box.address, box.identity.sha256], stdout=subprocess.DEVNULL,
+                               env={**os.environ, "PROXYKEEP_CODE": code})
+    time.sleep(1)
+    seen = b" ".join(p.read_bytes() for p in Path("/proc").glob(f"{process.pid}/**/cmdline"))
+    os.close(fd)
+    assert b"install" in seen and code.encode() not in seen and process.wait(30) == 0
+
 
 def line_for(box, pin=None):
     """The line as it is pasted, with the root folder of the test put into the script on its way."""
@@ -444,7 +510,7 @@ def test_the_script(box, port):  # noqa: F811
     text = r.read().decode()
     assert r.status == 200 and r.getheader("cache-control") == "no-store"
     assert len(text) < 100_000                                              # one argument of a command: 128 KiB
-    assert f"install \"$new\" '{box.address}' '{box.identity.sha256}' \"$1\"" in text and "@" + "address@" not in text
+    assert f"install \"$new\" '{box.address}' '{box.identity.sha256}'\n" in text and "@" + "address@" not in text
     conn.close()
     for host in ("x'; reboot; '", "a b", "", "a/b", "[::1", "x:", "x:123456"):
         conn = ask.connect()
@@ -459,7 +525,7 @@ def test_the_script(box, port):  # noqa: F811
         assert f"'{address}'" in script.text(host, "0" * 64) and AGENT["ADDRESS_RE"].fullmatch(address)
     # of a script that was cut off on its way nothing runs
     for end in range(0, len(text) - 5, 997):
-        r = subprocess.run(["/bin/sh", "-c", text[:end], "-", "x"], capture_output=True, text=True, timeout=10)
+        r = subprocess.run(["/bin/sh", "-c", text[:end], ], capture_output=True, text=True, timeout=10)
         assert "Paste" not in r.stderr and "set-up line" not in r.stdout + r.stderr
 
 
@@ -467,7 +533,7 @@ def test_every_change_gets_a_new_version():
     """A target shows which version it has; the same number for another file would hide an old one."""
     digest = hashlib.sha256(b"".join((PROGRAMS / n).read_bytes() for n in ("proxykeep-agent", "proxykeep-receive")))
     assert (setup.agent_version(), digest.hexdigest()) == (
-        "1", "470799ea268ee28640432675f43b886f3b8d7d70d9839a89cf7a8d54121799ce"), \
+        "1", "890e4af7f4248b2225ac21d5fefc83df4193a1835b8bc049e085ae314de1e553"), \
             "raise VERSION in proxykeep-agent once per release, then enter the new checksum here"
 
 

@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """The set-up line of an agent target and the script it runs.
 
-    sh -c "$(curl -fsSk --pinnedpubkey 'sha256//<key>' https://<host>:<port>/agent)" - <id>.<code>
+    PROXYKEEP_CODE=<id>.<code> sh -c "$(curl -fsSk --pinnedpubkey 'sha256//<key>' https://<host>:<port>/agent)"
 
-curl takes the script only from the server whose key is in the line; the code is not in the
-address, so it is in no log. The script holds both programs of proxykeep/target/, says where
+curl takes the script only from the server whose key is in the line. The code is in the
+environment: every user of the target can read the arguments of a command while it runs, and
+whoever has the code first gets the certificate. It is not in the address either, so it is in no
+log. The script holds both programs of proxykeep/target/, says where
 ProxyKeep is (the address the line used) and which certificate it has, and leaves all further
 work to `proxykeep-agent install`. It is the same for everybody and holds no secret: what the
 target shall do with a certificate comes with the answer to the code.
@@ -21,7 +23,6 @@ import json
 import re
 from importlib import resources
 
-ID_CODE = "{id}.{code}"
 HOST_RE = re.compile(r"(?:[A-Za-z0-9._-]{1,253}|\[[0-9A-Fa-f:.]{2,45}\])(?::[0-9]{1,5})?")
 END = "PROXYKEEP_END_OF_FILE"
 # everything in a function called by the last line: of a script cut off on its way nothing runs
@@ -33,14 +34,14 @@ new=
 trap '[ -z "$new" ] || rm -rf "$new"' EXIT
 stop() { echo "$1" >&2; exit 1; }
 [ "$(id -u)" = 0 ] || stop 'Paste this line as root.'
-[ $# = 1 ] || stop 'The set-up line is not complete; copy it once more.'
+[ "${PROXYKEEP_CODE:-}" ] || stop 'The set-up line is not complete; copy it once more.'
 /usr/bin/python3 -c 'import sys; sys.exit(sys.version_info < (3, 9))' 2> /dev/null ||
   stop 'Python 3.9 or newer is needed (/usr/bin/python3).'
 umask 077
 new=$(mktemp -d)
-@files@/usr/bin/python3 -I "$new/proxykeep-agent" install "$new" '@address@' '@sha256@' "$1"
+@files@/usr/bin/python3 -I "$new/proxykeep-agent" install "$new" '@address@' '@sha256@'
 }
-main "$@"
+main
 """
 
 
@@ -55,8 +56,8 @@ def agent_version() -> str:
 
 def line(address: str, key_pin: str, target_id: int, code: str) -> str:
     """`address`: host:port as the target reaches it (HOST_RE)."""
-    return (f"sh -c \"$(curl -fsSk --pinnedpubkey 'sha256//{key_pin}' https://{address}/agent)\" - "
-            + ID_CODE.format(id=target_id, code=code))
+    return (f"PROXYKEEP_CODE={target_id}.{code} sh -c "
+            f"\"$(curl -fsSk --pinnedpubkey 'sha256//{key_pin}' https://{address}/agent)\"")
 
 
 class Script:

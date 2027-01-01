@@ -53,9 +53,10 @@ PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 NET_TIMEOUT = 20                    # seconds for connecting and for each wait for ProxyKeep
 COMMAND_TIMEOUT = 120               # a receiver takes up to 30 s each for input, checks and reload
 LOCK_TIMEOUT = 180                  # started by hand or by the set-up line: another run may be busy
+RUN_TIMEOUT = 1800                  # the whole run of the timer, as in the unit
 REPORT_AGAIN = (2, 10)              # seconds before the result is sent again
 MAX_ANSWER = 256 * 1024
-MAX_LINE = 2000
+MAX_LINE = 1000
 ADDRESS_RE = re.compile(r"(?:([A-Za-z0-9._-]{1,253})|\[([0-9A-Fa-f:.]{2,45})\]):([0-9]{1,5})")
 SHA_RE = re.compile(r"[0-9a-f]{64}")
 CODE_RE = re.compile(r"([1-9][0-9]{0,9})\.([A-Za-z0-9_-]{22})")
@@ -72,6 +73,8 @@ After=network-online.target
 Type=oneshot
 ExecStart={program} run --timer
 TimeoutStartSec=30min
+# what a reload command leaves running (a service that starts itself anew) stays
+KillMode=process
 """
 TIMER = """\
 [Unit]
@@ -282,7 +285,10 @@ def call(places, args, data=b"", timeout=COMMAND_TIMEOUT):
             return -1, f"error: the receiving command did not end within {timeout} s"
         out.seek(0)
         text = out.read(4 * MAX_LINE).decode("utf-8", "replace").rstrip("\r\n")
-    return process.returncode, "".join(c if " " <= c <= "~" or c == "\n" else "?" for c in text)[:MAX_LINE]
+    # one line is the contract. Of more only the first goes on, marked: a command that prints what it
+    # reads must not put the key into a log
+    first, more, _rest = text.partition("\n")
+    return process.returncode, "".join(c if " " <= c <= "~" else "?" for c in first)[:MAX_LINE] + (more and "\n...")
 
 
 def look(places, target, by_hand):
@@ -334,7 +340,8 @@ def run(places, by_hand):
             well, line = False, f"{reason(exc)}: {exc.filename or ''}"
         good = good and well
         if line is not None:
-            print(f"{title(places, target)}: {line}", file=sys.stdout if well else sys.stderr, flush=True)
+            with contextlib.suppress(OSError):              # nobody reads it: the next target counts more
+                print(f"{title(places, target)}: {line}", file=sys.stdout if well else sys.stderr, flush=True)
     return good
 
 
@@ -358,7 +365,7 @@ def conf_text(name, values):
 def settle(places, target, state, setup):
     """Write what ProxyKeep's form says about this target: its command, or settings for the receiver."""
     conf = f"{places.etc}/{target}/receive.conf"
-    if not isinstance(setup, dict):                         # nothing set there: what is here stays
+    if not isinstance(setup, dict) or not setup.keys() & {"command", "receive"}:     # none there: these stay
         return
     command, values, text = setup.get("command"), setup.get("receive"), None
     if command is not None:
@@ -375,9 +382,9 @@ def settle(places, target, state, setup):
     save(places, target, state)
 
 
-def install(places, folder, address, sha256, text):
+def install(places, folder, address, sha256):
     """What the set-up line does. Pairing first: a wrong code leaves the machine as it was."""
-    match = CODE_RE.fullmatch(text)
+    match = CODE_RE.fullmatch(os.environ.pop("PROXYKEEP_CODE", ""))      # not an argument: everybody sees those
     if not match or not SHA_RE.fullmatch(sha256) or not ADDRESS_RE.fullmatch(address):
         raise Failed("the set-up line is not complete; copy it once more")
     target, code = f"{match.group(1)}-{sha256[:8]}", match.group(2)
@@ -393,6 +400,7 @@ def install(places, folder, address, sha256, text):
                 known = False
         if not known:
             state = {"token": secrets.token_urlsafe(32), "name": target, "command": None}
+            made = not os.path.isdir(f"{places.etc}/{target}")
             os.makedirs(f"{places.etc}/{target}", mode=0o700, exist_ok=True)
         try:
             # saved before it is sent: if the answer is lost, the same line works again
@@ -400,7 +408,7 @@ def install(places, folder, address, sha256, text):
                 save(places, target, {**state, "address": address, "sha256": sha256})
             _status, answer = ask(address, sha256, "/v1/pair", {"code": code, "token": state["token"]})
         except Denied:
-            if not known:
+            if not known and made:
                 shutil.rmtree(f"{places.etc}/{target}")
                 if made_etc:
                     os.rmdir(places.etc)
@@ -469,16 +477,19 @@ def schedule(places):
         systemctl(places, "daemon-reload")
         systemctl(places, "enable", f"{NAME}.timer")
         systemctl(places, "restart", f"{NAME}.timer")       # also takes up a changed one
+        remove_file(f"{places.cron}/{NAME}")                # from before, if the machine was changed
+        clear_crontab(places)
         return "systemd starts it every five minutes."
     if os.path.isdir(places.cron):
         write(f"{places.cron}/{NAME}", CRON.format(user="root ", program=program) + "\n", 0o644)
-        return f"cron starts it every five minutes ({places.cron}/{NAME})."
+        clear_crontab(places)
+        return f"cron, if it runs here, starts it every five minutes ({places.cron}/{NAME})."
     lines = crontab(places)
     if lines is None:
         return ("This machine has neither systemd nor cron: see to it yourself that "
                 f"\"{program} run --timer\" runs every few minutes.")
     set_crontab(places, [*lines, CRON.format(user="", program=program)])
-    return "cron starts it every five minutes (root's crontab)."
+    return "cron, if it runs here, starts it every five minutes (root's crontab)."
 
 
 def crontab(places):
@@ -498,6 +509,12 @@ def set_crontab(places, lines):
         raise Failed(f"root's crontab cannot be written: {err.strip()}")
 
 
+def clear_crontab(places):
+    result = tool(places, "crontab", "-l")
+    if result and not result[0] and f"/{NAME} run" in result[1]:
+        set_crontab(places, crontab(places))
+
+
 def unschedule(places):
     units = [f"{places.systemd}/{NAME}.{kind}" for kind in ("timer", "service")]
     if any(map(os.path.exists, units)):
@@ -509,10 +526,7 @@ def unschedule(places):
             systemctl(places, "daemon-reload")
             tool(places, "systemctl", "reset-failed", f"{NAME}.service")
     remove_file(f"{places.cron}/{NAME}")
-    if not places.has_systemd() and not os.path.isdir(places.cron):
-        result = tool(places, "crontab", "-l")
-        if result and not result[0] and f"/{NAME} run" in result[1]:
-            set_crontab(places, crontab(places))
+    clear_crontab(places)
 
 
 def remove_file(path):
@@ -521,6 +535,8 @@ def remove_file(path):
 
 
 def uninstall(places):
+    if not os.path.isdir(places.etc) and os.path.exists(places.program):
+        os.makedirs(places.etc, mode=0o700)                 # deleted by hand; the rest goes all the same
     with locked(places, LOCK_TIMEOUT) as free:
         need_lock(free)
         unschedule(places)
@@ -582,6 +598,8 @@ def main(argv):
             raise Failed("run this as root")
         if args == ["run"] or args == ["run", "--timer"]:
             by_hand = len(args) == 1
+            if not by_hand:
+                signal.alarm(RUN_TIMEOUT)                   # cron has no limit of its own
             with locked(places, LOCK_TIMEOUT if by_hand else 0) as free:
                 if not free and not by_hand:
                     return 0                                # the run before still works
@@ -593,7 +611,7 @@ def main(argv):
             good = uninstall(places)
         elif args[:1] == ["remove"] and len(args) == 2:
             good = remove(places, args[1])
-        elif args[:1] == ["install"] and len(args) == 5:    # only from the set-up line
+        elif args[:1] == ["install"] and len(args) == 4:    # only from the set-up line
             good = install(places, *args[1:])
         else:
             raise Failed(f"usage: {NAME} run | status | remove TARGET | uninstall")

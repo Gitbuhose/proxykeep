@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import signal
 import subprocess
 import time
 from pathlib import Path
@@ -26,13 +27,16 @@ def sh(*args, text=None):
     return r.returncode, r.stdout + r.stderr
 
 
-def test_the_whole_way(port):  # noqa: F811
+def test_the_whole_way(port, tmp_path):  # noqa: F811
     site, _, state = port
     folder = Path("/etc/ssl/proxykeep-test")
     folder.mkdir()
+    left = tmp_path / "left"                                # a service that the reload starts anew by itself
+    (tmp_path / "reload").write_text(f"#!/bin/sh\nsleep 300 > /dev/null 2>&1 &\necho $! > {left}\n")
+    (tmp_path / "reload").chmod(0o755)
     try:
         targets.edit(site.engine, site.target, "svc", True, json.dumps({"receive": {
-            "fullchain": f"{folder}/full.pem", "key": f"{folder}/key.pem", "reload": "systemctl daemon-reload"}}))
+            "fullchain": f"{folder}/full.pem", "key": f"{folder}/key.pem", "reload": str(tmp_path / "reload")}}))
         text = setup.line(f"127.0.0.1:{state.settings.agent_port}", state.agents.identity().key_pin, site.target,
                           targets.new_code(site.engine, site.target))
         code, said = sh(text=text)
@@ -56,6 +60,9 @@ def test_the_whole_way(port):  # noqa: F811
         journal = sh("journalctl", "-u", "proxykeep-agent.service", "--no-pager")[1]
         assert site.log(delivery).color == "green", journal
         assert sha in journal and "PRIVATE KEY" not in journal
+        while sh("systemctl", "is-active", "proxykeep-agent.service")[1] == "activating\n" and time.monotonic() < end:
+            time.sleep(0.2)
+        os.kill(int(left.read_text()), signal.SIGTERM)      # still there after the run, or this raises
         assert (folder / "key.pem").stat().st_mode & 0o777 == 0o600
     finally:
         shutil.rmtree(DROP_IN, ignore_errors=True)
