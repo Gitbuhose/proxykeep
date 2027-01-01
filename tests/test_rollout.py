@@ -583,7 +583,8 @@ def test_host_left_with_an_nginx_error_is_put_back(site):
     i = killed_at(site, dies)
     host = next(h for h in site.npm.hosts if h["id"] == 3)
     assert host["certificate_id"] == 26 and host["meta"]["nginx_online"] is True
-    assert [r.status for r in all_runs(site)][:2] == ["aborted", "error"]
+    if site.engine.dialect.name == "sqlite":                  # see killed_at
+        assert [r.status for r in all_runs(site)][:2] == ["aborted", "error"]
     assert on(site, 100) == GOOD - {3} and (roll(site, i).status, roll(site, i).error) == ("running", "run")
     site.npm.nginx_fail.clear()
     assert again(site, i).status == "done" and on(site, 100) == GOOD
@@ -675,6 +676,44 @@ def test_stuck_probe_host_holds_up_what_cannot_be_probed(targets, deleted):
     site.npm.put_fail.clear()
     site.kw["probe"].error = None
     assert again(site, i).status == "done" and on(site, new) == {1, 5} and t.sent == ["box"]
+
+
+@pytest.mark.parametrize("probe", ["", "off"])
+def test_probe_host_back_with_an_nginx_error(targets, probe):
+    """The probe failed, and back on the old certificate nginx reports an error: that host is not
+    tried again, and the disabled one and the SSH target wait for a probe - if there is one."""
+    t = targets("box")
+    site = t.site
+    site.npm.hosts = [h for h in site.npm.hosts if h["id"] in (1, 5)]
+    site.npm.hosts[-1]["enabled"] = False
+    site.kw["probe"].error = "timeout"
+    site.npm.on_put = lambda hid, body: site.npm.nginx_fail.update(
+        {(1, 26): "answer"} if body["certificate_id"] == 26 else {})
+    i = go(site)
+    if probe:
+        site.settings = replace(site.settings, npm_tls_probe="off")
+        site.restart()
+        assert site.settings.probe_target is None
+        assert again(site, i).status == "done" and on(site, 26) == {1} and t.sent == ["box"]
+        return
+    for _ in range(2):
+        r = again(site, i)
+        assert (r.status, r.error, r.params) == ("running", "no_probe", {"n": 1})
+        assert on(site, 26) == {1, 5} and t.sent == [] and len(all_runs(site)) == 1
+    site.npm.on_put = None
+    site.npm.nginx_fail.clear()
+    site.npm.hosts[0]["meta"]["nginx_online"] = True          # repaired
+    site.kw["probe"].error = None
+    assert again(site, i).status == "done" and on(site, 26) == set() and t.sent == ["box"]
+
+
+def test_no_probe_at_all(site):
+    """Only disabled hosts from the start: nothing has failed, so they are switched like by a click."""
+    site.npm.hosts = [h for h in site.npm.hosts if h["id"] in (1, 5)]
+    for h in site.npm.hosts:
+        h["enabled"] = False
+    i = go(site)
+    assert roll(site, i).status == "done" and on(site, 26) == set()
 
 
 def test_host_a_process_ended_at_comes_last(site):

@@ -417,9 +417,11 @@ class Roller:
                 runs.release(self._engine, holder)
                 return through, left
             steps = self._steps(r, plan, chosen, own)
-            if through and not any(s.probe for s in steps) and not self._serves(r):
-                runs.release(self._engine, holder)         # the host to probe is stuck: none without it
-                return through, left
+            if self._settings.probe_target is not None and not any(s.probe for s in steps) \
+                    and self._failed(r) and not self._serves(r):
+                # a switch was tried and the host to probe cannot be tried again now: none goes without it
+                runs.release(self._engine, holder)
+                return through or Trouble("no_probe", {"n": len(steps)}), left
             runner = replace(self._tools.runner(), alive=self._alive)
             save(self._engine, r, self._now())             # a stop while NPM was read: Gone, no run
             run_id = runs.start(self._engine, kind=runs.SWITCH, cert_from=r.cert_from, cert_to=r.cert_to,

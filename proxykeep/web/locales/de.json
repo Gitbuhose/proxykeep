@@ -909,6 +909,7 @@
   "rollout.err.upload": "NPM hat das Zertifikat nicht angenommen.",
   "rollout.err.gone": "Zertifikat #{id} ist nicht mehr im NPM, oder ein anderes liegt an seiner Stelle.",
   "rollout.err.elsewhere": "Auf dem alten Zertifikat ist kein Proxy Host mehr und auf dem neuen keiner: Jemand hat sie anders umgestellt.",
+  "rollout.err.no_probe": "{n} Proxy Host(s) warten: Die Hosts, die ProxyKeep per TLS prüfen könnte, sind gescheitert oder melden einen nginx-Fehler, und ohne erfolgreiche Prüfung wird kein Host gewechselt.",
   "rollout.err.no_host": "Keiner der {n} Proxy Host(s) auf dem alten Zertifikat kann das neue bekommen: Es deckt sie nicht ab, oder nginx meldet für sie einen Fehler.",
   "rollout.err.offline": "{n} Proxy Host(s) sind nach einem fehlgeschlagenen oder unterbrochenen Wechsel auf dem neuen Zertifikat hängen geblieben und ließen sich nicht zurückstellen.",
   "rollout.err.run": "Wechsel #{id} ist mit einem Fehler stehen geblieben.",
