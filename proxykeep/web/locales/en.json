@@ -1043,7 +1043,7 @@
   "agents.line.title": "Set-up line",
   "agents.line.shell": "Open a root shell on the target (with sudo: sudo -i). Do not put sudo in front of the line itself: other users of that machine could then read the code.",
   "agents.line.paste": "Paste this line and press Enter (a click selects all of it):",
-  "agents.line.help": "It works for one hour and for this target only. The target needs curl and Python 3.9 or newer (/usr/bin/python3) and must reach the address in the line.",
+  "agents.line.help": "It works for one hour and for this target only. The target needs curl and Python 3.9 or newer (/usr/bin/python3). If it cannot connect: does compose.yaml map the port in the line, and does the firewall let the target through?",
   "agents.line.waiting": "Waiting for the target …",
   "agents.line.over": "The hour is over.",
   "agents.line.look": "Look again",
@@ -1104,5 +1104,9 @@
   "overview.path.targets": "SSH, agent",
   "targets.ssh": "Targets over SSH",
   "targets.ssh_intro": "ProxyKeep connects to the target itself; the receiver there runs as a forced command.",
-  "targets.done.offered": "The certificate is on its way: the agents fetch it within five minutes, SSH targets are served at once."
+  "targets.done.offered": "The certificate is on its way: the agents fetch it within five minutes, SSH targets are served at once.",
+  "agents.withdraw": "Withdraw the waiting certificate",
+  "agents.withdraw_help": "Undoing a switch does not do this by itself. What the target has already fetched stays there.",
+  "agents.done.withdrawn": "Withdrawn; nothing waits for this target any more.",
+  "agents.kind.withdrawn": "withdrawn by hand"
 }

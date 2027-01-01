@@ -58,6 +58,13 @@
   </tbody>
 </table>
 </div>
+{% if deliveries[0].open %}
+<form method="post" action="/agents/{{ row.id }}/withdraw" class="mb-3" id="agent-withdraw">
+  <input type="hidden" name="csrf_token" value="{{ csrf_for('/agents/' ~ row.id ~ '/withdraw') }}">
+  <button class="btn btn-outline-danger btn-sm" type="submit">{{ t('agents.withdraw') }}</button>
+  <span class="small text-body-secondary">{{ t('agents.withdraw_help') }}</span>
+</form>
+{% endif %}
 {% endif %}
 {% if not line %}
 <form method="post" action="/agents/{{ row.id }}/line" autocomplete="off" class="card mb-3" id="agent-line-form">

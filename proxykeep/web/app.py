@@ -1128,7 +1128,7 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
         row = agent_row(target_id)
         if row is None:
             return not_found(request)
-        return agent_view(request, sess, row, notice=done if done in ("saved", "connected") else None)
+        return agent_view(request, sess, row, notice=done if done in ("saved", "connected", "withdrawn") else None)
 
     @app.get("/agents/{target_id}/state")
     def agent_wait(request: Request, target_id: str):
@@ -1174,6 +1174,22 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
         if not form_ok(request, sess, f"/agents/{target_id}/line", data.get("csrf_token", "")):
             return forbidden(request)
         return agent_line(request, sess, row, data.get("address", "")[:300])
+
+    @app.post("/agents/{target_id}/withdraw", response_class=HTMLResponse)
+    def agent_withdraw(request: Request, target_id: str, data: dict = SMALL_FORM):
+        """What waits does not go out any more. Undoing a switch does not do that by itself, as it
+        does not take a certificate back from an SSH target either."""
+        sess = current(request)
+        if sess is None:
+            return redirect("/login")
+        row = agent_row(target_id)
+        if row is None:
+            return not_found(request)
+        if not form_ok(request, sess, f"/agents/{target_id}/withdraw", data.get("csrf_token", "")):
+            return forbidden(request)
+        deliver.close_open(engine, state.agents.vault, row.id, deliver.WITHDRAWN)
+        log.info("what waited for agent target %r withdrawn by %s", row.name, sess[1].name)
+        return redirect(f"/agents/{row.id}?done=withdrawn")
 
     @app.post("/agents/{target_id}/delete", response_class=HTMLResponse)
     def agent_delete(request: Request, target_id: str, data: dict = SMALL_FORM):

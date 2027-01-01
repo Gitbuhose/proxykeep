@@ -148,7 +148,7 @@ the page goes on by itself once the target is connected.
   `docs/design.md`, "Stage 3b"), and reports the answer. Put no password into the command.
 - **Until the target has fetched it**, a certificate waits with its key under `/data/agents`, encrypted so
   that only the token on that target opens it. ProxyKeep forgets it once the target has confirmed it,
-  a newer one replaces it or it expires. After an error the target tries again later by itself.
+  a newer one replaces it, you withdraw it on the page of the target or it expires. After an error the target tries again later by itself.
 - **Changed settings and a new agent version** reach the target when you paste a new line there.
   ProxyKeep never updates the agent by itself and a delivery never carries a command.
 - **On the target:** `proxykeep-agent run` asks at once, `status` shows what is set up, `remove`

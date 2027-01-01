@@ -38,8 +38,8 @@ log = logging.getLogger("proxykeep.agents")
 
 NEW, WAITING, DONE = "new", "waiting", "done"
 OPEN = agent_delivery.c.status.in_((NEW, WAITING))
-NOT_PAIRED, UNWRITABLE, REPLACED, RECONNECTED, REMOVED, EXPIRED, LOST = (
-    "not_paired", "unwritable", "replaced", "reconnected", "removed", "expired", "lost")
+NOT_PAIRED, UNWRITABLE, REPLACED, RECONNECTED, REMOVED, EXPIRED, LOST, WITHDRAWN = (
+    "not_paired", "unwritable", "replaced", "reconnected", "removed", "expired", "lost", "withdrawn")
 # after the first, second, ... time it was handed out: not again before
 AGAIN = (timedelta(minutes=10), timedelta(hours=1), timedelta(hours=6), timedelta(hours=24))
 STALE_NEW = timedelta(minutes=10)
@@ -140,7 +140,7 @@ def _close(engine: Engine, vault: Vault, delivery_id: int, kind: str, now: datet
 
 def close_open(engine: Engine, vault: Vault, target_id: int, kind: str, *, before: int | None = None,
                now: datetime | None = None) -> None:
-    """End what waits for a target (removed, paired anew, or a newer delivery than `before`)."""
+    """End what waits for a target (removed, paired anew, withdrawn, or a newer delivery than `before`)."""
     query = select(agent_delivery.c.id).where(agent_delivery.c.target_id == target_id, OPEN)
     if before is not None:
         query = query.where(agent_delivery.c.id < before)

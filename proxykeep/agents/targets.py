@@ -208,7 +208,8 @@ def pair(engine: Engine, store: str, code: str, token: str, agent: Agent,
                 if fresh:
                     public, wrapped = vaults.new_pair(token, target.id)
                     used |= {"token_sha256": digest, "public_key": public, "wrapped_key": wrapped, "store": store,
-                             "paired_at": now}
+                             "paired_at": now,              # maybe another machine: it has confirmed nothing yet
+                             "last_at": None, "last_not_after": None, "last_sha256": None}
                 # the code again in the condition: another process may have used it meanwhile
                 if not conn.execute(update(agent_target).where(agent_target.c.id == target.id, *mine)
                                     .values(**used)).rowcount:

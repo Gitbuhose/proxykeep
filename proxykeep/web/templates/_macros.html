@@ -151,7 +151,7 @@
 {%- endmacro %}
 
 {% macro delivery_text(d) -%}
-{% if d.kind %}{{ t('agents.kind.' ~ d.kind) if d.kind in ('not_paired', 'unwritable', 'replaced', 'reconnected', 'removed', 'expired', 'lost', 'mismatch', 'unparsed', 'transport') else t('push.kind.' ~ d.kind) }}{% elif d.tries %}{{ t('agents.fetched', at=fmt_dt(d.fetched_at)) }}{% else %}{{ t('agents.waits') }}{% endif %}
+{% if d.kind %}{{ t('agents.kind.' ~ d.kind) if d.kind in ('not_paired', 'unwritable', 'replaced', 'reconnected', 'removed', 'expired', 'lost', 'withdrawn', 'mismatch', 'unparsed', 'transport') else t('push.kind.' ~ d.kind) }}{% elif d.tries %}{{ t('agents.fetched', at=fmt_dt(d.fetched_at)) }}{% else %}{{ t('agents.waits') }}{% endif %}
 {%- endmacro %}
 
 {% macro offer_summary(offered) -%}

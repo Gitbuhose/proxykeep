@@ -1064,10 +1064,13 @@ stays as `receive.conf.prev`. Without settings in ProxyKeep those on the target 
 - Upload, "Send to targets" and orders list agents and SSH targets with a box each. One that
   is not connected cannot be ticked, and a ticked one that is not stops the upload before NPM, like a bad pair.
 - The roll-out of an order puts the certificate ready for connected agents ticked by default, after the
-  first host serves it, and then is through with them: a target that is switched off does not hold it
+  first host serves it, and then is through with them: what waits there is not recalled by undoing the switch or
+  deleting the order's key, as an SSH target keeps what it got; the page of the target has a button that
+  withdraws it. A target that is switched off does not hold it
   open, its page and the overview tell. The key of an order stays for seven days if there is any target.
 - Overview: port closed or off with targets there, a target silent for a day, a delivery that
-  failed, an outdated agent. `proxykeep check` connects to the port and compares its certificate.
+  failed, an outdated agent. `proxykeep check` connects to the port and compares its certificate
+  (only where ProxyKeep runs, so with `docker compose exec`).
 
 **Limits of the port:** bodies up to 8 KiB within 5 s, 64 requests at a time, 32 of them with a slow
 body, 4 in the database, the connection limits of `web/connguard.py` with counters of their own. As on

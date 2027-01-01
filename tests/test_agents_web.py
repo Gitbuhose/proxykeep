@@ -9,6 +9,8 @@ import json
 import logging
 import re
 import secrets
+import socket
+from dataclasses import replace
 from datetime import timedelta
 from html import unescape
 
@@ -209,7 +211,8 @@ def test_edit_and_delete(site):
     assert site.ask("/v1/fetch", {}, tok)[0] == 403 and site.c.get(page).status_code == 404
 
 
-@pytest.mark.parametrize("path", ["/agents/new", "/agents/{id}", "/agents/{id}/line", "/agents/{id}/delete"])
+@pytest.mark.parametrize("path", ["/agents/new", "/agents/{id}", "/agents/{id}/line", "/agents/{id}/delete",
+                                  "/agents/{id}/withdraw"])
 def test_forms_need_sign_in_and_token(site, path):
     target_id, _ = site.add()
     path, before = path.format(id=target_id), site.rows()
@@ -218,7 +221,7 @@ def test_forms_need_sign_in_and_token(site, path):
     assert site.c.post(path, data={"csrf_token": other, "sure": "1"}).status_code == 403
     site.c.cookies.clear()
     assert site.c.post(path, data={"sure": "1"}).headers["location"] == "/login"
-    if not path.endswith(("line", "delete")):
+    if not path.endswith(("line", "delete", "withdraw")):
         assert site.c.get(path).headers["location"] == "/login"
     assert site.c.get(f"/agents/{target_id}/state").status_code == 404
     assert site.rows() == before
@@ -228,7 +231,7 @@ def test_forms_need_sign_in_and_token(site, path):
 def test_unknown_target(site, target_id):
     assert site.c.get(f"/agents/{target_id}").status_code == 404
     assert site.c.get(f"/agents/{target_id}/state").status_code == 404
-    for path in ("", "/line", "/delete"):
+    for path in ("", "/line", "/delete", "/withdraw"):
         assert site.c.post(f"/agents/{target_id}{path}", data={"sure": "1"}).status_code == 404
 
 
@@ -242,7 +245,6 @@ def test_port_switched_off_or_taken(make):
 
 
 def test_port_taken(make):
-    import socket
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         s.listen()
@@ -351,6 +353,30 @@ def test_parcel_that_cannot_be_written(site, monkeypatch, caplog):
     assert "did not arrive" in found(site)
 
 
+def test_withdrawn_before_the_target_asks(site):
+    target_id, tok = site.add()
+    page = f"/agents/{target_id}"
+    assert 'id="agent-withdraw"' not in site.c.get(page).text
+    send(site, [target_id])
+    assert site.post(f"{page}/withdraw", page=page).headers["location"] == f"{page}?done=withdrawn"
+    assert site.ask("/v1/fetch", {"now": True}, tok)[0] == 204 and site.state.agents.vault.parcels() == []
+    assert site.log()[0].kind == "withdrawn" and 'id="agent-withdraw"' not in site.c.get(page).text
+    assert "did not arrive" not in found(site)
+    send(site, [target_id])                                            # sent again on purpose, it goes out
+    site.install(tok)
+
+
+def test_another_machine_has_confirmed_nothing(site):
+    target_id, tok = site.add()
+    send(site, [target_id])
+    site.install(tok)
+    page = f"/agents/{target_id}"
+    site.connect(site.post(f"{page}/line", page=page, address="proxykeep.example.org"))
+    row = site.row()
+    assert (row.last_sha256, row.last_not_after, row.last_at) == (None, None, None)
+    assert site.state.translator.t("en", "targets.last_none") in site.c.get(page).text
+
+
 # --- what the pages tell ---------------------------------------------------------------------------------
 
 def found(site) -> str:
@@ -393,7 +419,7 @@ def test_every_kind_has_its_text(site, lang):
     from proxykeep import sshpush
     en = site.state.translator
     for kind in (deliver.NOT_PAIRED, deliver.UNWRITABLE, deliver.REPLACED, deliver.RECONNECTED, deliver.REMOVED,
-                 deliver.EXPIRED, deliver.LOST, deliver.MISMATCH):
+                 deliver.EXPIRED, deliver.LOST, deliver.WITHDRAWN, deliver.MISMATCH):
         assert en.t(lang, f"agents.kind.{kind}") != f"agents.kind.{kind}", kind
     for line, status in ((b"ok", 0), (b"refused: x", 1), (b"error: x", 1), (b"busy", 3), (b"", 127), (b"?", 9)):
         kind = sshpush.interpret(status, line).kind
@@ -450,7 +476,12 @@ def test_check_command(site, capsys):
     site.set(target_id, seen_at=targets.now_utc(), version="0")
     assert "outdated" in checked(site)["ok", "target"]
     site.state.agents.stop()
-    assert "nothing answers" in checked(site)["fail", "port"]
+    assert "does not run in this container" in checked(site)["info", "port"]
+    with socket.socket() as web:                                       # the web interface is there, the port not
+        web.bind(("127.0.0.1", 0))
+        web.listen()
+        here = replace(site.settings, listen_port=web.getsockname()[1])
+        assert ("fail", "port") in {line[:2] for line in check.lines(here)}
     cli.cmd_check(config.load({"DATA_DIR": site.settings.data_dir, "DNS_PROVIDER": "none", "AGENT_PORT": "0",
                                "DATABASE_URL": site.settings.database_url,
                                **({"DATABASE_PASSWORD": site.settings.database_password}
@@ -469,6 +500,10 @@ def test_check_finds_another_certificate_and_makes_none(site):
 
 
 def test_check_without_a_database(tmp_path):
+    """Before the first start: nothing to say, and no file made."""
+    assert check.lines(config.load({"DATA_DIR": str(tmp_path / "data")})) is None
+    assert check.lines(config.load({"DATA_DIR": str(tmp_path)})) is None and list(tmp_path.iterdir()) == []
+    (tmp_path / "proxykeep.sqlite").touch()
     [(state, name, _)] = check.lines(config.load({"DATA_DIR": str(tmp_path)}))
     assert (state, name) == ("warn", "database")
 

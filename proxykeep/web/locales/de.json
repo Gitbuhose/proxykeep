@@ -1043,7 +1043,7 @@
   "agents.line.title": "Einrichtungszeile",
   "agents.line.shell": "Auf dem Ziel eine Root-Shell öffnen (mit sudo: sudo -i). Nicht sudo vor die Zeile selbst schreiben, sonst könnten andere Benutzer dieses Rechners den Code lesen.",
   "agents.line.paste": "Diese Zeile einfügen und Enter drücken (ein Klick markiert sie ganz):",
-  "agents.line.help": "Sie gilt eine Stunde und nur für dieses Ziel. Das Ziel braucht curl und Python ab 3.9 (/usr/bin/python3) und muss die Adresse in der Zeile erreichen.",
+  "agents.line.help": "Sie gilt eine Stunde und nur für dieses Ziel. Das Ziel braucht curl und Python ab 3.9 (/usr/bin/python3). Wenn es keine Verbindung bekommt: Ist der Port aus der Zeile in compose.yaml freigegeben, und lässt die Firewall das Ziel durch?",
   "agents.line.waiting": "Warte auf das Ziel …",
   "agents.line.over": "Die Stunde ist um.",
   "agents.line.look": "Neu nachsehen",
@@ -1104,5 +1104,9 @@
   "overview.path.targets": "SSH, Agent",
   "targets.ssh": "Ziele über SSH",
   "targets.ssh_intro": "ProxyKeep verbindet sich selbst mit dem Ziel; der Empfänger läuft dort als Forced Command.",
-  "targets.done.offered": "Das Zertifikat ist unterwegs: Agents holen es innerhalb von fünf Minuten ab, SSH-Ziele werden sofort beliefert."
+  "targets.done.offered": "Das Zertifikat ist unterwegs: Agents holen es innerhalb von fünf Minuten ab, SSH-Ziele werden sofort beliefert.",
+  "agents.withdraw": "Wartendes Zertifikat zurückziehen",
+  "agents.withdraw_help": "Das Rückgängigmachen eines Wechsels tut das nicht von selbst. Was das Ziel schon geholt hat, bleibt dort.",
+  "agents.done.withdrawn": "Zurückgezogen, für dieses Ziel wartet nichts mehr.",
+  "agents.kind.withdrawn": "von Hand zurückgezogen"
 }

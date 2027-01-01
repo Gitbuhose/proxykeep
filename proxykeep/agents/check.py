@@ -4,12 +4,15 @@ with the certificate the agents know, and is every target heard of?"""
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
+import os
 import socket
 import ssl
 from datetime import UTC, datetime
 
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.engine import make_url
+from sqlalchemy.exc import ArgumentError, SQLAlchemyError
 
 from proxykeep.acme.keystore import KeyStoreError
 from proxykeep.agents import setup, targets
@@ -22,7 +25,11 @@ Line = tuple[str, str, str]                  # state, name, text
 
 
 def lines(settings: Settings, now: datetime | None = None) -> list[Line] | None:
-    """None if there are no agent targets."""
+    """None if there are no agent targets, as before the first start."""
+    with contextlib.suppress(ArgumentError):                # make_engine says what is wrong with it
+        url = make_url(settings.database_url)
+        if url.get_backend_name() == "sqlite" and not os.path.exists(url.database or ""):
+            return None                                     # connecting would make the file
     engine = make_engine(settings.database_url, settings.database_password)
     try:
         with engine.connect() as conn:
@@ -41,11 +48,18 @@ def lines(settings: Settings, now: datetime | None = None) -> list[Line] | None:
     return out + [_target(r, now) for r in rows]
 
 
+def _answers(host: str, port: int) -> bool:
+    try:
+        socket.create_connection((host, port), timeout=4).close()
+    except OSError:
+        return False
+    return True
+
+
 def _port(settings: Settings) -> Line:
     port = settings.agent_port
-    host = settings.listen_host
-    if host in ("", "0.0.0.0", "::"):        # noqa: S104 - wildcard: ask loopback
-        host = "127.0.0.1"
+    host = {"": "127.0.0.1", "0.0.0.0": "127.0.0.1", "::": "::1"}.get(  # noqa: S104 - wildcard: ask loopback
+        settings.listen_host, settings.listen_host)
     context = ssl.create_default_context()
     context.check_hostname = False
     context.verify_mode = ssl.CERT_NONE      # compared below, as an agent does it
@@ -54,6 +68,8 @@ def _port(settings: Settings) -> Line:
               context.wrap_socket(raw) as tls):
             seen = hashlib.sha256(tls.getpeercert(binary_form=True) or b"").hexdigest()
     except OSError:
+        if not _answers(host, settings.listen_port):
+            return INFO, "port", "not checked: ProxyKeep does not run in this container (use docker compose exec)"
         return FAIL, "port", f"nothing answers on port {port} in the container, see the log of ProxyKeep"
     try:
         known = Vault(settings.data_dir).identity(make=False).sha256

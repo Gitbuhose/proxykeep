@@ -528,7 +528,7 @@ class Roller:
     # --- the targets ----------------------------------------------------------------------
 
     def _open_agents(self, o: Order) -> list[agent_targets.Row]:
-        """Connected, ticked by default, and the certificate neither confirmed nor waiting. One that
+        """Connected, ticked by default, and the certificate neither confirmed, waiting nor withdrawn. One that
         never was connected does not hold the roll-out up."""
         sha = _plain(o.sha256)
         try:
@@ -539,7 +539,8 @@ class Roller:
             latest = deliver.latest(conn)
             return [t for t in agent_targets.all_rows(conn) if t.push_default and t.paired and t.last_sha256 != sha
                     and store in (None, t.store)           # those of another container are its own matter
-                    and not (t.id in latest and latest[t.id].open and latest[t.id].sha256 == sha)]
+                    and not (t.id in latest and latest[t.id].sha256 == sha
+                             and (latest[t.id].open or latest[t.id].kind == deliver.WITHDRAWN))]
 
     def _open_targets(self, o: Order) -> list[sshtargets.Row]:
         """Ticked by default and not known to have this certificate."""
@@ -554,6 +555,13 @@ class Roller:
             o = orders.get(conn, o.id)                     # somebody may have deleted the key meanwhile
         if not o.has_key or (o.key_until is not None and o.key_until <= self._now()):
             return Trouble("key_gone", {"n": len(todo) + len(agents)}, final=FAILED)
+        client = blocked = None
+        try:
+            client = sshpush.load_client_key(self._settings.ssh_key_file) if todo else None
+        except sshpush.ClientKeyError as exc:
+            blocked = exc.code
+            if not agents:
+                return Trouble("ssh_key", {"code": blocked})
         try:
             checked = self._checked(o)
         except Stop as exc:
@@ -562,11 +570,6 @@ class Roller:
         problem = sshpush.limits_problem(payload)
         if problem:
             return _problems([problem])
-        client = blocked = None
-        try:
-            client = sshpush.load_client_key(self._settings.ssh_key_file) if todo else None
-        except sshpush.ClientKeyError as exc:
-            blocked = exc.code
         self._beat()
         save(self._engine, r, self._now())                 # stopped during the switch: the key stays here
         if self._undone(r):

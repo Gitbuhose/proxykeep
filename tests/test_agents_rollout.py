@@ -106,6 +106,17 @@ def test_ssh_target_that_is_off_does_not_hold_up_the_agent(both):
     assert len(both.agents.log()) == 1                                 # neither waiting nor confirmed twice
 
 
+def test_withdrawn_stays_withdrawn(both):
+    both.agents.add("svc")
+    both.answer["box"] = sshpush.Outcome(sshpush.YELLOW, "unreachable")
+    i = go(both.site)
+    [d] = both.agents.log()
+    page = f"/agents/{d.target_id}"
+    both.site.post(f"{page}/withdraw", page=page)
+    both.answer.clear()
+    assert again(both.site, i).status == "done" and [d.kind for d in both.agents.log()] == ["withdrawn"]
+
+
 def test_unusable_ssh_key_does_not_hold_up_the_agent(both):
     both.agents.add("svc")
     both.key.write_bytes(b"nonsense")
