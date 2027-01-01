@@ -1147,12 +1147,8 @@ def test_process_ends_at_a_host_from_another_certificate(site):
         assert [x.status for x in all_runs(site)[1:]] == ["ok", "aborted", "ok"]
 
 
-@pytest.mark.parametrize("deleted", [False, True])
-def test_host_from_another_certificate_that_cannot_be_put_back_is_reported(site, deleted):
-    """It stands on the new certificate with an nginx error: no "done" over a host that is down."""
-    go(site)
-    site.npm.find(7)["meta"] = {"nginx_online": True}
-
+def stick(site) -> None:
+    """Host 7 gets an nginx error with every new certificate, and NPM refuses to put it back."""
     def on_put(hid, body):
         if hid == 7 and body["certificate_id"] == 26:
             site.npm.put_fail[7] = (500, False)
@@ -1160,20 +1156,80 @@ def test_host_from_another_certificate_that_cannot_be_put_back_is_reported(site,
             site.npm.put_fail.pop(7, None)
             site.npm.nginx_fail[(7, body["certificate_id"])] = "answer"
     site.npm.on_put = on_put
+
+
+def mend(site) -> None:
+    site.npm.on_put = None
+    site.npm.put_fail.clear()
+    site.npm.nginx_fail.clear()
+
+
+@pytest.mark.parametrize("deleted", [False, True])
+def test_host_from_another_certificate_that_cannot_be_put_back_is_reported(site, deleted):
+    """It stands on the new certificate with an nginx error: no "done" over a host that is down."""
+    go(site)
+    site.npm.find(7)["meta"] = {"nginx_online": True}
+
+    stick(site)
     i = renew(site, 75).id
     new = site.get(i).npm_cert_id
     assert roll(site, i).error == "run" and on(site, new) == GOOD | {7}
     r = again(site, i)
     assert (r.status, r.error, r.params) == ("running", "offline", {"n": 1})
-    site.npm.on_put = None
-    site.npm.put_fail.clear()
-    site.npm.nginx_fail.clear()
+    mend(site)
     if deleted:                                               # nothing to go back to: a person mends the host
         site.npm.certs = [c for c in site.npm.certs if c["id"] != 26]
         assert again(site, i).error == "offline"
         site.npm.find(7)["meta"] = {"nginx_online": True}
     assert again(site, i).status == "done" and on(site, new) == GOOD | {7}
     assert len(all_runs(site)) == (3 if deleted else 4)
+
+
+def test_host_put_back_with_an_nginx_error_counts_as_left(site):
+    go(site)
+    site.npm.find(7)["meta"] = {"nginx_online": True}
+    stick(site)
+    i = renew(site, 75).id
+    assert roll(site, i).error == "run"
+    mend(site)
+    site.npm.nginx_fail[(7, 26)] = "answer"
+    r = again(site, i)
+    assert (r.status, r.params) == ("done", {"left": 2}) and on(site, 26) == LEFT
+
+
+def test_hosts_of_the_first_certificate_still_wait(site):
+    """Nothing to switch on the other certificate and no host on the new one yet: no end for that."""
+    old = site.get(go(site)).npm_cert_id
+    site.npm.find(7)["meta"] = {"nginx_online": True}
+    stick(site)
+    site.npm.put_fail = {h: (500, False) for h in GOOD}
+    i = renew(site, 75).id
+    new = site.get(i).npm_cert_id
+    assert roll(site, i).error == "run" and on(site, new) == {7}
+    site.npm.on_put = None
+    del site.npm.put_fail[7]
+    site.npm.nginx_fail = {(7, 26): "answer"}
+    r = again(site, i)
+    assert (r.status, r.error) == ("running", "run") and on(site, new) == set() and on(site, old) == GOOD
+    mend(site)
+    r = again(site, i)
+    assert (r.status, r.params) == ("done", {"left": 2}) and on(site, new) == GOOD
+
+
+def test_stuck_host_that_somebody_moved_is_not_put_back(site):
+    """Its last switch to the new certificate counts, whichever certificate it came from."""
+    old = site.get(go(site)).npm_cert_id
+    one = site.npm.find(7)
+    one["meta"] = {"nginx_online": True}
+    stick(site)
+    i = renew(site, 75).id
+    new = site.get(i).npm_cert_id
+    assert again(site, i).error == "offline"
+    mend(site)
+    one["certificate_id"], one["meta"] = old, {"nginx_online": True}
+    before = len(site.npm.puts)
+    assert again(site, i).status == "done"
+    assert [(h, b["certificate_id"]) for h, b in site.npm.puts[before:]] == [(7, new)]
 
 
 def test_host_on_a_certificate_of_its_own_is_left_alone(site):
