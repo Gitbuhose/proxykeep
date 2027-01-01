@@ -274,6 +274,11 @@ def test_identity_is_made_once_and_never_replaced(tmp_path):
     with pytest.raises(KeyStoreError) as exc:
         vault.identity()
     assert exc.value.code == UNREADABLE
+    (tmp_path / "agents" / "identity.pem").rename(tmp_path / "elsewhere.pem")
+    (tmp_path / "agents" / "identity.pem").symlink_to(tmp_path / "elsewhere.pem")
+    with pytest.raises(KeyStoreError) as exc:
+        vault.identity()
+    assert exc.value.code == UNREADABLE and (tmp_path / "agents" / "identity.pem").is_symlink()
 
 
 # --- what waits for whom -------------------------------------------------------------------------------
