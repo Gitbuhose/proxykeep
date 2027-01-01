@@ -12,7 +12,7 @@ from sshhelp import answer_for
 from test_orders import automatic, fetched, main_ends_in, make  # noqa: F401 - make is a fixture
 from test_rollout import GOOD, LEFT, Targets, again, all_runs, go, on, roll
 
-from proxykeep import sshpush
+from proxykeep import sshpush, sshtargets
 from proxykeep.agents import deliver, targets
 from proxykeep.agents.vault import Vault
 from proxykeep.privdir import LOCKED, KeyStoreError
@@ -124,8 +124,12 @@ def test_unusable_ssh_key_does_not_hold_up_the_agent(both):
     assert roll(both.site, i).error == "ssh_key" and len(both.agents.log()) == 1 and both.sent == []
 
 
-def test_parcel_that_cannot_be_written_is_tried_again(auto, monkeypatch):
-    auto.agents.add("svc")
+@pytest.mark.parametrize("ssh", [False, True])
+def test_parcel_that_cannot_be_written_is_tried_again(both, monkeypatch, ssh):
+    auto = both.site
+    if not ssh:
+        sshtargets.remove(auto.engine, 1)
+    both.agents.add("svc")
     real, broken = Vault.put, [True]
 
     def put(self, *args):
@@ -139,7 +143,8 @@ def test_parcel_that_cannot_be_written_is_tried_again(auto, monkeypatch):
     page = auto.c.get(f"/orders/{i}").text
     assert auto.c.app.state.pk.translator.t("en", "rollout.err.agents", n=1) in page
     broken[0] = False
-    assert again(auto, i).status == "done" and [d.open for d in auto.agents.log()] == [True, False]
+    assert again(auto, i).status == "done" and [d.open for d in both.agents.log()] == [True, False]
+    assert both.sent == ["box"] * ssh                                  # once, and it holds nothing up
 
 
 def test_target_of_another_container_is_its_own_matter(auto):
