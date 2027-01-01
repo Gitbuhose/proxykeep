@@ -1232,6 +1232,29 @@ def test_stuck_host_that_somebody_moved_is_not_put_back(site):
     assert [(h, b["certificate_id"]) for h, b in site.npm.puts[before:]] == [(7, new)]
 
 
+def test_probe_host_that_failed_from_two_certificates(targets):
+    """The only host to probe fails, a person moves it to another certificate, and it fails from there
+    too: the disabled host and the SSH target still wait for a probe."""
+    t = targets("box")
+    site = t.site
+    site.npm.hosts = [h for h in site.npm.hosts if h["id"] in (1, 5)]
+    site.npm.hosts[-1]["enabled"] = False
+    old = site.get(go(site)).npm_cert_id
+    t.sent.clear()
+    site.npm.on_put = lambda hid, body: site.npm.nginx_fail.update(
+        {(1, body["certificate_id"]): "answer"} if body["certificate_id"] not in (26, old) else {})
+    i = renew(site, 75).id
+    new = site.get(i).npm_cert_id
+    assert roll(site, i).error == "run"
+    site.npm.find(1).update(certificate_id=26, meta={"nginx_online": True})
+    for _ in range(3):
+        again(site, i)
+        assert on(site, new) == set() and t.sent == []
+    mend(site)
+    site.npm.find(1)["meta"] = {"nginx_online": True}
+    assert again(site, i, 2).status == "done" and on(site, new) == {1, 5} and t.sent == ["box"]
+
+
 def test_host_on_a_certificate_of_its_own_is_left_alone(site):
     first = go(site)
     site.npm.find(1)["certificate_id"] = 28                          # somebody's choice, never rolled out

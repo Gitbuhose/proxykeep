@@ -507,13 +507,15 @@ class Roller:
     def _probe_lost(self, r: Rollout, steps: list[switch.Step]) -> bool:
         """Did a probe fail, or an earlier try at a host that cannot be tried again now (the one to
         probe, as a rule)? Then no host goes without a probe. A failure of hosts that never could be
-        probed says nothing about one: they are simply tried again."""
+        probed says nothing about one: they are simply tried again. Unlike in `_failed`, what happened
+        to a host on its way from another certificate since does not make up for it."""
         with self._engine.connect() as conn:
-            if conn.execute(select(run_host.c.id).where(
-                    run_host.c.cert_from == r.cert_from, run_host.c.cert_to == r.cert_to,
-                    run_host.c.message == "host.msg.probe_failed").limit(1)).first() is not None:
-                return True
-        return not self._failed(r).keys() <= {s.host_id for s in steps}
+            rows = conn.execute(select(run_host).where(
+                run_host.c.cert_from == r.cert_from, run_host.c.cert_to == r.cert_to).order_by(run_host.c.id)).all()
+        last = {x.npm_host_id: x.status for x in rows}
+        again = {s.host_id for s in steps}
+        return any(x.message == "host.msg.probe_failed" for x in rows) or any(
+            status in (runs.PENDING, runs.ERROR) and host not in again for host, status in last.items())
 
     # --- the SSH targets ------------------------------------------------------------------
 
