@@ -31,6 +31,7 @@ from proxykeep.db.tables import agent_delivery, agent_target
 
 MAX_TARGETS = 50
 CODE_HOURS = 1
+SILENT = timedelta(hours=24)                # an agent asks every five minutes; longer than a night off
 SEEN_EVERY = timedelta(seconds=60)          # a sign of life is written at most this often
 CODE_RE = re.compile(r"[A-Za-z0-9_-]{22}")          # token_urlsafe(16)
 TOKEN_RE = re.compile(r"[A-Za-z0-9_-]{43}")         # token_urlsafe(32)
@@ -72,6 +73,10 @@ class Row:
     @property
     def paired(self) -> bool:
         return self.public_key is not None
+
+    def silent(self, now: datetime) -> bool:
+        """Has not asked for so long that somebody should look."""
+        return self.paired and self.seen_at is not None and now - self.seen_at > SILENT
 
 
 def now_utc() -> datetime:
@@ -203,7 +208,8 @@ def pair(engine: Engine, store: str, code: str, token: str, agent: Agent,
                 if fresh:
                     public, wrapped = vaults.new_pair(token, target.id)
                     used |= {"token_sha256": digest, "public_key": public, "wrapped_key": wrapped, "store": store,
-                             "paired_at": now}
+                             "paired_at": now,              # maybe another machine: it has confirmed nothing yet
+                             "last_at": None, "last_not_after": None, "last_sha256": None}
                 # the code again in the condition: another process may have used it meanwhile
                 if not conn.execute(update(agent_target).where(agent_target.c.id == target.id, *mine)
                                     .values(**used)).rowcount:

@@ -11,7 +11,7 @@
   {{ problems(checked.problems) }}
 </div>
 {% endif %}
-{% if not targets %}
+{% if not targets and not agents %}
 <p class="small">{{ t('push.form.no_targets') }} <a href="/targets">{{ t('nav.targets') }}</a></p>
 {% else %}
 <form method="post" action="/targets/push" autocomplete="off" class="card" data-pk-upload
@@ -29,8 +29,8 @@
     </div>
     {% endfor %}
     <div class="small text-danger mb-2" data-pk-pem-msg hidden></div>
-    {{ target_boxes(targets, ticked, key, standalone=True) }}
-    <button class="btn btn-sm btn-primary" type="submit"{% if not key %} disabled{% endif %}>{{ t('push.form.submit') }}</button>
+    {{ target_boxes(targets, agents, ticked, ssh_key, standalone=True) }}
+    <button class="btn btn-sm btn-primary" type="submit"{% if not ssh_key and not agents %} disabled{% endif %}>{{ t('push.form.submit') }}</button>
     <div class="form-text">{{ t('push.form.after') }}</div>
   </div>
 </form>

@@ -24,7 +24,7 @@ import logging
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import Connection, Engine, insert, select, update
+from sqlalchemy import Connection, Engine, func, insert, select, update
 
 from proxykeep import sshpush
 from proxykeep.agents import targets
@@ -38,8 +38,8 @@ log = logging.getLogger("proxykeep.agents")
 
 NEW, WAITING, DONE = "new", "waiting", "done"
 OPEN = agent_delivery.c.status.in_((NEW, WAITING))
-NOT_PAIRED, UNWRITABLE, REPLACED, RECONNECTED, REMOVED, EXPIRED, LOST = (
-    "not_paired", "unwritable", "replaced", "reconnected", "removed", "expired", "lost")
+NOT_PAIRED, UNWRITABLE, REPLACED, RECONNECTED, REMOVED, EXPIRED, LOST, WITHDRAWN = (
+    "not_paired", "unwritable", "replaced", "reconnected", "removed", "expired", "lost", "withdrawn")
 # after the first, second, ... time it was handed out: not again before
 AGAIN = (timedelta(minutes=10), timedelta(hours=1), timedelta(hours=6), timedelta(hours=24))
 STALE_NEW = timedelta(minutes=10)
@@ -95,6 +95,21 @@ def recent(conn: Connection, target_id: int | None = None, limit: int = 20) -> l
     return [_delivery(r) for r in conn.execute(query)]
 
 
+def for_certificate(conn: Connection, sha256: str) -> list[Delivery]:
+    """The newest delivery of this certificate for each target."""
+    newest = select(func.max(agent_delivery.c.id)).where(agent_delivery.c.sha256 == sha256).group_by(
+        agent_delivery.c.target_id)
+    return [_delivery(r) for r in conn.execute(select(agent_delivery).where(agent_delivery.c.id.in_(newest))
+                                               .order_by(agent_delivery.c.target_name))]
+
+
+def latest(conn: Connection) -> dict[int, Delivery]:
+    """The newest delivery of each target."""
+    newest = select(func.max(agent_delivery.c.id)).group_by(agent_delivery.c.target_id)
+    return {r.target_id: _delivery(r) for r in conn.execute(
+        select(agent_delivery).where(agent_delivery.c.id.in_(newest)))}
+
+
 def for_upload(conn: Connection, cert_action_id: int) -> list[Delivery]:
     return [_delivery(r) for r in conn.execute(select(agent_delivery).where(
         agent_delivery.c.cert_action_id == cert_action_id).order_by(agent_delivery.c.id))]
@@ -125,7 +140,7 @@ def _close(engine: Engine, vault: Vault, delivery_id: int, kind: str, now: datet
 
 def close_open(engine: Engine, vault: Vault, target_id: int, kind: str, *, before: int | None = None,
                now: datetime | None = None) -> None:
-    """End what waits for a target (removed, paired anew, or a newer delivery than `before`)."""
+    """End what waits for a target (removed, paired anew, withdrawn, or a newer delivery than `before`)."""
     query = select(agent_delivery.c.id).where(agent_delivery.c.target_id == target_id, OPEN)
     if before is not None:
         query = query.where(agent_delivery.c.id < before)
@@ -219,8 +234,9 @@ def report(engine: Engine, vault: Vault, target: targets.Row, delivery_id: int, 
     with engine.connect() as conn:
         r = conn.execute(select(agent_delivery).where(agent_delivery.c.id == delivery_id,
                                                       agent_delivery.c.target_id == target.id)).first()
-    # replaced while the command ran: what it says about the target still counts
-    if r is None or not r.tries or not (r.status == WAITING or r.kind == REPLACED):
+    # replaced or withdrawn while the command ran: what it says about the target still counts
+    over = r is not None and r.kind in (REPLACED, WITHDRAWN)
+    if r is None or not r.tries or not (r.status == WAITING or over):
         return None
     outcome = sshpush.interpret(exit_status, line)
     if outcome.color == sshpush.GREEN and outcome.sha256 != r.sha256:
@@ -233,9 +249,9 @@ def report(engine: Engine, vault: Vault, target: targets.Row, delivery_id: int, 
     with engine.begin() as conn:
         booked = conn.execute(update(agent_delivery).where(
             agent_delivery.c.id == r.id, agent_delivery.c.status == WAITING).values(**values)).rowcount
-        if green and (booked or r.kind == REPLACED):
+        if green and (booked or over):
             targets.record_answer(conn, target.id, r.id, r.not_after, r.sha256, now)
-    if not booked and r.kind != REPLACED:
+    if not booked and not over:
         return None                                 # ended while this was looked at
     if green:
         _drop(vault, r.id)

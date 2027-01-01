@@ -32,6 +32,8 @@
           <dd class="col-8 text-break">{% if s.ssh[0] %}<span class="font-monospace">{{ t('connection.ssh_ok', fingerprint=s.ssh[0].fingerprint) }}</span>{% elif s.ssh[1] == 'missing' %}{{ t('connection.ssh_off') }}{% else %}<a href="/targets#client-key">{{ t('connection.ssh_bad') }}</a>{% endif %}</dd>
           {% if s.ssh[0] %}<dt class="col-4">{{ t('connection.ssh_source') }}</dt><dd class="col-8 text-break">{{ s.ssh_source or t('connection.not_set') }} <span class="text-body-secondary">(SSH_SOURCE)</span></dd>{% endif %}
         </dl>
+        <h2 class="h6">{{ t('agents.title') }}</h2>
+        <p class="small mb-3" id="connection-agents">{% if not s.agent_port %}{{ t('agents.off_short') }}{% elif s.agents_error %}{{ t('agents.port_error', error=s.agents_error) }}{% elif s.agents_on %}{{ t('agents.port_open', port=s.agent_port) }}{% else %}{{ t('agents.port_closed', port=s.agent_port) }}{% endif %}</p>
         <h2 class="h6">{{ t('connection.acme') }}</h2>
         <p class="small mb-3">{{ s.acme or t('connection.not_set') }} · <a href="/orders/setup">{{ t('orders.setup') }}</a></p>
         <h2 class="h6">{{ t('connection.database') }}</h2>

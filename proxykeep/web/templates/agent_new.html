@@ -1,0 +1,32 @@
+{% extends "base.html" %}
+{% from "_macros.html" import agent_setup_fields, agent_address_field, agent_port_note with context %}
+{% block title %}{{ t('agents.new') }}{% endblock %}
+{% block content %}
+<h1 class="h3 mb-2">{{ t('agents.new') }}</h1>
+<p class="text-body-secondary small mb-3">{{ t('agents.new_intro') }}</p>
+{{ agent_port_note(agent) }}
+{% if problems %}
+<div class="alert alert-danger py-2" role="alert" id="agent-problems">
+  <ul class="mb-0">{% for p in problems %}<li>{{ t(p.key, **field_params(p.params)) }}</li>{% endfor %}</ul>
+</div>
+{% endif %}
+<form method="post" action="/agents/new" autocomplete="off" class="card" id="agent-new" data-pk-agent-form>
+  <input type="hidden" name="csrf_token" value="{{ csrf_for('/agents/new') }}">
+  <div class="card-body">
+    <div class="row g-2 mb-3">
+      <div class="col-md-6">
+        <label class="form-label small mb-1" for="a-name">{{ t('targets.name') }}</label>
+        <input class="form-control form-control-sm" id="a-name" name="name" value="{{ name }}" maxlength="64" required>
+      </div>
+      <div class="col-md-6">{{ agent_address_field(address, agent.port) }}</div>
+    </div>
+    {{ agent_setup_fields(form) }}
+    <div class="form-check mb-3">
+      <input class="form-check-input" type="checkbox" id="a-default" name="push_default" value="1"{% if push_default %} checked{% endif %}>
+      <label class="form-check-label small" for="a-default">{{ t('agents.default_label') }}</label>
+    </div>
+    <button class="btn btn-primary btn-sm" type="submit"{% if not agent.port %} disabled{% endif %}>{{ t('agents.create') }}</button>
+    <a class="btn btn-outline-secondary btn-sm" href="/targets">{{ t('targets.cancel') }}</a>
+  </div>
+</form>
+{% endblock %}

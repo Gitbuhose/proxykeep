@@ -159,3 +159,65 @@
     start();
   }
 })();
+
+// Form of a target with an agent: only the fields of the chosen kind are shown, and a button
+// fills in example paths. Without JavaScript all fields stay visible; the server takes those
+// of the chosen kind.
+(function () {
+  "use strict";
+  function setup(form) {
+    var kinds = form.querySelectorAll('input[name="kind"]');
+    function apply() {
+      var chosen = form.querySelector('input[name="kind"]:checked');
+      form.querySelectorAll("[data-pk-kind]").forEach(function (part) {
+        part.hidden = !!chosen && part.getAttribute("data-pk-kind") !== chosen.value;
+      });
+    }
+    kinds.forEach(function (k) { k.addEventListener("change", apply); });
+    apply();
+    form.querySelectorAll("[data-pk-templates]").forEach(function (bar) {
+      bar.hidden = false;
+      bar.querySelectorAll("button").forEach(function (b) {
+        b.addEventListener("click", function () {
+          ["fullchain", "key", "reload"].forEach(function (name) {
+            form.querySelector('[name="' + name + '"]').value = b.getAttribute("data-pk-" + name);
+          });
+        });
+      });
+    });
+  }
+
+  // The page with a set-up line asks whether the target has used it, and goes on by itself.
+  function wait(box) {
+    var waiting = box.querySelector("[data-pk-agent-waiting]");
+    var over = box.querySelector("[data-pk-agent-over]");
+    waiting.hidden = false;
+    function again() { window.setTimeout(ask, 3000); }
+    function ask() {
+      window.fetch(box.getAttribute("data-pk-agent-wait"), {credentials: "same-origin", cache: "no-store"})
+        .then(function (r) { return r.json(); })
+        .then(function (answer) {
+          if (answer.state === "connected") {
+            window.location.assign(box.getAttribute("data-pk-agent-done"));
+          } else if (answer.state === "waiting") {
+            again();
+          } else {
+            waiting.hidden = true;
+            over.hidden = answer.state !== "over";
+          }
+        })
+        .catch(again);
+    }
+    again();
+  }
+
+  function start() {
+    document.querySelectorAll("form[data-pk-agent-form]").forEach(setup);
+    document.querySelectorAll("[data-pk-agent-wait]").forEach(wait);
+  }
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", start);
+  } else {
+    start();
+  }
+})();

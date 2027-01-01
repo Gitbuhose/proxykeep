@@ -40,7 +40,7 @@ without passphrase, for the container user only:
 ```sh
 ssh-keygen -t ed25519 -N '' -C proxykeep -f secrets/ssh_key
 sudo chown 10001 secrets/ssh_key && chmod 600 secrets/ssh_key
-rm secrets/ssh_key.pub      # ProxyKeep shows the public key on its page "SSH targets"
+rm secrets/ssh_key.pub      # ProxyKeep shows the public key on its page "Targets"
 ```
 
 The ACME secret encrypts the account key and the key of a running order under `/data/acme`.

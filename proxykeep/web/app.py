@@ -27,8 +27,8 @@ from urllib.parse import parse_qsl, urlsplit
 from zoneinfo import ZoneInfo
 
 import httpx
-from fastapi import FastAPI, Form, Request
-from fastapi.responses import HTMLResponse, PlainTextResponse, RedirectResponse, Response
+from fastapi import Depends, FastAPI, Form, Request
+from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from sqlalchemy import Engine
@@ -66,8 +66,10 @@ from proxykeep.acme.keystore import KeyStoreError
 from proxykeep.acme.worker import ABANDONED, Worker, ends_soon, standstill, successor_there
 from proxykeep.acme.worker import missing as acme_missing
 from proxykeep.agents import deliver
+from proxykeep.agents import setup as agent_setup
+from proxykeep.agents import targets as agent_targets
 from proxykeep.agents.server import AgentPort
-from proxykeep.config import EAB_KID_RE, USER_RE, ConfigError, Settings
+from proxykeep.config import EAB_KID_RE, USER_RE, ConfigError, Settings, agent_address_ok
 from proxykeep.db import migrate
 from proxykeep.db.engine import make_engine
 from proxykeep.providers import READ_TIMEOUT, WRITE_TIMEOUT, Check, ProviderError, txt
@@ -98,6 +100,7 @@ UPLOAD_FIELDS = ("csrf_token", "name", "certificate", "chain", "key")
 ID_RE = re.compile(r"[1-9][0-9]{0,9}")
 PUSH_FIELDS = ("csrf_token", "certificate", "chain", "key")
 SSH_BOX_RE = re.compile(r"ssh_([1-9][0-9]{0,8})")
+AGENT_BOX_RE = re.compile(r"agent_([1-9][0-9]{0,8})")
 DATE_PARAMS = {"date", "current", "until"}
 ISO_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}([+-]\d{2}:\d{2})?$")
 
@@ -127,6 +130,36 @@ class State:
     account_work: threading.Lock = field(default_factory=threading.Lock)  # the same for the ACME account
     scan: Callable[[str, int], sshpush.Scanned | None] = sshpush.scan_host_key
     push: Callable[[sshpush.Target, sshpush.ClientKey, Secret], sshpush.Outcome] = sshpush.push
+
+
+@dataclass(frozen=True)
+class Ticked:
+    """The targets ticked in a form."""
+    ssh: frozenset[int] = frozenset()
+    agents: frozenset[int] = frozenset()
+
+    def __bool__(self) -> bool:
+        return bool(self.ssh or self.agents)
+
+
+@dataclass(frozen=True)
+class Plan:
+    """Where a certificate goes besides NPM, with what is needed for it."""
+    ssh: list[sshtargets.Row] = field(default_factory=list)
+    client: sshpush.ClientKey | None = None
+    agents: list[agent_targets.Row] = field(default_factory=list)
+    payload: Secret | None = None
+
+    def __bool__(self) -> bool:
+        return bool(self.ssh or self.agents)
+
+
+async def small_form(request: Request) -> dict[str, str]:
+    """The fields of a form with many of them; each handler cuts what it uses."""
+    return {k: v for k, v in (await request.form()).items() if isinstance(v, str)}
+
+
+SMALL_FORM = Depends(small_form)
 
 
 def static_url(static_dir: Path, name: str) -> str:
@@ -225,7 +258,7 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
         worker=worker, agents=AgentPort(settings, engine), npm_transport=npm_transport, dns_transport=dns_transport,
         acme_transport=acme_transport, txt_transport=txt_transport, scan=scan or sshpush.scan_host_key,
         push=push or sshpush.push)
-    zone = ZoneInfo(settings.tz)
+    zone, agent_version = ZoneInfo(settings.tz), agent_setup.agent_version()
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -359,8 +392,13 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
                 value = value.replace(tzinfo=UTC)
             return value.astimezone(zone).strftime("%d.%m.%Y %H:%M:%S" if lang == "de" else "%Y-%m-%d %H:%M:%S")
 
+        def field_params(params: dict) -> dict:
+            """The name of a field of an agent's set-up (agents/setup.py) in the reader's language."""
+            return {k: t(f"agents.field.{v}") if k == "field" else v for k, v in params.items()}
+
         theme = theme_of(request)
-        base = {"t": t, "lang": lang, "fmt_dt": fmt_dt, "langs": LANGS, "theme": theme, "themes": THEMES,
+        base = {"field_params": field_params, "t": t, "lang": lang, "fmt_dt": fmt_dt, "langs": LANGS,
+                "theme": theme, "themes": THEMES,
                 "dark": theme in DARK, "csrf_for": csrf_for, "version": __version__,
                 "user": sess[1].name if sess else None, "path": request.url.path,
                 "min_password": auth.MIN_PASSWORD, "fmt_date": fmt_date, "fmt_time": fmt_time,
@@ -416,6 +454,7 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
             "transport": [h for h in [transport.certificate_hint(tls_info)] if h] + transport.hints(settings),
             "ssh_key_file": settings.ssh_key_file, "ssh": client_key(), "ssh_source": settings.ssh_source,
             "acme": ca_name(settings.acme_directory) if settings.acme_directory else None,
+            "agent_port": settings.agent_port, "agents_on": state.agents.running, "agents_error": state.agents.error,
         }
 
     def client_key() -> tuple[sshpush.ClientKey | None, str | None]:
@@ -457,11 +496,13 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
             return redirect("/login" if has_account() else "/setup")
         inv = load()
         cmp = cached_comparison(inv)
-        found = (run_findings() + action_findings() + order_findings(inv) + inventory.findings(inv, cmp)
+        found = (run_findings() + action_findings() + agent_findings() + order_findings(inv)
+                 + inventory.findings(inv, cmp)
                  + transport_findings())
         with engine.connect() as conn:
-            targets = sshtargets.all_rows(conn)
-        return render(request, "overview.html", {"inv": inv, "cmp": cmp, "findings": found, "targets": targets,
+            targets, agents = sshtargets.all_rows(conn), agent_targets.all_rows(conn)
+        return render(request, "overview.html", {"inv": inv, "cmp": cmp, "findings": found,
+                                                 "targets": [*targets, *agents], "agents": agents,
                                                  "dns_provider": settings.dns_provider,
                                                  "domains": settings.domains,
                                                  "rewrite_target": settings.rewrite_target}, sess=sess)
@@ -569,26 +610,26 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
 
     def certificates_view(request: Request, sess, *, action=None, form: dict | None = None,
                           checked: upload.Checked | None = None, error: str | None = None,
-                          ticked: set[int] | None = None, status: int = 200) -> HTMLResponse:
+                          ticked: Ticked | None = None, status: int = 200) -> HTMLResponse:
         inv = load(with_dns=False)
         deletable = {cid: upload.delete_problem(v, inv.main_cert_id) is None for cid, v in inv.certs.items()}
-        targets, key = ssh_form_state()
-        pushed = None
+        pushed, offered = None, []
         if action is not None and getattr(action, "kind", None) == certactions.UPLOAD:
             sshdeliver.close_stale(engine)
             with engine.connect() as conn:
                 pushed = sshdeliver.for_upload(conn, action.id)
+                offered = deliver.for_upload(conn, action.id)
         return render(request, "certificates.html", {
             "inv": inv, "deletable": deletable, "action": action, "form": form or {}, "checked": checked,
-            "error": error, "open_upload": form is not None, "targets": targets, "ssh_key": key, "pushed": pushed,
-            "ticked": ticked if ticked is not None else {r.id for r in targets if r.push_default}},
+            "error": error, "open_upload": form is not None, "pushed": pushed, "offered": offered,
+            **boxes(ticked)},
             sess=sess, status=status)
 
     async def read_upload_form(request: Request, fields: tuple[str, ...] = UPLOAD_FIELDS) -> dict[str, str] | Response:
         """A form with a private key (upload, push to SSH targets), read by hand instead of
         through Form(): only URL-encoded bodies (Starlette may write multipart file parts to a
         temporary file), at most UPLOAD_MAX_BODY bytes, parsed in memory, each field once.
-        Besides `fields`, boxes `ssh_<target id>` for SSH targets."""
+        Besides `fields`, boxes `ssh_<target id>` and `agent_<target id>`."""
         lang = lang_of(request)
         ctype = (request.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
         if ctype != "application/x-www-form-urlencoded":
@@ -607,11 +648,11 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
                 return too_big
         try:
             pairs = parse_qsl(bytes(body).decode("utf-8"), keep_blank_values=True, strict_parsing=False,
-                              max_num_fields=len(fields) + sshtargets.MAX_TARGETS + 1)
+                              max_num_fields=len(fields) + sshtargets.MAX_TARGETS + agent_targets.MAX_TARGETS + 1)
         except (UnicodeDecodeError, ValueError):
             pairs = None
         names = [k for k, _ in pairs] if pairs is not None else []
-        extra = {n for n in names if SSH_BOX_RE.fullmatch(n)}       # at most MAX_TARGETS by max_num_fields
+        extra = {n for n in names if SSH_BOX_RE.fullmatch(n) or AGENT_BOX_RE.fullmatch(n)}   # see max_num_fields
         if pairs is None or len(set(names)) != len(names) or set(names) - set(fields) - extra:
             return PlainTextResponse(state.translator.t(lang, "error.invalid_form"), status_code=400)
         return dict(pairs)
@@ -649,7 +690,7 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
         ticked = ticked_ids(data)
         checked = upload.check(data.get("name", ""), data.get("certificate", ""), data.get("chain", ""), key,
                                state.trust, inv)
-        targets, client, payload = ssh_plan(checked, ticked)
+        plan = send_plan(checked, ticked)
         if not checked.ok:
             return certificates_view(request, sess, form=form, checked=checked, ticked=ticked, status=400)
         result = upload.run(engine, open_npm, checked, sess[1].name, known=set(inv.certs))
@@ -658,8 +699,7 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
                 action = certactions.get(conn, result.action_id)
             return certificates_view(request, sess, form=form, checked=checked, action=action, ticked=ticked,
                                      status=502)
-        if targets:
-            launch_push(checked, targets, client, payload, sess[1].name, cert_action_id=result.action_id)
+        send(checked, plan, sess[1].name, cert_action_id=result.action_id)
         if inv.main_cert_id is not None:
             return redirect(f"/switch?from={inv.main_cert_id}&to={result.npm_id}&upload={result.action_id}")
         return redirect(f"/certificates?action={result.action_id}")
@@ -926,23 +966,25 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
         with engine.connect() as conn:
             rows = sshtargets.all_rows(conn)
             pushes = sshdeliver.recent(conn)
+            agents, latest = agent_targets.all_rows(conn), deliver.latest(conn)
         key, key_error = client_key()
         main = None
-        if rows and settings.npm_configured:
+        if (rows or agents) and settings.npm_configured:
             inv = load(with_dns=False)
             main = inv.main_cert if inv.npm_ok else None
         return render(request, "targets.html", {"pushes": pushes, "main": main,
             "rows": rows, "form": form or sshtargets.Form(), "checked": checked, "error": error, "notice": notice,
             "key": key, "key_error": key_error, "key_file": settings.ssh_key_file,
             "source": settings.ssh_source, "max_receiver": sshsetup.MAX_RECEIVER,
-            "max_targets": sshtargets.MAX_TARGETS}, sess=sess, status=status)
+            "max_targets": sshtargets.MAX_TARGETS, "agents": agents, "latest": latest, "agent": agent_state(),
+            }, sess=sess, status=status)
 
     @app.get("/targets", response_class=HTMLResponse)
     def targets_page(request: Request, done: str = ""):
         sess = current(request)
         if sess is None:
             return redirect("/login")
-        notice = done if done in ("added", "saved", "removed") else None
+        notice = done if done in ("added", "saved", "removed", "offered") else None
         return targets_view(request, sess, notice=notice)
 
     @app.post("/targets/new", response_class=HTMLResponse)
@@ -989,43 +1031,280 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
                  f"{checked.username}@{checked.host}:{checked.port}", checked.fingerprint)
         return redirect("/targets?done=added")
 
-    # --- pushing to SSH targets (stage 3b) --------------------------------------------------
+    # --- agent targets (stage 3d) -------------------------------------------------------------
 
-    def ssh_form_state() -> tuple[list[sshtargets.Row], sshpush.ClientKey | None]:
+    def agent_state() -> dict:
+        """What the pages say about the port and the program."""
+        return {"port": settings.agent_port, "error": state.agents.error, "version": agent_version}
+
+    def agent_address(request: Request) -> str:
+        """A proposal how targets reach ProxyKeep: as set, else the name in the browser's address."""
+        if settings.agent_address:
+            return agent_setup.address(settings.agent_address, settings.agent_port)
+        host = next(iter(own_names(request)), "")
+        host = f"[{host}]" if ":" in host else host
+        return f"{host}:{settings.agent_port}" if agent_address_ok(host) else ""
+
+    def agent_form(data) -> agent_setup.Form:
+        return agent_setup.Form(
+            agent_setup.COMMAND if data.get("kind") == agent_setup.COMMAND else agent_setup.RECEIVE,
+            str(data.get("command", ""))[:5000],
+            {k: str(data.get(k, ""))[:5000] for k in agent_setup.FIELDS})
+
+    def agent_view(request: Request, sess, row: agent_targets.Row, *, status: int = 200, **ctx) -> HTMLResponse:
         with engine.connect() as conn:
-            rows = sshtargets.all_rows(conn)
-        return rows, (client_key()[0] if rows else None)
+            log_rows = deliver.recent(conn, row.id, 10)
+        return render(request, "agent_edit.html", {
+            "row": row, "problems": [], "name": row.name, "push_default": row.push_default,
+            "form": agent_setup.form_of(row.setup), "address": agent_address(request), "deliveries": log_rows,
+            "agent": agent_state(), "line": None, "silent": row.silent(datetime.now(UTC)),
+            **ctx}, sess=sess, status=status)
 
-    def ticked_ids(data: dict[str, str]) -> set[int]:
-        """The boxes `ssh_<id>` of a form (popped from `data`)."""
-        out = set()
-        for name in [n for n in data if SSH_BOX_RE.fullmatch(n)]:
-            if data.pop(name) == "1":
-                out.add(int(SSH_BOX_RE.fullmatch(name).group(1)))
-        return out
+    def agent_row(target_id: str) -> agent_targets.Row | None:
+        with engine.connect() as conn:
+            return agent_targets.get(conn, as_id(target_id)) if id_text(target_id) else None
 
-    def ssh_plan(checked: upload.Checked, ticked: set[int]):
-        """The targets to push to, the client key and the bundle; problems go into
+    def agent_line(request: Request, sess, row: agent_targets.Row, address: str) -> HTMLResponse:
+        """A new one-time code, shown once: only its digest is kept."""
+        where = agent_setup.address(address, settings.agent_port)
+        if where is None:
+            return agent_view(request, sess, row, status=400, address=address,
+                              problems=[certcheck.Problem("agents.err.address")])
+        if not state.agents.start_if_needed():
+            return agent_view(request, sess, row, status=503, address=address,
+                              problems=[certcheck.Problem("agents.err.port")])
+        code = agent_targets.new_code(engine, row.id)
+        if code is None:
+            return not_found(request)
+        line = agent_setup.line(where, state.agents.identity().key_pin, row.id, code)
+        log.info("set-up line for agent target %r made by %s", row.name, sess[1].name)
+        return agent_view(request, sess, agent_row(str(row.id)), address=where, line=line)
+
+    def agent_new_view(request: Request, sess, *, status: int = 200, **ctx) -> HTMLResponse:
+        return render(request, "agent_new.html", {
+            "problems": [], "name": "", "push_default": True, "form": agent_setup.Form(), "agent": agent_state(),
+            "address": agent_address(request), **ctx}, sess=sess, status=status)
+
+    @app.get("/agents/new", response_class=HTMLResponse)
+    def agent_new(request: Request):
+        sess = current(request)
+        if sess is None:
+            return redirect("/login")
+        return agent_new_view(request, sess)
+
+    @app.post("/agents/new", response_class=HTMLResponse)
+    def agent_create(request: Request, data: dict = SMALL_FORM):
+        sess = current(request)
+        if sess is None:
+            return redirect("/login")
+        if not form_ok(request, sess, "/agents/new", data.get("csrf_token", "")):
+            return forbidden(request)
+        form, address = agent_form(data), data.get("address", "")[:300]
+        with engine.connect() as conn:
+            name, problems = agent_targets.check_name(data.get("name", "")[:300], conn)
+            count = len(agent_targets.all_rows(conn))
+        text, more = agent_setup.check(form)
+        problems += more
+        if agent_setup.address(address, settings.agent_port) is None:
+            problems.append(certcheck.Problem("agents.err.address"))
+        if count >= agent_targets.MAX_TARGETS:
+            problems.append(certcheck.Problem("targets.err.many", {"max": agent_targets.MAX_TARGETS}))
+        default, new_id = data.get("push_default") == "1", None
+        if not problems:
+            new_id = agent_targets.add(engine, name, default, text)
+            if new_id is None:
+                problems = [certcheck.Problem("targets.err.name_taken", {"name": name})]
+        if problems:
+            return agent_new_view(request, sess, status=400, problems=problems, name=data.get("name", "")[:300],
+                                  form=form, push_default=default, address=address)
+        log.info("agent target %r added by %s", name, sess[1].name)
+        return agent_line(request, sess, agent_row(str(new_id)), address)
+
+    @app.get("/agents/{target_id}", response_class=HTMLResponse)
+    def agent_get(request: Request, target_id: str, done: str = ""):
+        sess = current(request)
+        if sess is None:
+            return redirect("/login")
+        row = agent_row(target_id)
+        if row is None:
+            return not_found(request)
+        return agent_view(request, sess, row, notice=done if done in ("saved", "connected", "withdrawn") else None)
+
+    @app.get("/agents/{target_id}/state")
+    def agent_wait(request: Request, target_id: str):
+        """For the page that shows a set-up line: has the code been used?"""
+        sess = current(request)
+        row = agent_row(target_id) if sess is not None else None
+        if row is None:
+            return JSONResponse({"state": "gone"}, status_code=404)
+        if row.code_until is None:
+            return JSONResponse({"state": "connected"})
+        return JSONResponse({"state": "waiting" if row.code_until > datetime.now(UTC) else "over"})
+
+    @app.post("/agents/{target_id}", response_class=HTMLResponse)
+    def agent_save(request: Request, target_id: str, data: dict = SMALL_FORM):
+        sess = current(request)
+        if sess is None:
+            return redirect("/login")
+        row = agent_row(target_id)
+        if row is None:
+            return not_found(request)
+        if not form_ok(request, sess, f"/agents/{target_id}", data.get("csrf_token", "")):
+            return forbidden(request)
+        form, default = agent_form(data), data.get("push_default") == "1"
+        with engine.connect() as conn:
+            name, problems = agent_targets.check_name(data.get("name", "")[:300], conn, own_id=row.id)
+        text, more = agent_setup.check(form)
+        problems += more
+        if not problems and not agent_targets.edit(engine, row.id, name, default, text):
+            problems = [certcheck.Problem("targets.err.name_taken", {"name": name})]
+        if problems:
+            return agent_view(request, sess, row, status=400, problems=problems, name=data.get("name", "")[:300],
+                              form=form, push_default=default)
+        return redirect(f"/agents/{row.id}?done=saved")
+
+    @app.post("/agents/{target_id}/line", response_class=HTMLResponse)
+    def agent_line_post(request: Request, target_id: str, data: dict = SMALL_FORM):
+        sess = current(request)
+        if sess is None:
+            return redirect("/login")
+        row = agent_row(target_id)
+        if row is None:
+            return not_found(request)
+        if not form_ok(request, sess, f"/agents/{target_id}/line", data.get("csrf_token", "")):
+            return forbidden(request)
+        return agent_line(request, sess, row, data.get("address", "")[:300])
+
+    @app.post("/agents/{target_id}/withdraw", response_class=HTMLResponse)
+    def agent_withdraw(request: Request, target_id: str, data: dict = SMALL_FORM):
+        """What waits does not go out any more. Undoing a switch does not do that by itself, as it
+        does not take a certificate back from an SSH target either."""
+        sess = current(request)
+        if sess is None:
+            return redirect("/login")
+        row = agent_row(target_id)
+        if row is None:
+            return not_found(request)
+        if not form_ok(request, sess, f"/agents/{target_id}/withdraw", data.get("csrf_token", "")):
+            return forbidden(request)
+        deliver.close_open(engine, state.agents.vault, row.id, deliver.WITHDRAWN)
+        log.info("what waited for agent target %r withdrawn by %s", row.name, sess[1].name)
+        return redirect(f"/agents/{row.id}?done=withdrawn")
+
+    @app.post("/agents/{target_id}/delete", response_class=HTMLResponse)
+    def agent_delete(request: Request, target_id: str, data: dict = SMALL_FORM):
+        sess = current(request)
+        if sess is None:
+            return redirect("/login")
+        row = agent_row(target_id)
+        if row is None:
+            return not_found(request)
+        if not form_ok(request, sess, f"/agents/{target_id}/delete", data.get("csrf_token", "")):
+            return forbidden(request)
+        if data.get("sure") != "1":
+            return agent_view(request, sess, row, status=400, delete_error=True)
+        if agent_targets.remove(engine, row.id):
+            deliver.close_open(engine, state.agents.vault, row.id, deliver.REMOVED)
+            log.info("agent target %r removed by %s", row.name, sess[1].name)
+        return redirect("/targets?done=removed")
+
+    def agent_findings() -> list[inventory.Finding]:
+        with engine.connect() as conn:
+            rows, latest = agent_targets.all_rows(conn), deliver.latest(conn)
+        if not rows:
+            return []
+        found, at = [], datetime.now(UTC)
+        if not state.agents.running:
+            found.append(inventory.Finding("warn", "agent_port" if settings.agent_port else "agent_off", {},
+                                           "/targets#agents"))
+        for r in rows:
+            d, link = latest.get(r.id), f"/agents/{r.id}"
+            if r.silent(at):
+                found.append(inventory.Finding("warn", "agent_silent", {"name": r.name, "date": r.seen_at}, link))
+            elif d is not None and d.color in (sshpush.RED, sshpush.YELLOW) and (d.open or d.kind in (
+                    deliver.EXPIRED, deliver.UNWRITABLE, deliver.LOST)):
+                found.append(inventory.Finding("warn", "agent_trouble", {"name": r.name}, link))
+            if r.paired and r.version and r.version != agent_version:
+                found.append(inventory.Finding("info", "agent_old", {"name": r.name}, link))
+        return found
+
+    # --- pushing to targets (stages 3b and 3d) ------------------------------------------------
+
+    def boxes(ticked: Ticked | None) -> dict:
+        """What the macro target_boxes shows. Without `ticked`: as set for each target, but an agent
+        target only once it is connected."""
+        with engine.connect() as conn:
+            rows, agents = sshtargets.all_rows(conn), agent_targets.all_rows(conn)
+        if ticked is None:
+            ticked = Ticked(frozenset(r.id for r in rows if r.push_default),
+                            frozenset(r.id for r in agents if r.push_default and r.paired))
+        return {"targets": rows, "ssh_key": client_key()[0] if rows else None, "agents": agents, "ticked": ticked}
+
+    def keys_wanted() -> bool:
+        """Is there a target that an ordered certificate could be sent to once more?"""
+        have = boxes(None)
+        return have["ssh_key"] is not None or bool(have["agents"])
+
+    def ticked_ids(data: dict[str, str]) -> Ticked:
+        """The boxes `ssh_<id>` and `agent_<id>` of a form (popped from `data`)."""
+        def take(pattern: re.Pattern) -> frozenset[int]:
+            names = [n for n in data if pattern.fullmatch(n)]
+            return frozenset([int(pattern.fullmatch(n).group(1)) for n in names if data.pop(n) == "1"])
+        return Ticked(take(SSH_BOX_RE), take(AGENT_BOX_RE))
+
+    def send_plan(checked: upload.Checked, ticked: Ticked) -> Plan:
+        """The targets, the client key for SSH and the bundle; problems go into
         `checked.problems` (so nothing is sent and nothing uploaded)."""
         if not ticked:
-            return [], None, None
+            return Plan()
         with engine.connect() as conn:
-            rows = [r for r in sshtargets.all_rows(conn) if r.id in ticked]
-        if len(rows) != len(ticked):
+            rows = [r for r in sshtargets.all_rows(conn) if r.id in ticked.ssh]
+            agents = [r for r in agent_targets.all_rows(conn) if r.id in ticked.agents]
+        if len(rows) != len(ticked.ssh) or len(agents) != len(ticked.agents):
             checked.problems.append(certcheck.Problem("ssh_gone"))
-            return [], None, None
-        key, code = client_key()
-        if key is None:
-            checked.problems.append(certcheck.Problem("ssh_no_key", {"code": code}))
-            return [], None, None
+            return Plan()
+        key = None
+        if rows:
+            key, code = client_key()
+            if key is None:
+                checked.problems.append(certcheck.Problem("ssh_no_key", {"code": code}))
+                return Plan()
+        waits = [r.name for r in agents if not r.paired]
+        if waits:
+            checked.problems.append(certcheck.Problem("agent_not_paired", {"names": ", ".join(waits)}))
+            return Plan()
         if not checked.ok or checked.key is None:
-            return [], None, None
+            return Plan()
         payload = sshpush.bundle(checked.certificate_pem, checked.chain_pem, checked.key)
         problem = sshpush.limits_problem(payload)
         if problem:
             checked.problems.append(problem)
-            return [], None, None
-        return rows, key, payload
+            return Plan()
+        return Plan(rows, key, agents, payload)
+
+    def send(checked: upload.Checked, plan: Plan, actor: str, cert_action_id: int | None) -> tuple[int | None, bool]:
+        """Push to the SSH targets in the background and let the agents fetch theirs: (id of the
+        push, whether everything could be started). Must not raise, see launch_push."""
+        push_id, good = None, True
+        if plan.ssh:
+            push_id = launch_push(checked, plan.ssh, plan.client, plan.payload, actor, cert_action_id)
+            good = push_id is not None
+        if plan.agents:
+            try:
+                deliver.offer(engine, state.agents.vault, plan.agents, plan.payload, name=checked.name,
+                              sha256=checked.info.sha256.replace(":", "").lower(), not_after=checked.info.not_after,
+                              actor=actor, cert_action_id=cert_action_id)
+                with engine.connect() as conn:
+                    latest = deliver.latest(conn)
+                bad = [t.name for t in plan.agents if t.id in latest and latest[t.id].kind == deliver.UNWRITABLE]
+                log.info("%r waits for %d agent(s), by %s", checked.name, len(plan.agents) - len(bad), actor)
+                if bad:
+                    log.error("%r could not be stored for the agents of %s", checked.name, ", ".join(map(repr, bad)))
+                    good = False
+            except Exception:  # noqa: BLE001 - never the key in a message
+                log.exception("%r could not be put ready for the agents", checked.name)
+                good = False
+        return push_id, good
 
     def launch_push(checked: upload.Checked, targets: list[sshtargets.Row], client: sshpush.ClientKey,
                     payload: Secret, actor: str, cert_action_id: int | None) -> int | None:
@@ -1049,20 +1328,18 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
 
     def push_form_view(request: Request, sess, *, form: dict | None = None, checked=None, ticked=None,
                        error: str | None = None, status: int = 200) -> HTMLResponse:
-        targets, key = ssh_form_state()
-        _key, key_error = client_key()
-        return render(request, "target_push.html", {
-            "targets": targets, "key": key, "key_error": key_error, "form": form or {}, "checked": checked,
-            "error": error, "ticked": ticked if ticked is not None else {r.id for r in targets if r.push_default}},
+        return render(request, "target_push.html", {"form": form or {}, "checked": checked, "error": error,
+                                                    **boxes(ticked)},
             sess=sess, status=status)
 
     @app.get("/targets/push", response_class=HTMLResponse)
-    def push_form(request: Request, target: str = ""):
+    def push_form(request: Request, target: str = "", agent: str = ""):
         sess = current(request)
         if sess is None:
             return redirect("/login")
-        one = as_id(target)
-        return push_form_view(request, sess, ticked={one} if one else None)
+        one, other = as_id(target), as_id(agent)
+        ticked = Ticked(frozenset([one] if one else []), frozenset([other] if other else []))
+        return push_form_view(request, sess, ticked=ticked or None)
 
     @app.post("/targets/push", response_class=HTMLResponse)
     async def push_post(request: Request):
@@ -1086,13 +1363,13 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
         checked = upload.check("", data.get("certificate", ""), data.get("chain", ""), key, state.trust)
         if not ticked:
             checked.problems.append(certcheck.Problem("ssh_none"))
-        targets, client, payload = ssh_plan(checked, ticked)
+        plan = send_plan(checked, ticked)
         if not checked.ok:
             return push_form_view(request, sess, form=form, checked=checked, ticked=ticked, status=400)
-        push_id = launch_push(checked, targets, client, payload, sess[1].name, cert_action_id=None)
-        if push_id is None:
+        push_id, good = send(checked, plan, sess[1].name, cert_action_id=None)
+        if not good:
             return push_form_view(request, sess, form=form, ticked=ticked, error="push.err.start", status=500)
-        return redirect(f"/pushes/{push_id}")
+        return redirect("/targets?done=offered" if plan.agents else f"/pushes/{push_id}")
 
     @app.get("/pushes/{push_id}", response_class=HTMLResponse)
     def push_page(request: Request, push_id: str):
@@ -1404,9 +1681,10 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
         return keystore.key_pem(acme_store(settings).order(str(order.id)))
 
     def order_view(request: Request, sess, order: acme_orders.Order, *, checked: upload.Checked | None = None,
-                   error: str | None = None, name: str | None = None, ticked: set[int] | None = None,
+                   error: str | None = None, name: str | None = None, ticked: Ticked | None = None,
                    status: int = 200) -> HTMLResponse:
         info = longer = action = pushed = None
+        offered: list[deliver.Delivery] = []
         main_ends, rolls = None, False
         elsewhere, clicked = False, checked is not None
         if settings.acme_configured:
@@ -1414,7 +1692,6 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
                 elsewhere = order.store != acme_store(settings).store_id()
             except KeyStoreError as exc:
                 error = error or f"order.key.{exc.code}"
-        targets, key = ssh_form_state()
         with engine.connect() as conn:
             roll = rollout.get(conn, order.id)
             rolled = runs.rolled_out(conn, roll.cert_to) if roll is not None and roll.cert_to else []
@@ -1445,16 +1722,18 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
         if roll is not None and roll.push_id is not None and pushed is None:    # it was in NPM already
             with engine.connect() as conn:
                 pushed = sshdeliver.get(conn, roll.push_id)
+        if order.sha256:
+            with engine.connect() as conn:
+                offered = deliver.for_certificate(conn, order.sha256.replace(":", "").lower())
         return render(request, "order.html", {
             "o": order, "info": info, "longer": longer, "main_ends": main_ends, "checked": checked, "error": error,
             "elsewhere": elsewhere, "clicked": clicked, "action": action, "pushed": pushed,
-            "targets": targets, "ssh_key": key, "ca": ca_name(order.directory),
+            "offered": offered, "ca": ca_name(order.directory),
             "name": name if name is not None else (upload.default_name(info) if info else ""),
             "wait": settings.acme_dns_wait, "can": order_can(order), "key_left": order.key_left(state.worker.now()),
             "replaced": settings.acme_renew_days > 0 and set(order.names) >= set(settings.acme_names),
             "over": order.not_after is not None and order.not_after <= datetime.now(UTC),
-            "roll": roll, "rolled": rolled, "rolls": rolls, "renew_days": settings.acme_renew_days,
-            "ticked": ticked if ticked is not None else {r.id for r in targets if r.push_default}},
+            "roll": roll, "rolled": rolled, "rolls": rolls, "renew_days": settings.acme_renew_days, **boxes(ticked)},
             sess=sess, status=status)
 
     @app.get("/orders/{order_id}", response_class=HTMLResponse)
@@ -1570,22 +1849,22 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
             checked = upload.check(name, order.certificate, "", key, state.trust)
             if not ticked:
                 checked.problems.append(certcheck.Problem("ssh_none"))
-            targets, client, payload = ssh_plan(checked, ticked)
+            plan = send_plan(checked, ticked)
             if not checked.ok:
                 return order_view(request, sess, order, checked=checked, ticked=ticked, status=400)
-            push_id = launch_push(checked, targets, client, payload, sess[1].name, cert_action_id=order.cert_action_id)
+            push_id, _good = send(checked, plan, sess[1].name, cert_action_id=order.cert_action_id)
             return redirect(f"/pushes/{push_id}" if push_id is not None else f"/orders/{order.id}")
         inv = load(with_dns=False)
         if not inv.npm_ok:
             return order_view(request, sess, order, error="upload.err.npm", name=name, ticked=ticked, status=502)
         checked = upload.check(name, order.certificate, "", key, state.trust, inv)
-        targets, client, payload = ssh_plan(checked, ticked)
+        plan = send_plan(checked, ticked)
         if not checked.ok:
             return order_view(request, sess, order, checked=checked, name=name, ticked=ticked, status=400)
         try:                                             # the second click of a double click ends here
             order, npm_id, result = rollout.into_npm(engine, order, checked, inv, open_npm=open_npm,
                                              actor=sess[1].name, now=state.worker.now,
-                                             keep_key=ssh_form_state()[1] is not None)   # to push once more
+                                             keep_key=keys_wanted())             # to send once more
         except acme_orders.Gone:
             return redirect(f"/orders/{order.id}")
         if result is not None and not result.ok:
@@ -1594,8 +1873,7 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
             return order_view(request, sess, order, error=action.message if action else "upload.msg.refused",
                               name=name, ticked=ticked, status=502)
         action_id = result.action_id if result is not None else None
-        if targets:                                      # on to the SSH targets and to the switch
-            launch_push(checked, targets, client, payload, sess[1].name, cert_action_id=action_id)
+        send(checked, plan, sess[1].name, cert_action_id=action_id)          # and on to the switch
         state.worker.wake()
         main = inventory.to_renew(inv, settings.acme_names) or inv.main_cert
         if main is not None:
@@ -1739,9 +2017,10 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
         with engine.connect() as conn:
             busy = runs.lock_busy(conn)
             pushed = sshdeliver.for_upload(conn, action.id) if action is not None else None
+            offered = deliver.for_upload(conn, action.id) if action is not None else []
         return render(request, "switch.html", {
             "inv": inv, "plan": plan, "from_id": from_id, "to_id": to_id, "busy": busy, "error": error,
-            "chosen": chosen, "probe": settings.probe_target, "uploaded": action, "pushed": pushed},
+            "chosen": chosen, "probe": settings.probe_target, "uploaded": action, "pushed": pushed, "offered": offered},
             sess=sess, status=status)
 
     @app.get("/switch", response_class=HTMLResponse)

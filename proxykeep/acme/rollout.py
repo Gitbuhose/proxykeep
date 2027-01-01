@@ -5,14 +5,17 @@ row per order; the background job (proxykeep.acme.worker) calls `Roller.work` wh
 
 It does what the clicks do, with the same parts and the same safeguards: the checks of an
 upload, the switch with the probe host first and the stop at the first error (logged as a run,
-undo included), the push to the targets that are ticked by default. What to do next follows
+undo included), the push to the SSH targets that are ticked by default, and the same certificate
+put ready for the agents of such targets, which fetch it in their own time. What to do next follows
 from the live state each time – which hosts are still on the old certificate, which targets
 have not confirmed the new one –, so the process may end anywhere and nothing is done twice.
 
 - A switch that stopped goes on later with the hosts that are left; the host it stopped at
   comes last then, so that one broken host does not hold up the others until the old
   certificate ends.
-- The SSH targets come after the first host serves the new certificate.
+- The targets come after the first host serves the new certificate. The roll-out is through once every
+  SSH target has confirmed it and it is ready for the agents; what becomes of it there shows on the
+  page of the target.
 - Somebody who undoes the switch, stops the roll-out or throws the certificate away has the
   last word: it never starts again for this order.
 """
@@ -32,6 +35,9 @@ from proxykeep import certactions, runs, sshdeliver, sshpush, sshtargets, switch
 from proxykeep.acme import account, keystore, orders
 from proxykeep.acme.keystore import KeyStoreError
 from proxykeep.acme.orders import Gone, LockLost, Order
+from proxykeep.agents import deliver
+from proxykeep.agents import targets as agent_targets
+from proxykeep.agents.vault import Vault
 from proxykeep.certcheck import Problem, TrustStore
 from proxykeep.config import Settings
 from proxykeep.db.tables import acme_order, acme_rollout, run, run_host
@@ -239,6 +245,7 @@ class Roller:
                  alive: Callable[[], None]):
         self._settings, self._engine, self._tools, self._trust = settings, engine, tools, trust
         self._load, self._now, self._beat, self._alive = load, now, beat, alive
+        self._vault = Vault(settings.data_dir)
 
     def work(self, order_id: int) -> None:
         """Everything that can be done now, then `done` or the time of the next try."""
@@ -326,9 +333,10 @@ class Roller:
         inv = self._live()
         checked = self._checked(o, inv)
         with self._engine.connect() as conn:
-            rows = sshtargets.all_rows(conn)
+            rows, agents = sshtargets.all_rows(conn), agent_targets.all_rows(conn)
         # also for those a person sends it to later; without an SSH key only if the roll-out waits for one
-        keep = bool(rows) and (self._settings.ssh_key_file is not None or any(t.push_default for t in rows))
+        keep = bool(agents) or bool(rows) and (self._settings.ssh_key_file is not None
+                                               or any(t.push_default for t in rows))
         self._beat()
         save(self._engine, r, self._now())                 # stopped while NPM was read: Gone, no upload
         o, _npm_id, result = into_npm(self._engine, o, checked, inv, open_npm=self._tools.open_npm, actor="",
@@ -517,7 +525,24 @@ class Roller:
         return any(x.message == "host.msg.probe_failed" for x in rows) or any(
             status in (runs.PENDING, runs.ERROR) and host not in again for host, status in last.items())
 
-    # --- the SSH targets ------------------------------------------------------------------
+    # --- the targets ----------------------------------------------------------------------
+
+    def _open_agents(self, o: Order) -> list[agent_targets.Row]:
+        """Connected, ticked by default, and the certificate neither confirmed, waiting nor withdrawn. One that
+        never was connected does not hold the roll-out up."""
+        sha = _plain(o.sha256)
+        with self._engine.connect() as conn:
+            latest = deliver.latest(conn)
+            rows = [t for t in agent_targets.all_rows(conn) if t.push_default and t.paired and t.last_sha256 != sha
+                    and not (t.id in latest and latest[t.id].sha256 == sha
+                             and (latest[t.id].open or latest[t.id].kind == deliver.WITHDRAWN))]
+        if not rows:
+            return []                                      # and no folder made for nothing
+        try:
+            store = self._vault.store_id()
+        except KeyStoreError:
+            return rows                                    # told when they are offered
+        return [t for t in rows if t.store == store]       # those of another container are its own matter
 
     def _open_targets(self, o: Order) -> list[sshtargets.Row]:
         """Ticked by default and not known to have this certificate."""
@@ -525,17 +550,20 @@ class Roller:
             return [t for t in sshtargets.all_rows(conn) if t.push_default and t.last_sha256 != _plain(o.sha256)]
 
     def _targets(self, r: Rollout, o: Order) -> Trouble | None:
-        todo = self._open_targets(o)
-        if not todo:
+        todo, agents = self._open_targets(o), self._open_agents(o)
+        if not todo and not agents:
             return None
         with self._engine.connect() as conn:
             o = orders.get(conn, o.id)                     # somebody may have deleted the key meanwhile
         if not o.has_key or (o.key_until is not None and o.key_until <= self._now()):
-            return Trouble("key_gone", {"n": len(todo)}, final=FAILED)
+            return Trouble("key_gone", {"n": len(todo) + len(agents)}, final=FAILED)
+        client = blocked = None
         try:
-            client = sshpush.load_client_key(self._settings.ssh_key_file)
+            client = sshpush.load_client_key(self._settings.ssh_key_file) if todo else None
         except sshpush.ClientKeyError as exc:
-            return Trouble("ssh_key", {"code": exc.code})
+            blocked = exc.code
+            if not agents:
+                return Trouble("ssh_key", {"code": blocked})
         try:
             checked = self._checked(o)
         except Stop as exc:
@@ -548,6 +576,11 @@ class Roller:
         save(self._engine, r, self._now())                 # stopped during the switch: the key stays here
         if self._undone(r):
             return Trouble("undone", final=STOPPED)
+        behind = self._offer(o, checked, payload, agents) if agents else None
+        if not todo:
+            return behind
+        if client is None:
+            return Trouble("ssh_key", {"code": blocked}, progress=bool(agents) and behind is None)
         push_id = sshdeliver.start(self._engine, cert_action_id=o.cert_action_id, name=checked.name,
                                    sha256=_plain(o.sha256), not_after=checked.info.not_after, actor="", targets=todo)
         log.info("push %d of %r to %d SSH target(s) started by itself", push_id, checked.name, len(todo))
@@ -562,4 +595,11 @@ class Roller:
             return self._tools.push(*args)
         sshdeliver.run(self._engine, push_id, payload, client, push=push)
         left = self._open_targets(o)
-        return Trouble("targets", {"n": len(left)}, progress=len(left) < len(todo)) if left else None
+        return Trouble("targets", {"n": len(left)}, progress=len(left) < len(todo)) if left else behind
+
+    def _offer(self, o: Order, checked: upload.Checked, payload, agents: list[agent_targets.Row]) -> Trouble | None:
+        deliver.offer(self._engine, self._vault, agents, payload, name=checked.name, sha256=_plain(o.sha256),
+                      not_after=checked.info.not_after, actor="", cert_action_id=o.cert_action_id)
+        left = self._open_agents(o)
+        log.info("%r waits for %d agent(s), put ready by itself", checked.name, len(agents) - len(left))
+        return Trouble("agents", {"n": len(left)}) if left else None
