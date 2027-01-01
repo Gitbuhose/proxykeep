@@ -209,3 +209,52 @@ acme_rollout = Table(
     Column("updated_at", DateTime, nullable=False),
     Column("finished_at", DateTime, nullable=True),
 )
+
+# stage 3d: targets whose agent fetches the certificate
+agent_target = Table(
+    "agent_target", metadata,
+    Column("id", Integer, primary_key=True),
+    Column("name", String(64), nullable=False),
+    Column("setup", Text, nullable=True),                    # JSON: what the set-up writes on the target
+    Column("push_default", Boolean, nullable=False),
+    Column("code_sha256", String(64), nullable=True),        # one-time code of the set-up line
+    Column("code_until", DateTime, nullable=True),
+    Column("token_sha256", String(64), nullable=True, unique=True),
+    Column("public_key", String(64), nullable=True),         # X25519, hex: parcels are encrypted with it
+    Column("wrapped_key", String(255), nullable=True),       # its private half, encrypted with the token
+    Column("store", String(32), nullable=True),              # store_id() of the folder with the parcels
+    Column("paired_at", DateTime, nullable=True),
+    Column("address", String(64), nullable=True),            # where the agent connected from last
+    Column("hostname", String(64), nullable=True),
+    Column("version", String(32), nullable=True),
+    Column("seen_at", DateTime, nullable=True),
+    Column("last_not_after", DateTime, nullable=True),       # the last confirmed certificate
+    Column("last_sha256", String(64), nullable=True),
+    Column("last_at", DateTime, nullable=True),
+    Column("created_at", DateTime, nullable=False),
+    Column("updated_at", DateTime, nullable=False),
+    Column("removed_at", DateTime, nullable=True),
+)
+
+agent_delivery = Table(
+    "agent_delivery", metadata,
+    Column("id", Integer, primary_key=True),
+    Column("target_id", Integer, nullable=False),
+    Column("target_name", String(64), nullable=False),
+    Column("cert_action_id", Integer, nullable=True),
+    Column("name", String(255), nullable=False),
+    Column("sha256", String(64), nullable=False),            # of the leaf
+    Column("not_after", DateTime, nullable=False),
+    Column("actor", String(64), nullable=False),
+    Column("status", String(10), nullable=False),            # new, waiting, done
+    Column("color", String(10), nullable=True),
+    Column("kind", String(20), nullable=True),               # sshpush.Outcome.kind, or see agents.deliver
+    Column("line", String(255), nullable=True),
+    Column("exit_status", Integer, nullable=True),
+    Column("tries", Integer, nullable=False),
+    Column("next_at", DateTime, nullable=True),              # not handed out again before this time
+    Column("created_at", DateTime, nullable=False),
+    Column("fetched_at", DateTime, nullable=True),
+    Column("answered_at", DateTime, nullable=True),
+    Column("finished_at", DateTime, nullable=True),
+)

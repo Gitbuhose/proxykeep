@@ -202,6 +202,7 @@ class Settings:
     tls_key_file: str | None = None
     ssh_key_file: str | None = None    # stage 3b: client key for SSH targets (path, read when needed)
     ssh_source: str | None = None      # stage 3c: where ProxyKeep comes from, for `from=` in the setup block
+    agent_port: int = 8439             # stage 3d: where agents fetch their certificate (own HTTPS); 0: off
     acme_directory: str | None = None  # stage 4: directory URL of the ACME CA; empty: ACME is off
     acme_email: str | None = None      # contact of the ACME account (optional)
     acme_eab_kid: str | None = field(default=None, repr=False)      # external account binding, for
@@ -316,6 +317,12 @@ def load(env: Mapping[str, str] | None = None) -> Settings:
     if bool(tls_cert) != bool(tls_key):
         raise ConfigError("set both TLS_CERT_FILE and TLS_KEY_FILE, or neither")
 
+    listen_port = _int(env, "LISTEN_PORT", 8080, 1, 65535)
+    # an installation that listens on the agents' default port itself goes on without them
+    agent_port = _int(env, "AGENT_PORT", 8439 if listen_port != 8439 else 0, 0, 65535)
+    if agent_port == listen_port:
+        raise ConfigError("AGENT_PORT must not be the same as LISTEN_PORT")
+
     app_secret = _secret(env, "APP_SECRET")
     if app_secret is not None and len(app_secret) < 32:
         raise ConfigError("APP_SECRET must be at least 32 characters long")
@@ -380,12 +387,13 @@ def load(env: Mapping[str, str] | None = None) -> Settings:
         session_idle_hours=_int(env, "SESSION_IDLE_HOURS", 12, 1, 24 * 7),
         session_max_days=_int(env, "SESSION_MAX_DAYS", 7, 1, 90),
         listen_host=(env.get("LISTEN_HOST") or "0.0.0.0").strip(),  # noqa: S104
-        listen_port=_int(env, "LISTEN_PORT", 8080, 1, 65535),
+        listen_port=listen_port,
         allowed_hosts=allowed_hosts,
         tls_cert_file=tls_cert,
         tls_key_file=tls_key,
         ssh_key_file=(env.get("SSH_KEY_FILE") or "").strip() or None,
         ssh_source=_source(env),
+        agent_port=agent_port,
         acme_directory=_acme_directory(env),
         acme_email=acme_email,
         acme_eab_kid=eab_kid,

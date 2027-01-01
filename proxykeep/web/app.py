@@ -65,6 +65,8 @@ from proxykeep.acme.client import dns_name
 from proxykeep.acme.keystore import KeyStoreError
 from proxykeep.acme.worker import ABANDONED, Worker, ends_soon, standstill, successor_there
 from proxykeep.acme.worker import missing as acme_missing
+from proxykeep.agents import deliver
+from proxykeep.agents.server import AgentPort
 from proxykeep.config import EAB_KID_RE, USER_RE, ConfigError, Settings
 from proxykeep.db import migrate
 from proxykeep.db.engine import make_engine
@@ -116,6 +118,7 @@ class State:
     probe: Callable[[str, int, str], str] | None
     sleep: Callable[[float], None]
     worker: Worker
+    agents: AgentPort
     npm_transport: httpx.BaseTransport | None = None
     dns_transport: httpx.BaseTransport | None = None
     acme_transport: httpx.BaseTransport | None = None
@@ -219,7 +222,7 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
         throttle=auth.Throttle(), translator=Translator(), setup_code=code,
         tokens=tokens, resolver=resolver or Resolver(),
         trust=trust, spawn=spawn or _spawn_thread, probe=probe or tlsprobe.served_sha256, sleep=sleep or time.sleep,
-        worker=worker, npm_transport=npm_transport, dns_transport=dns_transport,
+        worker=worker, agents=AgentPort(settings, engine), npm_transport=npm_transport, dns_transport=dns_transport,
         acme_transport=acme_transport, txt_transport=txt_transport, scan=scan or sshpush.scan_host_key,
         push=push or sshpush.push)
     zone = ZoneInfo(settings.tz)
@@ -228,7 +231,10 @@ def create_app(settings: Settings, engine: Engine | None = None, *,
     async def lifespan(_app: FastAPI):
         if settings.acme_configured:
             worker.start()
+        await run_in_threadpool(deliver.sweep, engine, state.agents.vault)
+        await run_in_threadpool(state.agents.start_if_needed)
         yield
+        await run_in_threadpool(state.agents.stop)
         await run_in_threadpool(worker.stop)
         engine.dispose()
 
