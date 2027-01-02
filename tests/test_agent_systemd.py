@@ -55,11 +55,13 @@ def test_the_whole_way(port, tmp_path):  # noqa: F811
         end = time.monotonic() + 60
         while site.log(delivery).status != "done" and time.monotonic() < end:
             time.sleep(0.5)
+        # ProxyKeep knows the result before the agent writes its line: let the run end, and the journal take it
+        while sh("systemctl", "is-active", "proxykeep-agent.service")[1] == "activating\n" and time.monotonic() < end:
+            time.sleep(0.2)
+        sh("journalctl", "--sync")
         journal = sh("journalctl", "-u", "proxykeep-agent.service", "--no-pager")[1]
         assert site.log(delivery).color == "green", journal
         assert sha in journal and "PRIVATE KEY" not in journal
-        while sh("systemctl", "is-active", "proxykeep-agent.service")[1] == "activating\n" and time.monotonic() < end:
-            time.sleep(0.2)
         os.kill(int(left.read_text()), signal.SIGTERM)      # still there after the run, or this raises
         assert (folder / "key.pem").stat().st_mode & 0o777 == 0o600
     finally:
